@@ -4,12 +4,16 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/mvaldes14/nerv/internal/investigation"
@@ -35,7 +39,7 @@ func (a *recordingAcceptor) Accept(_ context.Context, req investigation.Request)
 func TestDetectorNamespaceAllowlistFiltersEventsBeforeQueueing(t *testing.T) {
 	client := fake.NewSimpleClientset()
 	acceptor := &recordingAcceptor{accepted: make(chan struct{})}
-	detector, err := New(client, acceptor, Config{Namespaces: []string{"nerv"}, QueueCapacity: 4}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	detector, err := New(client, nil, acceptor, Config{Namespaces: []string{"nerv"}, QueueCapacity: 4}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,6 +71,45 @@ func TestBoundedQueueReportsDepthCapacityAndWait(t *testing.T) {
 	}
 }
 
+func TestDetectorStartupReconciliationTriggersFluxInvestigation(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	kustomizationGVR := schema.GroupVersionResource{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"}
+	helmReleaseGVR := schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		kustomizationGVR: "KustomizationList",
+		helmReleaseGVR:   "HelmReleaseList",
+	}, fluxResource("Kustomization", "broken", 3, 3, false))
+	acceptor := &recordingAcceptor{accepted: make(chan struct{})}
+	detector, err := New(client, dynamicClient, acceptor, Config{
+		Persistence: 0, Cooldown: time.Hour, Resync: time.Hour, Workers: 1, QueueCapacity: 16, FluxEnabled: true,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- detector.Run(ctx) }()
+	select {
+	case <-acceptor.accepted:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("startup reconciliation did not accept Flux investigation")
+	}
+	acceptor.mu.Lock()
+	requests := append([]investigation.Request(nil), acceptor.requests...)
+	acceptor.mu.Unlock()
+	if len(requests) != 1 || requests[0].Target == nil || requests[0].Target.Kind != "Kustomization" || requests[0].Target.Name != "broken" {
+		t.Fatalf("requests = %+v", requests)
+	}
+	if !strings.Contains(requests[0].Question, "manifest generation failed") {
+		t.Fatalf("question = %q", requests[0].Question)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Detector.Run() error = %v", err)
+	}
+}
+
 func TestDetectorStartupReconciliationTriggersOneCrashLoopInvestigation(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "broken", Namespace: "default"},
@@ -76,7 +119,7 @@ func TestDetectorStartupReconciliationTriggersOneCrashLoopInvestigation(t *testi
 	}
 	client := fake.NewSimpleClientset(pod)
 	acceptor := &recordingAcceptor{accepted: make(chan struct{})}
-	detector, err := New(client, acceptor, Config{
+	detector, err := New(client, nil, acceptor, Config{
 		Persistence:      0,
 		Cooldown:         time.Hour,
 		Resync:           time.Hour,

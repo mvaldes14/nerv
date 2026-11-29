@@ -59,7 +59,7 @@ Settled finding budgets provide UTC-day token and optional cost totals. New work
 
 ## Autonomous Kubernetes detection
 
-Shared client-go informers watch Pods, Deployments, StatefulSets, and DaemonSets. Initial cache lists provide startup reconciliation; client-go relists and periodic resyncs provide reconnect reconciliation. A bounded, deduplicating queue feeds fixed workers, so event storms cannot create goroutine-per-event or unbounded work.
+Shared client-go informers watch Pods, Deployments, StatefulSets, and DaemonSets. When explicitly enabled, dynamic informers also watch Flux Kustomizations and HelmReleases for sustained current-generation `Ready=False` reconciliation failures. Initial cache lists provide startup reconciliation; client-go relists and periodic resyncs provide reconnect reconciliation. A bounded, deduplicating queue feeds fixed workers, so event storms cannot create goroutine-per-event or unbounded work.
 
 Pure rules detect CrashLoopBackOff, image pull failures, sustained unschedulable Pending Pods, repeated unexpected container restarts, failed or unavailable Deployments, and unavailable StatefulSets or DaemonSets. Observed workload generation must be current. Kubernetes Events are not used as historical state. Maintenance annotations suppress resource evaluation.
 

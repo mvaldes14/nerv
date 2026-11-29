@@ -75,6 +75,8 @@ func (c *Client) ConfigureAgentTools(maxOutputBytes int, maxTailLines int64) {
 
 func (c *Client) Clientset() kubernetes.Interface { return c.client }
 
+func (c *Client) Dynamic() dynamic.Interface { return c.dynamic }
+
 func (c *Client) Collect(ctx context.Context, req investigation.Request) ([]investigation.Evidence, error) {
 	if req.Target == nil || req.Target.Name == "" {
 		return nil, nil
@@ -185,6 +187,18 @@ func (c *Client) DescribeResource(ctx context.Context, namespace, kind, name str
 			return "", err
 		}
 		resource = summarizeNode(node)
+	case "kustomization", "kustomizations":
+		value, err := c.describeFluxResource(ctx, "kustomization", namespace, name)
+		if err != nil {
+			return "", err
+		}
+		resource = value
+	case "helmrelease", "helmreleases":
+		value, err := c.describeFluxResource(ctx, "helmrelease", namespace, name)
+		if err != nil {
+			return "", err
+		}
+		resource = value
 	default:
 		return "", fmt.Errorf("unsupported Kubernetes resource kind %q", kind)
 	}
@@ -359,6 +373,10 @@ func canonicalKind(kind string) string {
 		return "DaemonSet"
 	case "node", "nodes":
 		return "Node"
+	case "kustomization", "kustomizations":
+		return "Kustomization"
+	case "helmrelease", "helmreleases":
+		return "HelmRelease"
 	default:
 		return kind
 	}
