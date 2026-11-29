@@ -183,6 +183,7 @@ func TestAgentToolsRejectUnsafeAndMalformedCalls(t *testing.T) {
 		{Function: investigation.ToolCallFunction{Name: "get_owner_chain", Arguments: `{"namespace":"default","name":"pod","max_bytes":2048}`}},
 		{Function: investigation.ToolCallFunction{Name: "get_owner_chain", Arguments: `not-json`}},
 		{Function: investigation.ToolCallFunction{Name: "get_node", Arguments: `{"name":"node","max_bytes":512,"extra":true}`}},
+		{Function: investigation.ToolCallFunction{Name: "list_flux_resources", Arguments: `{"kind":"Kustomization","namespace":"flux-system","status":"all","limit":20,"max_bytes":512}`}},
 	}
 	for _, call := range tests {
 		result := client.Execute(context.Background(), call)

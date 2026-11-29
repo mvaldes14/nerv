@@ -94,6 +94,11 @@ type podArgs struct {
 	Name      string `json:"name"`
 	MaxBytes  int    `json:"max_bytes"`
 }
+type serviceArgs struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	MaxBytes  int    `json:"max_bytes"`
+}
 type nodeArgs struct {
 	Name     string `json:"name"`
 	MaxBytes int    `json:"max_bytes"`
@@ -261,7 +266,7 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 				return "", err
 			}
 		}
-		if _, ok := fluxResourceTypes[strings.ToLower(args.Kind)]; !ok {
+		if _, ok := fluxResourceTypes[args.Kind]; !ok {
 			return "", fmt.Errorf("unsupported Flux resource kind %q", args.Kind)
 		}
 		if args.Status != "all" && args.Status != "not_ready" {
@@ -289,6 +294,9 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		if err := validateName("Flux resource", args.Name); err != nil {
 			return "", err
 		}
+		if _, ok := fluxResourceTypes[args.Kind]; !ok {
+			return "", fmt.Errorf("unsupported Flux resource kind %q", args.Kind)
+		}
 		value, err := c.describeFluxResource(ctx, args.Kind, args.Namespace, args.Name)
 		if err != nil {
 			return "", err
@@ -314,7 +322,7 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		}
 		return encodeToolOutput(value, args.MaxBytes)
 	case "get_service_dependencies":
-		var args podArgs
+		var args serviceArgs
 		if err := decodeStrict(raw, &args); err != nil {
 			return "", err
 		}
