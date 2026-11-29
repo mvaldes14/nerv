@@ -46,6 +46,18 @@ func (c *Client) Definitions() []investigation.ToolDefinition {
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_previous_pod_logs", Description: "Read bounded previous-container pod logs. This does not execute commands in the pod.", Strict: true, Parameters: logSchema(stringField, maxBytesField, maxTail)}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_owner_chain", Description: "Read the Pod to ReplicaSet to workload owner chain.", Strict: true, Parameters: objectSchema(map[string]any{"namespace": stringField(253), "name": stringField(253), "max_bytes": maxBytesField}, "namespace", "name", "max_bytes")}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_node", Description: "Read a bounded node status summary by exact name.", Strict: true, Parameters: objectSchema(map[string]any{"name": stringField(253), "max_bytes": maxBytesField}, "name", "max_bytes")}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "list_flux_resources", Description: "List bounded Flux reconciliation summaries. Empty namespace searches all namespaces. Use status=not_ready to find failed or stalled reconciliation before inspecting one exact object.", Strict: true, Parameters: objectSchema(map[string]any{
+			"kind": map[string]any{"type": "string", "enum": []string{"kustomization", "helmrelease", "gitrepository", "helmrepository"}}, "namespace": stringField(253), "status": map[string]any{"type": "string", "enum": []string{"all", "not_ready"}}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": maxBytesField,
+		}, "kind", "namespace", "status", "limit", "max_bytes")}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "describe_flux_resource", Description: "Read conditions, revisions, dependencies, source reference, and artifact metadata for one exact Flux object.", Strict: true, Parameters: objectSchema(map[string]any{
+			"kind": map[string]any{"type": "string", "enum": []string{"kustomization", "helmrelease", "gitrepository", "helmrepository"}}, "namespace": stringField(253), "name": stringField(253), "max_bytes": maxBytesField,
+		}, "kind", "namespace", "name", "max_bytes")}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "list_warning_events", Description: "List recent namespace-wide Kubernetes Warning events, newest first. Use this for failure discovery when the exact affected resource is unknown.", Strict: true, Parameters: objectSchema(map[string]any{
+			"namespace": stringField(253), "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": maxBytesField,
+		}, "namespace", "limit", "max_bytes")}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "get_service_dependencies", Description: "Trace one Service to EndpointSlices and selector-matched Pods. Reports ready endpoint count and backend Pod status for diagnosing missing or broken traffic paths.", Strict: true, Parameters: objectSchema(map[string]any{
+			"namespace": stringField(253), "name": stringField(253), "max_bytes": maxBytesField,
+		}, "namespace", "name", "max_bytes")}},
 	}
 }
 
@@ -85,6 +97,24 @@ type podArgs struct {
 type nodeArgs struct {
 	Name     string `json:"name"`
 	MaxBytes int    `json:"max_bytes"`
+}
+type fluxListArgs struct {
+	Kind      string `json:"kind"`
+	Namespace string `json:"namespace"`
+	Status    string `json:"status"`
+	Limit     int    `json:"limit"`
+	MaxBytes  int    `json:"max_bytes"`
+}
+type fluxResourceArgs struct {
+	Kind      string `json:"kind"`
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	MaxBytes  int    `json:"max_bytes"`
+}
+type namespaceListArgs struct {
+	Namespace string `json:"namespace"`
+	Limit     int    `json:"limit"`
+	MaxBytes  int    `json:"max_bytes"`
 }
 
 func (c *Client) Execute(ctx context.Context, call investigation.ToolCall) investigation.ToolResult {
@@ -218,6 +248,90 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 			return "", err
 		}
 		return encodeRawToolOutput(value, args.MaxBytes)
+	case "list_flux_resources":
+		var args fluxListArgs
+		if err := decodeStrict(raw, &args); err != nil {
+			return "", err
+		}
+		if err := c.validateMaxBytes(args.MaxBytes); err != nil {
+			return "", err
+		}
+		if args.Namespace != "" {
+			if err := validateNamespace(args.Namespace); err != nil {
+				return "", err
+			}
+		}
+		if _, ok := fluxResourceTypes[strings.ToLower(args.Kind)]; !ok {
+			return "", fmt.Errorf("unsupported Flux resource kind %q", args.Kind)
+		}
+		if args.Status != "all" && args.Status != "not_ready" {
+			return "", fmt.Errorf("status must be all or not_ready")
+		}
+		if args.Limit < 1 || args.Limit > maxDiscoveryItems {
+			return "", fmt.Errorf("limit must be between 1 and %d", maxDiscoveryItems)
+		}
+		value, err := c.listFluxResources(ctx, args.Kind, args.Namespace, args.Status, args.Limit)
+		if err != nil {
+			return "", err
+		}
+		return encodeToolOutput(value, args.MaxBytes)
+	case "describe_flux_resource":
+		var args fluxResourceArgs
+		if err := decodeStrict(raw, &args); err != nil {
+			return "", err
+		}
+		if err := c.validateMaxBytes(args.MaxBytes); err != nil {
+			return "", err
+		}
+		if err := validateNamespace(args.Namespace); err != nil {
+			return "", err
+		}
+		if err := validateName("Flux resource", args.Name); err != nil {
+			return "", err
+		}
+		value, err := c.describeFluxResource(ctx, args.Kind, args.Namespace, args.Name)
+		if err != nil {
+			return "", err
+		}
+		return encodeToolOutput(value, args.MaxBytes)
+	case "list_warning_events":
+		var args namespaceListArgs
+		if err := decodeStrict(raw, &args); err != nil {
+			return "", err
+		}
+		if err := c.validateMaxBytes(args.MaxBytes); err != nil {
+			return "", err
+		}
+		if err := validateNamespace(args.Namespace); err != nil {
+			return "", err
+		}
+		if args.Limit < 1 || args.Limit > maxDiscoveryItems {
+			return "", fmt.Errorf("limit must be between 1 and %d", maxDiscoveryItems)
+		}
+		value, err := c.listWarningEvents(ctx, args.Namespace, args.Limit)
+		if err != nil {
+			return "", err
+		}
+		return encodeToolOutput(value, args.MaxBytes)
+	case "get_service_dependencies":
+		var args podArgs
+		if err := decodeStrict(raw, &args); err != nil {
+			return "", err
+		}
+		if err := c.validateMaxBytes(args.MaxBytes); err != nil {
+			return "", err
+		}
+		if err := validateNamespace(args.Namespace); err != nil {
+			return "", err
+		}
+		if err := validateName("service", args.Name); err != nil {
+			return "", err
+		}
+		value, err := c.getServiceDependencies(ctx, args.Namespace, args.Name)
+		if err != nil {
+			return "", err
+		}
+		return encodeToolOutput(value, args.MaxBytes)
 	default:
 		return "", fmt.Errorf("unknown or unapproved tool %q", name)
 	}

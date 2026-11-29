@@ -12,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -24,6 +25,7 @@ const maxEvidenceBytes = 32 * 1024
 
 type Client struct {
 	client          kubernetes.Interface
+	dynamic         dynamic.Interface
 	maxToolBytes    int
 	maxLogTailLines int64
 }
@@ -47,11 +49,19 @@ func New(kubeconfig string) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create Kubernetes client: %w", err)
 	}
-	return &Client{client: client, maxToolBytes: maxEvidenceBytes, maxLogTailLines: 1000}, nil
+	dynamicClient, err := dynamic.NewForConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("create Kubernetes dynamic client: %w", err)
+	}
+	return &Client{client: client, dynamic: dynamicClient, maxToolBytes: maxEvidenceBytes, maxLogTailLines: 1000}, nil
 }
 
 func NewWithClient(client kubernetes.Interface) *Client {
-	return &Client{client: client, maxToolBytes: maxEvidenceBytes, maxLogTailLines: 1000}
+	return NewWithClients(client, nil)
+}
+
+func NewWithClients(client kubernetes.Interface, dynamicClient dynamic.Interface) *Client {
+	return &Client{client: client, dynamic: dynamicClient, maxToolBytes: maxEvidenceBytes, maxLogTailLines: 1000}
 }
 
 func (c *Client) ConfigureAgentTools(maxOutputBytes int, maxTailLines int64) {
