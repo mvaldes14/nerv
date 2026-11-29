@@ -304,8 +304,9 @@ CREATE TABLE IF NOT EXISTS nerv.evidence (
 CREATE TABLE IF NOT EXISTS nerv.remediation_proposals (
     id text PRIMARY KEY,
     incident_id text NOT NULL REFERENCES nerv.incidents(id) ON DELETE CASCADE,
-    action_kind text NOT NULL CHECK (action_kind = 'set_workload_replicas/v1'),
+    action_kind text NOT NULL CHECK (action_kind IN ('set_workload_replicas/v1', 'restart_workload/v1')),
     target_id text NOT NULL CHECK (length(target_id) BETWEEN 1 AND 128),
+    executor text NOT NULL DEFAULT 'gitops' CHECK (executor IN ('gitops', 'kubernetes')),
     target_repository text NOT NULL CHECK (length(target_repository) BETWEEN 3 AND 255),
     target_path text NOT NULL CHECK (length(target_path) BETWEEN 1 AND 1024),
     target_resource jsonb NOT NULL CHECK (
@@ -353,8 +354,12 @@ CREATE TABLE IF NOT EXISTS nerv.remediation_proposals (
     pull_request_merged_at timestamptz,
     submission_error text,
     submitted_at timestamptz,
+    execution_reference text,
+    verification_status text NOT NULL DEFAULT 'pending' CHECK (verification_status IN ('pending', 'succeeded', 'failed')),
+    verification_message text,
+    verified_at timestamptz,
     CHECK (expires_at > created_at),
-    CHECK (expected_state->>'replicas' <> desired_change->>'replicas'),
+    CHECK (action_kind = 'restart_workload/v1' OR expected_state->>'replicas' <> desired_change->>'replicas'),
     CHECK ((status IN ('approved', 'rejected')) = (decision_at IS NOT NULL AND decision_actor IS NOT NULL AND decision_auth_subject IS NOT NULL)),
     CHECK (decision_actor IS NULL OR length(decision_actor) BETWEEN 1 AND 200),
     CHECK (decision_auth_subject IS NULL OR decision_auth_subject = 'shared-bearer'),
@@ -455,6 +460,49 @@ ALTER TABLE nerv.remediation_proposals ADD COLUMN IF NOT EXISTS pull_request_clo
 ALTER TABLE nerv.remediation_proposals ADD COLUMN IF NOT EXISTS pull_request_merged_at timestamptz;
 ALTER TABLE nerv.remediation_proposals ADD COLUMN IF NOT EXISTS submission_error text;
 ALTER TABLE nerv.remediation_proposals ADD COLUMN IF NOT EXISTS submitted_at timestamptz;
+ALTER TABLE nerv.remediation_proposals ADD COLUMN IF NOT EXISTS executor text NOT NULL DEFAULT 'gitops';
+ALTER TABLE nerv.remediation_proposals ADD COLUMN IF NOT EXISTS execution_reference text;
+ALTER TABLE nerv.remediation_proposals ADD COLUMN IF NOT EXISTS verification_status text NOT NULL DEFAULT 'pending';
+ALTER TABLE nerv.remediation_proposals ADD COLUMN IF NOT EXISTS verification_message text;
+ALTER TABLE nerv.remediation_proposals ADD COLUMN IF NOT EXISTS verified_at timestamptz;
+DO $$
+DECLARE constraint_record record;
+BEGIN
+    FOR constraint_record IN
+        SELECT conname
+        FROM pg_constraint
+        WHERE conrelid = 'nerv.remediation_proposals'::regclass
+          AND contype = 'c'
+          AND (
+              pg_get_constraintdef(oid) LIKE '%action_kind = ''set_workload_replicas/v1''%'
+              OR (
+                  pg_get_constraintdef(oid) LIKE '%expected_state%'
+                  AND pg_get_constraintdef(oid) LIKE '%desired_change%'
+                  AND pg_get_constraintdef(oid) NOT LIKE '%action_kind%'
+              )
+          )
+    LOOP
+        EXECUTE format('ALTER TABLE nerv.remediation_proposals DROP CONSTRAINT %I', constraint_record.conname);
+    END LOOP;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'nerv.remediation_proposals'::regclass
+          AND conname = 'remediation_proposals_action_kind_v2_check'
+    ) THEN
+        ALTER TABLE nerv.remediation_proposals
+            ADD CONSTRAINT remediation_proposals_action_kind_v2_check
+            CHECK (action_kind IN ('set_workload_replicas/v1', 'restart_workload/v1'));
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'nerv.remediation_proposals'::regclass
+          AND conname = 'remediation_proposals_state_change_v2_check'
+    ) THEN
+        ALTER TABLE nerv.remediation_proposals
+            ADD CONSTRAINT remediation_proposals_state_change_v2_check
+            CHECK (action_kind = 'restart_workload/v1' OR expected_state->>'replicas' <> desired_change->>'replicas');
+    END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS incidents_status_updated_idx ON nerv.incidents(status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS remediation_proposals_incident_created_idx ON nerv.remediation_proposals(incident_id, created_at DESC);

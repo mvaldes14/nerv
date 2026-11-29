@@ -65,7 +65,7 @@ Pure rules detect CrashLoopBackOff, image pull failures, sustained unschedulable
 
 Conditions must persist for a configured threshold. Brief recovery clears pending state. Qualified requests go through `Service.Accept` and the same DBOS workflow as HTTP intake. Acceptance errors remain retryable on later resync; accepted work is suppressed before Decision Gateway or LLM calls.
 
-## Human-approved GitOps remediation
+## Human-approved remediation executors
 
 Remediation lifecycle is isolated from DBOS investigation execution. PostgreSQL proposals link to completed incidents and copy selected evidence snapshots. Trusted process configuration owns repository, relative YAML path, and exact `apps/v1` Deployment or StatefulSet identity. Caller supplies only target ID plus bounded replica intent, text, risk, evidence ordinals, and TTL.
 
@@ -73,7 +73,7 @@ Server generates deterministic `manifest_projection/v1` before/after documents a
 
 Decision state machine is `pending -> approved|rejected`; database-time expiry is persisted lazily as `expired`. Atomic conditional updates ensure one concurrent human decision wins. Approval records actor, shared bearer auth subject, comment, and timestamp only.
 
-Approved proposals have a separate durable submission state: `not_submitted -> submitting -> submitted|failed`. Explicit submission authenticates as a least-privilege GitHub App installation, verifies base-branch state against the proposal, creates a deterministic branch, performs one allowlisted replica edit, commits, and opens a pull request. Failed submissions are retryable and repository drift fails closed.
+Approved proposals have a separate durable execution state: `not_submitted -> submitting -> submitted|failed`. GitOps execution authenticates as a least-privilege GitHub App installation, verifies base-branch state, creates a deterministic branch, performs one allowlisted replica edit, commits, and opens a pull request. Kubernetes-native execution verifies live expected replicas, dry-runs an allowlisted scale or Pod-template restart update, then records rollout readiness verification. Failed precondition checks fail closed; execution remains separate from model tools.
 
 Submitted PRs are polled through GitHub REST and persist open/closed/merged state plus close/merge/check timestamps; no webhook is required. Closed-unmerged PRs remain visible as canceled outcomes. NERV cannot merge, push to the base branch, mutate Flux, or write Kubernetes resources. Remaining lifecycle work begins after merge: correlate the repository revision with Flux reconciliation, verify resulting Kubernetes state, and persist success or escalation.
 
@@ -143,7 +143,7 @@ The Kubernetes ServiceAccount has `get`, `list`, and `watch` permissions only. T
 
 The base role is cluster-wide. A production overlay should replace it with namespace-scoped Roles when NERV only monitors an allowlist of namespaces.
 
-NERV does not expose a shell tool or a generic Kubernetes client to the model. Prompt instructions do not change RBAC permissions. Remediation retains read-only Kubernetes RBAC. GitHub writes are isolated to an App installation scoped to selected repositories and are limited by application behavior to remediation branches, commits, and pull requests; NERV has no merge operation. Operator UI is a bearer-authenticated thin client with separate Ask, Incidents, and Remediation views.
+NERV does not expose a shell tool or a generic Kubernetes mutation client to the model. Prompt instructions do not change RBAC permissions. GitOps mode retains read-only Kubernetes RBAC; GitHub writes are isolated to an App installation scoped to selected repositories and NERV has no merge operation. Optional Kubernetes-native mode requires a dedicated namespace-scoped identity limited to workload reads, `/scale` updates, and Pod-template updates needed for rolling restart; only approved allowlisted actions can reach it. Operator UI is a bearer-authenticated thin client with separate Ask, Incidents, and Remediation views.
 
 ## Failure behavior
 

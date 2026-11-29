@@ -453,7 +453,8 @@
     top.append(badge(proposal.status, proposal.status !== 'approved'), badge(proposal.submission_status || 'not_submitted', proposal.submission_status === 'failed'));
     if (proposal.pull_request_state) top.append(badge(`PR ${proposal.pull_request_merged ? 'merged' : proposal.pull_request_state}`, proposal.pull_request_state === 'closed' && !proposal.pull_request_merged));
     button.append(top, text('strong', proposal.summary));
-    button.append(text('div', `${proposal.target_resource?.kind || 'Workload'} ${proposal.target_resource?.namespace || ''}/${proposal.target_resource?.name || ''} · ${proposal.expected_state?.replicas ?? '?'} → ${proposal.desired_change?.replicas ?? '?'}`, 'meta'));
+    const change = proposal.action_kind === 'restart_workload/v1' ? 'rolling restart' : `${proposal.expected_state?.replicas ?? '?'} → ${proposal.desired_change?.replicas ?? '?'}`;
+    button.append(text('div', `${proposal.target_resource?.kind || 'Workload'} ${proposal.target_resource?.namespace || ''}/${proposal.target_resource?.name || ''} · ${change}`, 'meta'));
     button.addEventListener('click', () => renderRemediationDetail(proposal));
     return button;
   }
@@ -466,7 +467,7 @@
     const heading = document.createElement('div');
     heading.className = 'section-heading';
     const title = document.createElement('div');
-    title.append(text('p', 'GitOps remediation', 'eyebrow'), text('h2', proposal.summary));
+    title.append(text('p', `${proposal.executor === 'kubernetes' ? 'Kubernetes-native' : 'GitOps'} remediation`, 'eyebrow'), text('h2', proposal.summary));
     heading.append(title, badge(proposal.status, proposal.status !== 'approved'));
     remediationDetail.append(heading);
 
@@ -474,16 +475,22 @@
     const grid = document.createElement('div');
     grid.className = 'decision-grid';
     grid.append(
-      fact('Repository', proposal.target_repository),
-      fact('Path', proposal.target_path),
+      fact('Executor', proposal.executor || 'gitops'),
+      ...(proposal.executor === 'kubernetes' ? [] : [fact('Repository', proposal.target_repository), fact('Path', proposal.target_path)]),
       fact('Resource', [resource.api_version, resource.kind, resource.namespace, resource.name].filter(Boolean).join(' / ')),
-      fact('Replica change', `${proposal.expected_state?.replicas ?? '?'} → ${proposal.desired_change?.replicas ?? '?'}`),
+      fact('Action', proposal.action_kind),
+      fact(proposal.action_kind === 'restart_workload/v1' ? 'Expected replicas' : 'Replica change', proposal.action_kind === 'restart_workload/v1' ? `${proposal.expected_state?.replicas ?? '?'}` : `${proposal.expected_state?.replicas ?? '?'} → ${proposal.desired_change?.replicas ?? '?'}`),
       fact('Risk', `${proposal.risk_level}: ${proposal.risk_detail}`),
       fact('Expires', formatTime(proposal.expires_at)),
       fact('Reviewer', proposal.decision_actor || 'Pending'),
-      fact('PR submission', proposal.submission_status || 'not_submitted'),
-      fact('Pull request state', proposal.pull_request_merged ? 'merged' : (proposal.pull_request_state || 'not checked')),
-      fact('PR last checked', formatTime(proposal.pull_request_checked_at))
+      fact('Execution', proposal.submission_status || 'not_submitted'),
+      fact('Verification', proposal.verification_status || 'pending'),
+      fact('Verification detail', proposal.verification_message || 'Not verified yet'),
+      fact('Execution reference', proposal.execution_reference || 'Not available'),
+      ...(proposal.executor === 'kubernetes' ? [] : [
+        fact('Pull request state', proposal.pull_request_merged ? 'merged' : (proposal.pull_request_state || 'not checked')),
+        fact('PR last checked', formatTime(proposal.pull_request_checked_at))
+      ])
     );
     remediationDetail.append(grid, fact('Rationale', proposal.rationale));
 
@@ -552,7 +559,7 @@
     const decide = async (decision) => {
       const reviewer = actor.value.trim();
       if (!reviewer) { status.textContent = 'Reviewer name is required.'; status.className = 'status-line error'; return; }
-      if (decision === 'approve' && !window.confirm('Approve this remediation proposal? Approval alone does not create a repository change.')) return;
+      if (decision === 'approve' && !window.confirm('Approve this remediation proposal? Approval alone does not execute the change.')) return;
       approve.disabled = true;
       reject.disabled = true;
       status.textContent = `${decision === 'approve' ? 'Approving' : 'Rejecting'}…`;
@@ -575,15 +582,19 @@
   function submissionControls(proposal) {
     const controls = document.createElement('div');
     controls.className = 'proposal-decision';
-    const submit = text('button', proposal.submission_status === 'failed' ? 'Retry PR submission' : 'Submit GitHub PR');
+    const native = proposal.executor === 'kubernetes';
+    const submit = text('button', proposal.submission_status === 'failed' ? `Retry ${native ? 'execution' : 'PR submission'}` : (native ? 'Execute Kubernetes change' : 'Submit GitHub PR'));
     submit.type = 'button';
     const status = text('span', '', 'status-line');
     submit.addEventListener('click', async () => {
-      if (!window.confirm('Create a Git branch, commit, and pull request? NERV will not merge it.')) return;
+      const confirmation = native
+        ? 'Apply this approved replica change directly through the Kubernetes API?'
+        : 'Create a Git branch, commit, and pull request? NERV will not merge it.';
+      if (!window.confirm(confirmation)) return;
       submit.disabled = true;
-      status.textContent = 'Submitting GitHub PR…';
+      status.textContent = native ? 'Executing Kubernetes change…' : 'Submitting GitHub PR…';
       try {
-        await api(`/remediation-proposals/${encodeURIComponent(proposal.id)}/submit`, {method: 'POST'});
+        await api(`/remediation-proposals/${encodeURIComponent(proposal.id)}/execute`, {method: 'POST'});
         await loadRemediationQueue();
       } catch (error) {
         status.textContent = error.message;

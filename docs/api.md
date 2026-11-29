@@ -219,9 +219,9 @@ curl -sS -X POST http://127.0.0.1:8080/investigations/<incident-id>/cancel \
 
 This operator action is bearer-protected and available through the incident detail view only while persisted incident status is `running`.
 
-## GitOps remediation proposals
+## Human-approved remediation proposals
 
-All remediation routes use existing bearer authentication. Proposals are linked to completed incidents with findings and copy selected evidence into immutable snapshots. Only configured targets and `set_workload_replicas/v1` are accepted.
+All remediation routes use existing bearer authentication. Proposals are linked to completed incidents with findings and copy selected evidence into immutable snapshots. Configured GitOps targets accept `set_workload_replicas/v1`; Kubernetes-native targets also accept `restart_workload/v1`.
 
 ### `POST /investigations/{id}/remediation-proposals`
 
@@ -239,7 +239,7 @@ All remediation routes use existing bearer authentication. Proposals are linked 
 }
 ```
 
-Unknown fields are rejected. Replica values must be 0 through 1000 and differ. At least one valid evidence ordinal is required. TTL defaults to 24 hours and must be 5 minutes through 7 days. Repository, path, resource, patch, command, shell, kubectl, URL, file content, and rendered diff fields are not accepted.
+Unknown fields are rejected. Scale replica values must be 0 through 1000 and differ. Rolling restart requires `expected.replicas`; NERV generates the restart token and keeps desired replicas unchanged. At least one valid evidence ordinal is required. TTL defaults to 24 hours and must be 5 minutes through 7 days. Repository, path, resource, patch, command, shell, kubectl, URL, file content, and rendered diff fields are not accepted.
 
 Returns `201` with trusted repository/path/resource, evidence snapshots, deterministic `manifest_projection/v1` before/after text, unified diff, and `pending` status.
 
@@ -268,15 +268,15 @@ Returns one proposal. Reads lazily persist `expired` when database time reaches 
 
 One atomic transition from `pending` wins. Terminal or expired proposals return `409`; missing proposals return `404`. `decision_auth_subject` is persisted as `shared-bearer`. Approval and rejection only update PostgreSQL state.
 
-### `POST /remediation-proposals/{id}/submit`
+### `POST /remediation-proposals/{id}/execute`
 
-Requires an approved proposal and configured GitHub App. Submission atomically claims the proposal, reads the allowlisted file from the configured base branch, verifies the exact resource identity and expected replica count, creates a deterministic `nerv/remediation-*` branch, changes only `spec.replicas`, commits, and opens a pull request. The response persists `submission_status`, branch, commit SHA, PR number, and PR URL. Failed submissions persist a bounded error and may be retried. Already-submitted proposals return their existing PR data.
+Requires an approved proposal and configured remediation executor. Execution atomically claims the proposal. GitOps mode verifies repository state, creates a deterministic branch, changes only `spec.replicas`, commits, and opens a pull request. Kubernetes-native mode verifies live replicas, dry-runs either a `/scale` update or Pod-template restart annotation, and waits for rollout readiness. Response persists execution status, reference, and verification outcome; GitOps responses also persist branch, commit, and PR fields. Failed pre-execution attempts persist a bounded error and may be retried. `POST /remediation-proposals/{id}/submit` remains a backward-compatible alias.
 
 ### `POST /remediation-proposals/{id}/refresh`
 
 Polls GitHub for a submitted pull request and persists its open/closed state, merged flag, close/merge timestamps, and last checked time. Operator UI automatically refreshes open PRs when remediation queue loads and also provides a manual refresh action. No webhook is required.
 
-NERV never merges the pull request, pushes to the base branch, calls Flux mutation APIs, or writes Kubernetes resources. Repository drift returns `409` rather than overwriting unexpected state.
+NERV never merges pull requests, pushes to the base branch, or calls Flux mutation APIs. Repository or live replica drift returns `409` rather than overwriting unexpected state. Kubernetes writes occur only when the explicitly configured `kubernetes` executor receives a separately approved and submitted allowlisted proposal.
 
 ## Operator UI
 
@@ -284,7 +284,7 @@ NERV never merges the pull request, pushes to the base branch, calls Flux mutati
 
 Serves embedded HTML, CSS, and vanilla JavaScript from the same Go binary. The initial screen is an authentication gate; operator panels remain hidden until `GET /auth/check` validates the bearer token. The token is stored only in browser `sessionStorage` with a 30-minute expiry and is never inserted into HTML, JavaScript, URLs, or server logs. Static UI assets are not a security boundary; every data and mutation API remains bearer-protected.
 
-The authenticated console has separate Ask, Incidents, and Remediation tabs. Ask presents a conversational browser-session thread with one freeform question field. Each question remains a separate durable investigation; structured targets remain supported by API clients but are not required in operator UI. Incident filters are dropdowns populated from known source/status values and distinct persisted namespaces/workloads. Remediation queue exposes evidence, deterministic diff, approval/rejection controls, submission and PR lifecycle status, and PR URL without requiring operators to find originating incident first. Approval and PR submission require separate explicit browser confirmations. The UI has no direct PostgreSQL, Kubernetes, SigNoz, ClickHouse, Git, or GitHub access.
+The authenticated console has separate Ask, Incidents, and Remediation tabs. Ask presents a conversational browser-session thread with one freeform question field. Each question remains a separate durable investigation; structured targets remain supported by API clients but are not required in operator UI. Incident filters are dropdowns populated from known source/status values and distinct persisted namespaces/workloads. Remediation queue exposes evidence, deterministic diff, approval/rejection controls, execution and verification status, plus PR lifecycle when using GitOps. Approval and execution require separate explicit browser confirmations. The UI has no direct PostgreSQL, Kubernetes, SigNoz, ClickHouse, Git, or GitHub access.
 
 ## Errors
 

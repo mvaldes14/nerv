@@ -8,7 +8,7 @@
 
 NERV runs inside a cluster, accepts questions and alerts, autonomously detects sustained Kubernetes failures, gathers evidence, and records each investigation in PostgreSQL. DBOS checkpoints the workflow so it can resume after a restart instead of repeating completed work.
 
-NERV keeps Kubernetes access read-only. It can investigate workloads, notify operators, record human-approved GitOps remediation proposals, and use a least-privilege GitHub App to create remediation branches, commits, and pull requests. It cannot merge PRs or mutate cluster resources directly.
+NERV keeps investigation access read-only. It can notify operators and execute human-approved remediation through either a least-privilege GitOps pull request or an optional Kubernetes-native executor (disabled by default) for scaling and rolling restarts. Kubernetes-native writes remain separate from model tools and require dedicated narrow RBAC.
 
 ## How it works
 
@@ -98,11 +98,11 @@ The local environment uses the echo provider unless you configure cluster AI ser
 | `GET /investigations/filter-options` | Return source, status, namespace, and workload dropdown values |
 | `GET /investigations` | List incident history with bounded pagination and filters |
 | `GET /investigations/{id}` | Return incident metadata, status, finding, evidence, and notifications |
-| `POST/GET /investigations/{id}/remediation-proposals` | Create or list bounded GitOps remediation proposals |
+| `POST/GET /investigations/{id}/remediation-proposals` | Create or list bounded remediation proposals |
 | `GET /remediation-proposals/{id}` | Return proposal, evidence snapshots, deterministic projection, and diff |
 | `POST /remediation-proposals/{id}/approve` | Record human approval only |
 | `POST /remediation-proposals/{id}/reject` | Record human rejection only |
-| `POST /remediation-proposals/{id}/submit` | Create allowlisted GitHub branch, commit, and PR |
+| `POST /remediation-proposals/{id}/execute` | Execute through configured GitOps or Kubernetes-native executor (`/submit` remains an alias) |
 | `POST /remediation-proposals/{id}/refresh` | Poll and persist PR open/closed/merged state |
 | `GET /ui/` | Embedded operator UI shell (API calls still require bearer authentication) |
 
@@ -147,7 +147,7 @@ internal/kubernetes/  read-only Kubernetes tools
 internal/decision/    Decision Gateway client
 internal/llm/         Agentgateway and echo providers
 internal/notify/      Gotify client
-internal/remediation/ GitOps proposal and approval policy
+internal/remediation/ Proposal, approval, GitOps, and Kubernetes-native execution policy
 internal/githubapp/   GitHub App authentication and PR client
 internal/store/       PostgreSQL records and migrations
 deploy/base/          shared Kubernetes manifests

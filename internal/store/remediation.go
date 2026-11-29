@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -12,14 +13,15 @@ import (
 )
 
 const proposalColumns = `
-id, incident_id, action_kind, target_id, target_repository, target_path, target_resource,
+id, incident_id, action_kind, target_id, executor, target_repository, target_path, target_resource,
 expected_state, desired_change, summary, rationale, risk_level, risk_detail, rendered_before,
 rendered_after, rendered_diff, render_format, status, created_at, updated_at, expires_at,
 COALESCE(decision_actor, ''), COALESCE(decision_auth_subject, ''), COALESCE(decision_comment, ''), decision_at,
 submission_status, COALESCE(submission_branch, ''), COALESCE(submission_commit_sha, ''),
 COALESCE(pull_request_number, 0), COALESCE(pull_request_url, ''), COALESCE(pull_request_state, ''),
 pull_request_merged, pull_request_checked_at, pull_request_closed_at, pull_request_merged_at,
-COALESCE(submission_error, ''), submitted_at`
+COALESCE(submission_error, ''), submitted_at, COALESCE(execution_reference, ''),
+verification_status, COALESCE(verification_message, ''), verified_at`
 
 func (p *Postgres) CreateProposal(ctx context.Context, proposal remediation.Proposal, evidenceOrdinals []int) (remediation.Proposal, error) {
 	tx, err := p.pool.Begin(ctx)
@@ -59,12 +61,12 @@ WHERE i.id = $1`, proposal.IncidentID).Scan(&status, &hasFinding)
 	}
 	row := tx.QueryRow(ctx, `
 INSERT INTO nerv.remediation_proposals (
-    id, incident_id, action_kind, target_id, target_repository, target_path, target_resource,
+    id, incident_id, action_kind, target_id, executor, target_repository, target_path, target_resource,
     expected_state, desired_change, summary, rationale, risk_level, risk_detail, rendered_before,
     rendered_after, rendered_diff, render_format, status, expires_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 'pending', $18)
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, 'pending', $19)
 RETURNING `+proposalColumns,
-		proposal.ID, proposal.IncidentID, proposal.ActionKind, proposal.TargetID, proposal.TargetRepository,
+		proposal.ID, proposal.IncidentID, proposal.ActionKind, proposal.TargetID, proposal.Executor, proposal.TargetRepository,
 		proposal.TargetPath, resourceJSON, expectedJSON, desiredJSON, proposal.Summary, proposal.Rationale,
 		proposal.RiskLevel, proposal.RiskDetail, proposal.RenderedBefore, proposal.RenderedAfter,
 		proposal.RenderedDiff, proposal.RenderFormat, proposal.ExpiresAt)
@@ -277,15 +279,27 @@ RETURNING `+proposalColumns, proposalID)
 	return remediation.Proposal{}, fmt.Errorf("%w: remediation proposal submission is %s", remediation.ErrConflict, submissionStatus)
 }
 
-func (p *Postgres) CompleteProposalSubmission(ctx context.Context, proposalID string, result remediation.SubmissionResult) (remediation.Proposal, error) {
+func (p *Postgres) CompleteProposalSubmission(ctx context.Context, proposalID string, result remediation.ExecutionResult) (remediation.Proposal, error) {
+	if result.VerificationStatus == "" {
+		result.VerificationStatus = remediation.VerificationPending
+	}
+	pullRequestState := ""
+	var pullRequestCheckedAt *time.Time
+	if result.PullRequestNumber > 0 {
+		pullRequestState = "open"
+		now := time.Now().UTC()
+		pullRequestCheckedAt = &now
+	}
 	proposal, err := scanProposal(p.pool.QueryRow(ctx, `
 UPDATE nerv.remediation_proposals
 SET submission_status = 'submitted', submission_branch = $2, submission_commit_sha = $3,
-    pull_request_number = $4, pull_request_url = $5, pull_request_state = 'open',
-    pull_request_merged = false, pull_request_checked_at = now(), submission_error = NULL,
-    submitted_at = now(), updated_at = now()
+    pull_request_number = NULLIF($4, 0), pull_request_url = NULLIF($5, ''), pull_request_state = NULLIF($6, ''),
+    pull_request_merged = false, pull_request_checked_at = $7, submission_error = NULL,
+    submitted_at = now(), execution_reference = NULLIF($8, ''), verification_status = $9,
+    verification_message = NULLIF($10, ''), verified_at = $11, updated_at = now()
 WHERE id = $1 AND status = 'approved' AND submission_status = 'submitting'
-RETURNING `+proposalColumns, proposalID, result.Branch, result.CommitSHA, result.PullRequestNumber, result.PullRequestURL))
+RETURNING `+proposalColumns, proposalID, result.Branch, result.CommitSHA, result.PullRequestNumber, result.PullRequestURL,
+		pullRequestState, pullRequestCheckedAt, result.Reference, result.VerificationStatus, result.VerificationMessage, result.VerifiedAt))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return remediation.Proposal{}, fmt.Errorf("%w: remediation proposal submission cannot be completed", remediation.ErrConflict)
 	}
@@ -335,7 +349,7 @@ func scanProposal(row proposalScanner) (remediation.Proposal, error) {
 	var proposal remediation.Proposal
 	var resourceJSON, expectedJSON, desiredJSON []byte
 	if err := row.Scan(
-		&proposal.ID, &proposal.IncidentID, &proposal.ActionKind, &proposal.TargetID,
+		&proposal.ID, &proposal.IncidentID, &proposal.ActionKind, &proposal.TargetID, &proposal.Executor,
 		&proposal.TargetRepository, &proposal.TargetPath, &resourceJSON, &expectedJSON, &desiredJSON,
 		&proposal.Summary, &proposal.Rationale, &proposal.RiskLevel, &proposal.RiskDetail,
 		&proposal.RenderedBefore, &proposal.RenderedAfter, &proposal.RenderedDiff, &proposal.RenderFormat,
@@ -344,7 +358,8 @@ func scanProposal(row proposalScanner) (remediation.Proposal, error) {
 		&proposal.SubmissionStatus, &proposal.SubmissionBranch, &proposal.SubmissionCommitSHA,
 		&proposal.PullRequestNumber, &proposal.PullRequestURL, &proposal.PullRequestState,
 		&proposal.PullRequestMerged, &proposal.PullRequestCheckedAt, &proposal.PullRequestClosedAt, &proposal.PullRequestMergedAt,
-		&proposal.SubmissionError, &proposal.SubmittedAt,
+		&proposal.SubmissionError, &proposal.SubmittedAt, &proposal.ExecutionReference,
+		&proposal.VerificationStatus, &proposal.VerificationMessage, &proposal.VerifiedAt,
 	); err != nil {
 		return remediation.Proposal{}, err
 	}
