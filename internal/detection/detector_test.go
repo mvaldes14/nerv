@@ -36,6 +36,13 @@ func (a *recordingAcceptor) Accept(_ context.Context, req investigation.Request)
 	return investigation.Accepted{ID: "incident", WorkflowID: "workflow", Status: "accepted"}, nil
 }
 
+func TestDetectorRequiresDynamicClientForFluxDetection(t *testing.T) {
+	_, err := New(fake.NewSimpleClientset(), nil, &recordingAcceptor{accepted: make(chan struct{})}, Config{FluxEnabled: true}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err == nil || !strings.Contains(err.Error(), "dynamic Kubernetes client is required") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
 func TestDetectorNamespaceAllowlistFiltersEventsBeforeQueueing(t *testing.T) {
 	client := fake.NewSimpleClientset()
 	acceptor := &recordingAcceptor{accepted: make(chan struct{})}

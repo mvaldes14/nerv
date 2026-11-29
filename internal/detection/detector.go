@@ -117,6 +117,9 @@ func New(client kubernetes.Interface, dynamicClient dynamic.Interface, acceptor 
 		d.fluxFactory = dynamicinformer.NewDynamicSharedInformerFactory(dynamicClient, cfg.Resync)
 		d.fluxKustomizations = d.fluxFactory.ForResource(schema.GroupVersionResource{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"}).Informer()
 		d.fluxHelmReleases = d.fluxFactory.ForResource(schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}).Informer()
+		if d.fluxFactory == nil || d.fluxKustomizations == nil || d.fluxHelmReleases == nil {
+			return nil, fmt.Errorf("initialize Flux informer factory")
+		}
 	}
 	if err := d.registerHandlers(); err != nil {
 		return nil, err

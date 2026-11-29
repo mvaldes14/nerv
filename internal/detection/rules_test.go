@@ -100,6 +100,12 @@ func TestEvaluateWorkloadFailures(t *testing.T) {
 	assertOneFailure(t, EvaluateDaemonSet(daemonSet, RuleConfig{}), FailureDaemonUnavailable)
 }
 
+func TestEvaluateFluxResourceIgnoresEmptyObject(t *testing.T) {
+	if failures := EvaluateFluxResource(&unstructured.Unstructured{}, "Kustomization", RuleConfig{}); len(failures) != 0 {
+		t.Fatalf("empty object produced failures: %+v", failures)
+	}
+}
+
 func TestEvaluateFluxResourceDetectsCurrentNotReadyCondition(t *testing.T) {
 	resource := fluxResource("Kustomization", "broken", 3, 3, false)
 	failures := EvaluateFluxResource(resource, "Kustomization", RuleConfig{})

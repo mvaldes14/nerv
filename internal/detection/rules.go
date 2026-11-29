@@ -127,7 +127,7 @@ func EvaluateDaemonSet(value *appsv1.DaemonSet, cfg RuleConfig) []Failure {
 }
 
 func EvaluateFluxResource(value *unstructured.Unstructured, kind string, cfg RuleConfig) []Failure {
-	if value == nil || value.GetDeletionTimestamp() != nil || maintenanceSuppressed(value.GetAnnotations(), cfg.MaintenanceAnnotation) {
+	if value == nil || len(value.Object) == 0 || value.GetDeletionTimestamp() != nil || maintenanceSuppressed(value.GetAnnotations(), cfg.MaintenanceAnnotation) {
 		return nil
 	}
 	suspended, _, _ := unstructured.NestedBool(value.Object, "spec", "suspend")
