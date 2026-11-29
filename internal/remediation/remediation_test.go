@@ -44,6 +44,9 @@ func (f *fakeStore) CompleteProposalSubmission(_ context.Context, _ string, resu
 	f.completed = result
 	f.proposal.SubmissionStatus = SubmissionSubmitted
 	f.proposal.PullRequestURL = result.PullRequestURL
+	f.proposal.ExecutionReference = result.Reference
+	f.proposal.VerificationStatus = result.VerificationStatus
+	f.proposal.VerificationMessage = result.VerificationMessage
 	return f.proposal, nil
 }
 func (f *fakeStore) FailProposalSubmission(_ context.Context, _ string, message string) error {
@@ -68,6 +71,17 @@ func (f *fakeSubmitter) Submit(_ context.Context, request SubmissionRequest) (Su
 }
 func (f *fakeSubmitter) PullRequestStatus(context.Context, string, int) (PullRequestStatus, error) {
 	return PullRequestStatus{State: "closed"}, f.err
+}
+
+type fakeExecutor struct {
+	request ExecutionRequest
+	result  ExecutionResult
+	err     error
+}
+
+func (f *fakeExecutor) Execute(_ context.Context, request ExecutionRequest) (ExecutionResult, error) {
+	f.request = request
+	return f.result, f.err
 }
 
 func testConfig() Config {
@@ -112,8 +126,8 @@ func TestCreateBuildsTrustedDeterministicProjection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if proposal.TargetRepository != "mvaldes14/k8s-apps" || proposal.TargetPath != "apps/checkout/deployment.yaml" {
-		t.Fatalf("trusted target = %s %s", proposal.TargetRepository, proposal.TargetPath)
+	if proposal.Executor != ExecutorGitOps || proposal.TargetRepository != "mvaldes14/k8s-apps" || proposal.TargetPath != "apps/checkout/deployment.yaml" {
+		t.Fatalf("trusted target = %s %s %s", proposal.Executor, proposal.TargetRepository, proposal.TargetPath)
 	}
 	wantBefore := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: checkout\n  namespace: apps\nspec:\n  replicas: 2\n"
 	if proposal.RenderedBefore != wantBefore {
@@ -129,6 +143,30 @@ func TestCreateBuildsTrustedDeterministicProjection(t *testing.T) {
 	}
 	if got := proposal.ExpiresAt.Sub(time.Now().UTC()); got < 9*time.Minute || got > 11*time.Minute {
 		t.Fatalf("expiry delta = %s", got)
+	}
+}
+
+func TestCreateBuildsKubernetesRollingRestartProjection(t *testing.T) {
+	config, err := ParseConfig(ExecutorKubernetes, "", `[{"id":"checkout","resource":{"api_version":"apps/v1","kind":"Deployment","namespace":"apps","name":"checkout"}}]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(config, &fakeStore{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := validRequest()
+	req.ActionKind = ActionRestartWorkload
+	req.Desired.Replicas = nil
+	proposal, err := service.Create(context.Background(), "incident-1", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proposal.ExpectedState.Replicas != proposal.DesiredChange.Replicas || proposal.DesiredChange.RestartToken == "" {
+		t.Fatalf("proposal states = %+v -> %+v", proposal.ExpectedState, proposal.DesiredChange)
+	}
+	if !strings.Contains(proposal.RenderedDiff, "+        nerv.io/restartedAt:") {
+		t.Fatalf("restart diff missing annotation:\n%s", proposal.RenderedDiff)
 	}
 }
 
@@ -154,6 +192,7 @@ func TestCreateValidationRejectsMutationSurfaceAndUnsafeValues(t *testing.T) {
 		change func(*CreateRequest)
 	}{
 		{name: "unknown action", change: func(r *CreateRequest) { r.ActionKind = "kubectl/v1" }},
+		{name: "restart requires kubernetes executor", change: func(r *CreateRequest) { r.ActionKind = ActionRestartWorkload }},
 		{name: "unknown target", change: func(r *CreateRequest) { r.TargetID = "other" }},
 		{name: "missing expected", change: func(r *CreateRequest) { r.Expected.Replicas = nil }},
 		{name: "replicas too high", change: func(r *CreateRequest) { r.Desired.Replicas = intPointer(1001) }},
@@ -234,14 +273,14 @@ func TestDecisionPersistsSharedBearerSubject(t *testing.T) {
 
 func TestSubmitCreatesPullRequestForApprovedProposal(t *testing.T) {
 	store := &fakeStore{proposal: Proposal{
-		ID: "proposal-1", Status: StatusApproved, SubmissionStatus: SubmissionNotSubmitted,
-		TargetRepository: "mvaldes14/k8s-apps", TargetPath: "overlays/nerv/deployment.yaml",
-		TargetResource: Resource{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "nerv", Name: "nerv"},
+		ID: "proposal-1", TargetID: "checkout", Executor: ExecutorGitOps, Status: StatusApproved, SubmissionStatus: SubmissionNotSubmitted,
+		TargetRepository: "mvaldes14/k8s-apps", TargetPath: "apps/checkout/deployment.yaml",
+		TargetResource: Resource{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "apps", Name: "checkout"},
 		ExpectedState:  ReplicaState{Replicas: 1}, DesiredChange: ReplicaState{Replicas: 2},
 		Summary: "scale nerv", Rationale: "validated",
 	}}
 	submitter := &fakeSubmitter{result: SubmissionResult{Branch: "nerv/remediation-proposal1", CommitSHA: "abc", PullRequestNumber: 108, PullRequestURL: "https://github.test/pr/108"}}
-	service, err := NewService(testConfig(), store, submitter)
+	service, err := NewService(testConfig(), store, NewGitOpsExecutor(submitter))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,10 +296,35 @@ func TestSubmitCreatesPullRequestForApprovedProposal(t *testing.T) {
 	}
 }
 
+func TestSubmitExecutesKubernetesRemediation(t *testing.T) {
+	store := &fakeStore{proposal: Proposal{
+		ID: "proposal-1", TargetID: "checkout", Executor: ExecutorKubernetes, Status: StatusApproved, SubmissionStatus: SubmissionNotSubmitted,
+		TargetRepository: "kubernetes/native", TargetPath: "apps/deployment/checkout",
+		TargetResource: Resource{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "apps", Name: "checkout"},
+		ExpectedState:  ReplicaState{Replicas: 2}, DesiredChange: ReplicaState{Replicas: 3},
+	}}
+	executor := &fakeExecutor{result: ExecutionResult{Reference: "apps/v1/Deployment/apps/checkout@2", VerificationStatus: VerificationSucceeded, VerificationMessage: "ready"}}
+	config, err := ParseConfig(ExecutorKubernetes, "", `[{"id":"checkout","resource":{"api_version":"apps/v1","kind":"Deployment","namespace":"apps","name":"checkout"}}]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(config, store, executor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proposal, err := service.Submit(context.Background(), "proposal-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if executor.request.DesiredReplicas != 3 || proposal.ExecutionReference == "" || proposal.VerificationStatus != VerificationSucceeded {
+		t.Fatalf("request=%+v proposal=%+v", executor.request, proposal)
+	}
+}
+
 func TestRefreshPullRequestPersistsClosedState(t *testing.T) {
-	store := &fakeStore{proposal: Proposal{ID: "proposal-1", Status: StatusApproved, SubmissionStatus: SubmissionSubmitted, TargetRepository: "mvaldes14/k8s-apps", PullRequestNumber: 111}}
+	store := &fakeStore{proposal: Proposal{ID: "proposal-1", TargetID: "checkout", Executor: ExecutorGitOps, Status: StatusApproved, SubmissionStatus: SubmissionSubmitted, TargetRepository: "mvaldes14/k8s-apps", TargetPath: "apps/checkout/deployment.yaml", TargetResource: Resource{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "apps", Name: "checkout"}, PullRequestNumber: 111}}
 	submitter := &fakeSubmitter{}
-	service, err := NewService(testConfig(), store, submitter)
+	service, err := NewService(testConfig(), store, NewGitOpsExecutor(submitter))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,9 +338,9 @@ func TestRefreshPullRequestPersistsClosedState(t *testing.T) {
 }
 
 func TestSubmitRecordsFailure(t *testing.T) {
-	store := &fakeStore{proposal: Proposal{ID: "proposal-1", Status: StatusApproved, SubmissionStatus: SubmissionNotSubmitted}}
+	store := &fakeStore{proposal: Proposal{ID: "proposal-1", TargetID: "checkout", Executor: ExecutorGitOps, Status: StatusApproved, SubmissionStatus: SubmissionNotSubmitted, TargetRepository: "mvaldes14/k8s-apps", TargetPath: "apps/checkout/deployment.yaml", TargetResource: Resource{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "apps", Name: "checkout"}}}
 	submitter := &fakeSubmitter{err: errors.New("github unavailable")}
-	service, err := NewService(testConfig(), store, submitter)
+	service, err := NewService(testConfig(), store, NewGitOpsExecutor(submitter))
 	if err != nil {
 		t.Fatal(err)
 	}

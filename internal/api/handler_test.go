@@ -82,6 +82,9 @@ func (f *fakeRemediationService) Reject(_ context.Context, _ string, req remedia
 func (f *fakeRemediationService) Submit(context.Context, string) (remediation.Proposal, error) {
 	return f.proposal, f.err
 }
+func (f *fakeRemediationService) Execute(context.Context, string) (remediation.Proposal, error) {
+	return f.proposal, f.err
+}
 func (f *fakeRemediationService) RefreshPullRequest(context.Context, string) (remediation.Proposal, error) {
 	return f.proposal, f.err
 }
@@ -338,6 +341,7 @@ func TestRemediationRoutesRequireBearerAuthentication(t *testing.T) {
 		{method: http.MethodPost, path: "/remediation-proposals/proposal-1/approve"},
 		{method: http.MethodPost, path: "/remediation-proposals/proposal-1/reject"},
 		{method: http.MethodPost, path: "/remediation-proposals/proposal-1/submit"},
+		{method: http.MethodPost, path: "/remediation-proposals/proposal-1/execute"},
 		{method: http.MethodPost, path: "/remediation-proposals/proposal-1/refresh"},
 	} {
 		t.Run(test.method+" "+test.path, func(t *testing.T) {
@@ -369,6 +373,7 @@ func TestRemediationEndpointsReturnProposalData(t *testing.T) {
 		{name: "get", method: http.MethodGet, path: "/remediation-proposals/proposal-1", want: http.StatusOK},
 		{name: "reject", method: http.MethodPost, path: "/remediation-proposals/proposal-1/reject", body: `{"actor":"alice","comment":"not now"}`, want: http.StatusOK},
 		{name: "submit", method: http.MethodPost, path: "/remediation-proposals/proposal-1/submit", want: http.StatusOK},
+		{name: "execute", method: http.MethodPost, path: "/remediation-proposals/proposal-1/execute", want: http.StatusOK},
 		{name: "refresh", method: http.MethodPost, path: "/remediation-proposals/proposal-1/refresh", want: http.StatusOK},
 	}
 	for _, test := range tests {
@@ -471,7 +476,7 @@ func TestOperatorUIRendersSuppressionAsPolicyOutcome(t *testing.T) {
 			t.Fatalf("app.js must not contain %q", forbidden)
 		}
 	}
-	for _, required := range []string{"loadRemediationQueue", "rendered_diff", "window.confirm", "Approve", "Reject", "Submit GitHub PR", "/auth/check", "evidenceDisclosure", "renderStructuredValue", "Recommended action", "Decision and execution details"} {
+	for _, required := range []string{"loadRemediationQueue", "rendered_diff", "window.confirm", "Approve", "Reject", "Submit GitHub PR", "Execute Kubernetes change", "verification_status", "/auth/check", "evidenceDisclosure", "renderStructuredValue", "Recommended action", "Decision and execution details"} {
 		if !strings.Contains(script, required) {
 			t.Errorf("app.js does not contain %q", required)
 		}

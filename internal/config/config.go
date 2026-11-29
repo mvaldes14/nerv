@@ -180,7 +180,11 @@ func Load() (Config, error) {
 	if cfg.OTLPInsecure, err = boolOr("OTEL_EXPORTER_OTLP_INSECURE", true); err != nil {
 		return Config{}, err
 	}
-	if cfg.Remediation, err = remediation.ParseConfig(os.Getenv("NERV_GITOPS_REPOSITORY"), os.Getenv("NERV_GITOPS_TARGETS_JSON")); err != nil {
+	remediationTargets := os.Getenv("NERV_REMEDIATION_TARGETS_JSON")
+	if strings.TrimSpace(remediationTargets) == "" {
+		remediationTargets = os.Getenv("NERV_GITOPS_TARGETS_JSON")
+	}
+	if cfg.Remediation, err = remediation.ParseConfig(os.Getenv("NERV_REMEDIATION_EXECUTOR"), os.Getenv("NERV_GITOPS_REPOSITORY"), remediationTargets); err != nil {
 		return Config{}, err
 	}
 	cfg.GitHubApp = githubapp.Config{
@@ -210,8 +214,8 @@ func (c Config) Validate() error {
 	if githubValues != 0 && githubValues != 3 {
 		return fmt.Errorf("NERV_GITHUB_APP_ID, NERV_GITHUB_APP_INSTALLATION_ID, and NERV_GITHUB_APP_PRIVATE_KEY must be configured together")
 	}
-	if githubValues == 3 && c.Remediation.Repository == "" {
-		return fmt.Errorf("GitHub App submission requires GitOps remediation targets")
+	if githubValues == 3 && c.Remediation.Executor != remediation.ExecutorGitOps {
+		return fmt.Errorf("GitHub App submission requires gitops remediation executor")
 	}
 	if c.HTTPTimeout <= 0 || c.AgentTimeout <= 0 || c.AgentModelTimeout <= 0 || c.AgentToolTimeout <= 0 {
 		return fmt.Errorf("HTTP and agent timeouts must be positive")

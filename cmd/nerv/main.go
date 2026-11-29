@@ -163,16 +163,29 @@ func buildService(ctx context.Context, cfg config.Config, logger *slog.Logger) (
 		cleanup()
 		return nil, nil, nil, nil, err
 	}
-	var remediationSubmitter remediation.Submitter
-	if cfg.GitHubApp.AppID != "" {
-		githubClient, githubErr := githubapp.New(cfg.GitHubApp)
-		if githubErr != nil {
-			cleanup()
-			return nil, nil, nil, nil, fmt.Errorf("configure GitHub App client: %w", githubErr)
+	var remediationExecutor remediation.Executor
+	switch cfg.Remediation.Executor {
+	case remediation.ExecutorGitOps:
+		if cfg.GitHubApp.AppID != "" {
+			githubClient, githubErr := githubapp.New(cfg.GitHubApp)
+			if githubErr != nil {
+				cleanup()
+				return nil, nil, nil, nil, fmt.Errorf("configure GitHub App client: %w", githubErr)
+			}
+			remediationExecutor = remediation.NewGitOpsExecutor(githubClient)
 		}
-		remediationSubmitter = githubClient
+	case remediation.ExecutorKubernetes:
+		if kubeClient == nil {
+			cleanup()
+			return nil, nil, nil, nil, fmt.Errorf("configure Kubernetes remediation executor: Kubernetes client is unavailable")
+		}
+		remediationExecutor, err = remediation.NewKubernetesExecutor(kubeClient.Clientset(), 2*time.Minute)
+		if err != nil {
+			cleanup()
+			return nil, nil, nil, nil, fmt.Errorf("configure Kubernetes remediation executor: %w", err)
+		}
 	}
-	remediationSvc, err := remediation.NewService(cfg.Remediation, postgres, remediationSubmitter)
+	remediationSvc, err := remediation.NewService(cfg.Remediation, postgres, remediationExecutor)
 	if err != nil {
 		cleanup()
 		return nil, nil, nil, nil, fmt.Errorf("configure remediation service: %w", err)

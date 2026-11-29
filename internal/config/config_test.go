@@ -56,7 +56,19 @@ func TestLoadGitOpsTargets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Remediation.Repository != "mvaldes14/k8s-apps" || len(cfg.Remediation.Targets) != 1 {
+	if cfg.Remediation.Executor != "gitops" || cfg.Remediation.Repository != "mvaldes14/k8s-apps" || len(cfg.Remediation.Targets) != 1 {
+		t.Fatalf("remediation config = %+v", cfg.Remediation)
+	}
+}
+
+func TestLoadKubernetesRemediationTargets(t *testing.T) {
+	t.Setenv("NERV_REMEDIATION_EXECUTOR", "kubernetes")
+	t.Setenv("NERV_REMEDIATION_TARGETS_JSON", `[{"id":"checkout","resource":{"api_version":"apps/v1","kind":"Deployment","namespace":"apps","name":"checkout"}}]`)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Remediation.Executor != "kubernetes" || cfg.Remediation.Targets[0].Path != "apps/deployment/checkout" {
 		t.Fatalf("remediation config = %+v", cfg.Remediation)
 	}
 }

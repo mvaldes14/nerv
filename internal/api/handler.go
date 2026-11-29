@@ -38,6 +38,7 @@ type remediationService interface {
 	Approve(context.Context, string, remediation.DecisionRequest, string) (remediation.Proposal, error)
 	Reject(context.Context, string, remediation.DecisionRequest, string) (remediation.Proposal, error)
 	Submit(context.Context, string) (remediation.Proposal, error)
+	Execute(context.Context, string) (remediation.Proposal, error)
 	RefreshPullRequest(context.Context, string) (remediation.Proposal, error)
 }
 
@@ -93,6 +94,7 @@ func (h *Handler) routes() {
 	h.mux.Handle("POST /remediation-proposals/{id}/approve", h.requireAuth(http.HandlerFunc(h.approveRemediationProposal)))
 	h.mux.Handle("POST /remediation-proposals/{id}/reject", h.requireAuth(http.HandlerFunc(h.rejectRemediationProposal)))
 	h.mux.Handle("POST /remediation-proposals/{id}/submit", h.requireAuth(http.HandlerFunc(h.submitRemediationProposal)))
+	h.mux.Handle("POST /remediation-proposals/{id}/execute", h.requireAuth(http.HandlerFunc(h.executeRemediationProposal)))
 	h.mux.Handle("POST /remediation-proposals/{id}/refresh", h.requireAuth(http.HandlerFunc(h.refreshRemediationPullRequest)))
 }
 
@@ -347,6 +349,19 @@ func (h *Handler) submitRemediationProposal(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	proposal, err := h.remediation.Submit(r.Context(), r.PathValue("id"))
+	if err != nil {
+		h.writeRemediationError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, proposal)
+}
+
+func (h *Handler) executeRemediationProposal(w http.ResponseWriter, r *http.Request) {
+	if h.remediation == nil {
+		writeError(w, http.StatusServiceUnavailable, "remediation service unavailable")
+		return
+	}
+	proposal, err := h.remediation.Execute(r.Context(), r.PathValue("id"))
 	if err != nil {
 		h.writeRemediationError(w, err)
 		return

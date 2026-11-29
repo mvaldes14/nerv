@@ -102,6 +102,33 @@ func TestRemediationProposalRequiresCompletedIncidentAndValidEvidence(t *testing
 	}
 }
 
+func TestKubernetesRestartProposalPersistsEqualReplicaState(t *testing.T) {
+	postgres := openIntegrationPostgres(t)
+	incidentID := uuid.NewString()
+	createCompletedIncident(t, postgres, incidentID)
+	config, err := remediation.ParseConfig(remediation.ExecutorKubernetes, "", `[{"id":"checkout","resource":{"api_version":"apps/v1","kind":"Deployment","namespace":"apps","name":"checkout"}}]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := remediation.NewService(config, postgres)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := 2
+	proposal, err := service.Create(context.Background(), incidentID, remediation.CreateRequest{
+		ActionKind: remediation.ActionRestartWorkload, TargetID: "checkout",
+		Expected: remediation.ReplicaInput{Replicas: &expected}, Summary: "Restart checkout",
+		Rationale: "Recover stuck connections", Risk: remediation.RiskInput{Level: "medium", Detail: "Rolling disruption"},
+		EvidenceOrdinals: []int{0}, TTLSeconds: 600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proposal.Executor != remediation.ExecutorKubernetes || proposal.ExpectedState.Replicas != proposal.DesiredChange.Replicas || proposal.DesiredChange.RestartToken == "" {
+		t.Fatalf("proposal = %+v", proposal)
+	}
+}
+
 func TestRemediationProposalPersistenceQueryAndStateTransitions(t *testing.T) {
 	postgres := openIntegrationPostgres(t)
 	incidentID := uuid.NewString()
@@ -112,7 +139,7 @@ func TestRemediationProposalPersistenceQueryAndStateTransitions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created.Status != remediation.StatusPending || len(created.Evidence) != 2 {
+	if created.Status != remediation.StatusPending || created.Executor != remediation.ExecutorGitOps || len(created.Evidence) != 2 {
 		t.Fatalf("created proposal = %+v", created)
 	}
 	if _, err := postgres.pool.Exec(context.Background(), `UPDATE nerv.evidence SET summary = 'changed after proposal' WHERE incident_id = $1 AND ordinal = 0`, incidentID); err != nil {
@@ -159,7 +186,7 @@ func TestRemediationProposalPersistenceQueryAndStateTransitions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if submitted.SubmissionStatus != remediation.SubmissionSubmitted || submitted.PullRequestNumber != 108 || submitted.PullRequestURL == "" || submitted.SubmittedAt == nil {
+	if submitted.SubmissionStatus != remediation.SubmissionSubmitted || submitted.VerificationStatus != remediation.VerificationPending || submitted.PullRequestNumber != 108 || submitted.PullRequestURL == "" || submitted.SubmittedAt == nil {
 		t.Fatalf("submitted proposal = %+v", submitted)
 	}
 	closedAt := time.Now().UTC()

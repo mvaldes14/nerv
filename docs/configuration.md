@@ -21,8 +21,10 @@ NERV reads configuration from environment variables. The Kubernetes manifests lo
 | `NERV_GOTIFY_TOKEN` | empty | Gotify application token |
 | `NERV_NOTIFICATION_DEBOUNCE` | `2m` | Quiet period before one digest is sent for a burst of autonomous detector incidents |
 | `NERV_HTTP_TIMEOUT` | `30s` | General outbound HTTP timeout |
-| `NERV_GITOPS_REPOSITORY` | empty | Trusted `owner/repository` copied into remediation proposals; configure with targets |
-| `NERV_GITOPS_TARGETS_JSON` | empty | Trusted target allowlist containing IDs, relative YAML paths, and exact apps/v1 workload identities |
+| `NERV_REMEDIATION_EXECUTOR` | inferred | `gitops` or `kubernetes`; defaults to `gitops` when legacy GitOps variables are configured |
+| `NERV_REMEDIATION_TARGETS_JSON` | empty | Generic trusted target allowlist; Kubernetes-native targets need no repository path |
+| `NERV_GITOPS_REPOSITORY` | empty | Trusted `owner/repository`; required only by the `gitops` executor |
+| `NERV_GITOPS_TARGETS_JSON` | empty | Legacy alias for `NERV_REMEDIATION_TARGETS_JSON` |
 | `NERV_GITHUB_APP_ID` | empty | GitHub App ID; configure together with installation ID and private key |
 | `NERV_GITHUB_APP_INSTALLATION_ID` | empty | Installation ID scoped to the trusted repository |
 | `NERV_GITHUB_APP_PRIVATE_KEY` | empty | RSA private key PEM; secret value supplied through Vault/ESO |
@@ -62,20 +64,51 @@ NERV reads configuration from environment variables. The Kubernetes manifests lo
 
 Agent and admission limits must be positive and within built-in safety caps. Startup fails on invalid values. Configure both price variables together; configuring a per-investigation or daily cost ceiling without both prices also fails startup. When prices are absent, token limits still apply and findings report cost accounting as `unknown_disabled` rather than inventing a cost.
 
-## GitOps remediation proposal configuration
+## Remediation executor configuration
 
-Both GitOps variables must be empty (feature disabled) or configured together. Target IDs must be unique. Paths must be clean relative `.yaml` or `.yml` paths: absolute paths, `..`, backslashes, and empty path segments are rejected. Resources are limited to `apps/v1` `Deployment` and `StatefulSet` identities.
+Target IDs must be unique and resources are limited to exact `apps/v1` `Deployment` and `StatefulSet` identities. Requests select only configured `target_id`; repository, path, resource identity, raw patches, commands, URLs, and caller-rendered diffs are never accepted. Approval changes PostgreSQL state only. Execution remains a separate explicit operator action.
+
+### GitOps executor
 
 ```bash
+NERV_REMEDIATION_EXECUTOR=gitops
 NERV_GITOPS_REPOSITORY=mvaldes14/k8s-apps
-NERV_GITOPS_TARGETS_JSON='[{"id":"checkout","path":"apps/checkout/deployment.yaml","resource":{"api_version":"apps/v1","kind":"Deployment","namespace":"apps","name":"checkout"}}]'
+NERV_REMEDIATION_TARGETS_JSON='[{"id":"checkout","path":"apps/checkout/deployment.yaml","resource":{"api_version":"apps/v1","kind":"Deployment","namespace":"apps","name":"checkout"}}]'
 NERV_GITHUB_APP_ID=5905005
 NERV_GITHUB_APP_INSTALLATION_ID=185399975
 NERV_GITHUB_APP_PRIVATE_KEY='-----BEGIN RSA PRIVATE KEY-----...'
 NERV_GITHUB_BASE_BRANCH=main
 ```
 
-Requests select only configured `target_id`; repository, path, resource identity, raw patches, commands, URLs, file content, and caller-rendered diffs are never accepted. Proposals store deterministic manifest projections, unified diffs, evidence snapshots, and approval/rejection state in PostgreSQL. Approval alone changes only PostgreSQL state. An explicit submit action then verifies the base-branch manifest still matches `expected_state`, creates a deterministic branch, changes only the allowlisted resource's `spec.replicas`, commits, and opens a pull request. NERV cannot merge the PR and retains read-only Kubernetes RBAC.
+GitOps paths must be clean relative `.yaml` or `.yml` paths. Execution verifies repository state, creates a deterministic branch, changes only the allowlisted resource's `spec.replicas`, commits, and opens a pull request. NERV cannot merge it and Kubernetes RBAC remains read-only.
+
+### Kubernetes-native executor
+
+```bash
+NERV_REMEDIATION_EXECUTOR=kubernetes
+NERV_REMEDIATION_TARGETS_JSON='[{"id":"checkout","resource":{"api_version":"apps/v1","kind":"Deployment","namespace":"apps","name":"checkout"}}]'
+```
+
+Kubernetes-native execution supports `set_workload_replicas/v1` and `restart_workload/v1`. Scaling checks live replicas against `expected_state`, dry-runs, updates only the workload `/scale` subresource, and waits for readiness. Rolling restart checks expected replicas, dry-runs a Pod-template annotation update, and verifies the new rollout. Execution reference and verification outcome are persisted. Use namespace-scoped Roles granting only `get` and `update` on `deployments/scale` and `statefulsets/scale`; keep workload identities restricted by configuration.
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: nerv-remediation
+  namespace: apps
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets"]
+    resourceNames: ["checkout"]
+    verbs: ["get", "update"]
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale", "statefulsets/scale"]
+    resourceNames: ["checkout"]
+    verbs: ["get", "update"]
+```
+
+Bind this Role only to the NERV ServiceAccount used by a Kubernetes-native installation. Do not use this mode for resources managed by Flux, Argo CD, or another reconciler because it may revert the direct change.
 
 ## Durable admission behavior
 

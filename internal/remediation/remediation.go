@@ -18,6 +18,7 @@ import (
 
 const (
 	ActionSetWorkloadReplicas = "set_workload_replicas/v1"
+	ActionRestartWorkload     = "restart_workload/v1"
 	RenderManifestProjection  = "manifest_projection/v1"
 
 	StatusPending  = "pending"
@@ -45,6 +46,13 @@ const (
 	RiskLevelLow    = "low"
 	RiskLevelMedium = "medium"
 	RiskLevelHigh   = "high"
+
+	ExecutorGitOps     = "gitops"
+	ExecutorKubernetes = "kubernetes"
+
+	VerificationPending   = "pending"
+	VerificationSucceeded = "succeeded"
+	VerificationFailed    = "failed"
 )
 
 var (
@@ -79,26 +87,53 @@ type Target struct {
 }
 
 type Config struct {
+	Executor   string   `json:"executor"`
 	Repository string   `json:"repository"`
 	Targets    []Target `json:"targets"`
 }
 
-func ParseConfig(repository, targetsJSON string) (Config, error) {
-	config := Config{Repository: strings.TrimSpace(repository)}
+func ParseConfig(values ...string) (Config, error) {
+	var executor, repository, targetsJSON string
+	switch len(values) {
+	case 2:
+		repository, targetsJSON = values[0], values[1]
+	case 3:
+		executor, repository, targetsJSON = values[0], values[1], values[2]
+	default:
+		return Config{}, fmt.Errorf("ParseConfig requires repository and targets, with optional executor")
+	}
+	config := Config{Executor: strings.TrimSpace(executor), Repository: strings.TrimSpace(repository)}
 	targetsJSON = strings.TrimSpace(targetsJSON)
-	if config.Repository == "" && targetsJSON == "" {
+	if config.Executor == "" && config.Repository == "" && targetsJSON == "" {
 		return config, nil
 	}
-	if config.Repository == "" || targetsJSON == "" {
-		return Config{}, fmt.Errorf("NERV_GITOPS_REPOSITORY and NERV_GITOPS_TARGETS_JSON must be configured together")
+	if config.Executor == "" {
+		config.Executor = ExecutorGitOps
+	}
+	if targetsJSON == "" {
+		return Config{}, fmt.Errorf("remediation targets must be configured")
+	}
+	if config.Executor == ExecutorGitOps && config.Repository == "" {
+		return Config{}, fmt.Errorf("NERV_GITOPS_REPOSITORY is required for gitops remediation")
+	}
+	if config.Executor == ExecutorKubernetes {
+		config.Repository = "kubernetes/native"
 	}
 	decoder := json.NewDecoder(strings.NewReader(targetsJSON))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&config.Targets); err != nil {
-		return Config{}, fmt.Errorf("decode NERV_GITOPS_TARGETS_JSON: %w", err)
+		return Config{}, fmt.Errorf("decode remediation targets: %w", err)
 	}
 	if err := requireJSONEOF(decoder); err != nil {
-		return Config{}, fmt.Errorf("decode NERV_GITOPS_TARGETS_JSON: %w", err)
+		return Config{}, fmt.Errorf("decode remediation targets: %w", err)
+	}
+	if config.Executor == ExecutorKubernetes {
+		for i := range config.Targets {
+			if config.Targets[i].Path == "" {
+				resource := config.Targets[i].Resource
+				config.Targets[i].Path = fmt.Sprintf("%s/%s/%s", resource.Namespace, strings.ToLower(resource.Kind), resource.Name)
+			}
+		}
 	}
 	if err := config.Validate(); err != nil {
 		return Config{}, err
@@ -107,38 +142,46 @@ func ParseConfig(repository, targetsJSON string) (Config, error) {
 }
 
 func (c Config) Validate() error {
-	if c.Repository == "" && len(c.Targets) == 0 {
+	if c.Executor == "" && c.Repository == "" && len(c.Targets) == 0 {
 		return nil
 	}
-	if !repositoryPattern.MatchString(c.Repository) {
+	if c.Executor == "" {
+		c.Executor = ExecutorGitOps
+	}
+	if c.Executor != ExecutorGitOps && c.Executor != ExecutorKubernetes {
+		return fmt.Errorf("NERV_REMEDIATION_EXECUTOR must be gitops or kubernetes")
+	}
+	if c.Executor == ExecutorGitOps && !repositoryPattern.MatchString(c.Repository) {
 		return fmt.Errorf("NERV_GITOPS_REPOSITORY must be an owner/repository name")
 	}
 	if len(c.Targets) == 0 {
-		return fmt.Errorf("NERV_GITOPS_TARGETS_JSON must contain at least one target")
+		return fmt.Errorf("remediation targets must contain at least one target")
 	}
 	seen := make(map[string]struct{}, len(c.Targets))
 	for i, target := range c.Targets {
 		if target.ID == "" || len(target.ID) > 128 {
-			return fmt.Errorf("GitOps target %d id must contain 1 to 128 characters", i)
+			return fmt.Errorf("remediation target %d id must contain 1 to 128 characters", i)
 		}
 		if _, exists := seen[target.ID]; exists {
-			return fmt.Errorf("GitOps target id %q is duplicated", target.ID)
+			return fmt.Errorf("remediation target id %q is duplicated", target.ID)
 		}
 		seen[target.ID] = struct{}{}
-		if err := validateTargetPath(target.Path); err != nil {
-			return fmt.Errorf("GitOps target %q path: %w", target.ID, err)
+		if c.Executor == ExecutorGitOps {
+			if err := validateTargetPath(target.Path); err != nil {
+				return fmt.Errorf("GitOps target %q path: %w", target.ID, err)
+			}
 		}
 		if target.Resource.APIVersion != "apps/v1" {
-			return fmt.Errorf("GitOps target %q api_version must be apps/v1", target.ID)
+			return fmt.Errorf("remediation target %q api_version must be apps/v1", target.ID)
 		}
 		if target.Resource.Kind != "Deployment" && target.Resource.Kind != "StatefulSet" {
-			return fmt.Errorf("GitOps target %q kind must be Deployment or StatefulSet", target.ID)
+			return fmt.Errorf("remediation target %q kind must be Deployment or StatefulSet", target.ID)
 		}
 		if strings.TrimSpace(target.Resource.Namespace) == "" || strings.TrimSpace(target.Resource.Name) == "" {
-			return fmt.Errorf("GitOps target %q namespace and name are required", target.ID)
+			return fmt.Errorf("remediation target %q namespace and name are required", target.ID)
 		}
 		if len(target.Resource.Namespace) > 253 || len(target.Resource.Name) > 253 {
-			return fmt.Errorf("GitOps target %q namespace and name must not exceed 253 characters", target.ID)
+			return fmt.Errorf("remediation target %q namespace and name must not exceed 253 characters", target.ID)
 		}
 	}
 	return nil
@@ -188,7 +231,8 @@ type ReplicaInput struct {
 }
 
 type ReplicaState struct {
-	Replicas int `json:"replicas"`
+	Replicas     int    `json:"replicas"`
+	RestartToken string `json:"restart_token,omitempty"`
 }
 
 type RiskInput struct {
@@ -220,26 +264,59 @@ type Evidence struct {
 	Summary                 string `json:"summary"`
 }
 
-type SubmissionRequest struct {
+type ExecutionRequest struct {
 	ProposalID       string
+	ActionKind       string
 	Repository       string
 	Path             string
 	Resource         Resource
 	ExpectedReplicas int
 	DesiredReplicas  int
+	RestartToken     string
 	Summary          string
 	Rationale        string
 }
 
-type SubmissionResult struct {
-	Branch            string
-	CommitSHA         string
-	PullRequestNumber int
-	PullRequestURL    string
+type ExecutionResult struct {
+	Branch              string
+	CommitSHA           string
+	PullRequestNumber   int
+	PullRequestURL      string
+	Reference           string
+	VerificationStatus  string
+	VerificationMessage string
+	VerifiedAt          *time.Time
+}
+
+type SubmissionRequest = ExecutionRequest
+type SubmissionResult = ExecutionResult
+
+type Executor interface {
+	Execute(context.Context, ExecutionRequest) (ExecutionResult, error)
 }
 
 type Submitter interface {
-	Submit(context.Context, SubmissionRequest) (SubmissionResult, error)
+	Submit(context.Context, ExecutionRequest) (ExecutionResult, error)
+}
+
+type gitOpsExecutor struct{ submitter Submitter }
+
+func NewGitOpsExecutor(submitter Submitter) Executor { return &gitOpsExecutor{submitter: submitter} }
+
+func (e *gitOpsExecutor) Execute(ctx context.Context, request ExecutionRequest) (ExecutionResult, error) {
+	result, err := e.submitter.Submit(ctx, request)
+	if result.VerificationStatus == "" {
+		result.VerificationStatus = VerificationPending
+	}
+	return result, err
+}
+
+func (e *gitOpsExecutor) PullRequestStatus(ctx context.Context, repository string, number int) (PullRequestStatus, error) {
+	tracker, ok := e.submitter.(SubmissionTracker)
+	if !ok {
+		return PullRequestStatus{}, invalid("GitHub App status tracking is not configured")
+	}
+	return tracker.PullRequestStatus(ctx, repository, number)
 }
 
 type PullRequestStatus struct {
@@ -258,6 +335,7 @@ type Proposal struct {
 	IncidentID           string       `json:"incident_id"`
 	ActionKind           string       `json:"action_kind"`
 	TargetID             string       `json:"target_id"`
+	Executor             string       `json:"executor"`
 	TargetRepository     string       `json:"target_repository"`
 	TargetPath           string       `json:"target_path"`
 	TargetResource       Resource     `json:"target_resource"`
@@ -291,6 +369,10 @@ type Proposal struct {
 	PullRequestMergedAt  *time.Time   `json:"pull_request_merged_at,omitempty"`
 	SubmissionError      string       `json:"submission_error,omitempty"`
 	SubmittedAt          *time.Time   `json:"submitted_at,omitempty"`
+	ExecutionReference   string       `json:"execution_reference,omitempty"`
+	VerificationStatus   string       `json:"verification_status,omitempty"`
+	VerificationMessage  string       `json:"verification_message,omitempty"`
+	VerifiedAt           *time.Time   `json:"verified_at,omitempty"`
 	Evidence             []Evidence   `json:"evidence"`
 }
 
@@ -301,37 +383,49 @@ type Store interface {
 	GetProposal(ctx context.Context, proposalID string) (Proposal, error)
 	DecideProposal(ctx context.Context, proposalID, status, actor, authSubject, comment string) (Proposal, error)
 	BeginProposalSubmission(ctx context.Context, proposalID string) (Proposal, error)
-	CompleteProposalSubmission(ctx context.Context, proposalID string, result SubmissionResult) (Proposal, error)
+	CompleteProposalSubmission(ctx context.Context, proposalID string, result ExecutionResult) (Proposal, error)
 	FailProposalSubmission(ctx context.Context, proposalID, message string) error
 	UpdateProposalPullRequestStatus(ctx context.Context, proposalID string, status PullRequestStatus) (Proposal, error)
 }
 
 type Service struct {
-	config    Config
-	targets   map[string]Target
-	store     Store
-	submitter Submitter
-	tracker   SubmissionTracker
+	config   Config
+	targets  map[string]Target
+	store    Store
+	executor Executor
+	tracker  SubmissionTracker
 }
 
-func NewService(config Config, store Store, submitters ...Submitter) (*Service, error) {
+func NewService(config Config, store Store, configuredExecutors ...Executor) (*Service, error) {
 	if store == nil {
 		return nil, errors.New("remediation store is required")
 	}
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
+	if config.Executor == "" && len(config.Targets) > 0 {
+		config.Executor = ExecutorGitOps
+	}
+	if config.Executor == ExecutorKubernetes {
+		config.Repository = "kubernetes/native"
+		for i := range config.Targets {
+			if config.Targets[i].Path == "" {
+				resource := config.Targets[i].Resource
+				config.Targets[i].Path = fmt.Sprintf("%s/%s/%s", resource.Namespace, strings.ToLower(resource.Kind), resource.Name)
+			}
+		}
+	}
 	targets := make(map[string]Target, len(config.Targets))
 	for _, target := range config.Targets {
 		targets[target.ID] = target
 	}
-	var submitter Submitter
+	var executor Executor
 	var tracker SubmissionTracker
-	if len(submitters) > 0 {
-		submitter = submitters[0]
-		tracker, _ = submitter.(SubmissionTracker)
+	if len(configuredExecutors) > 0 {
+		executor = configuredExecutors[0]
+		tracker, _ = executor.(SubmissionTracker)
 	}
-	return &Service{config: config, targets: targets, store: store, submitter: submitter, tracker: tracker}, nil
+	return &Service{config: config, targets: targets, store: store, executor: executor, tracker: tracker}, nil
 }
 
 func (s *Service) Create(ctx context.Context, incidentID string, req CreateRequest) (Proposal, error) {
@@ -343,12 +437,16 @@ func (s *Service) Create(ctx context.Context, incidentID string, req CreateReque
 		recordError(span, err)
 		return Proposal{}, err
 	}
+	restartToken := ""
+	if req.ActionKind == ActionRestartWorkload {
+		restartToken = time.Now().UTC().Format(time.RFC3339Nano)
+	}
 	before, err := renderManifest(target.Resource, expected)
 	if err != nil {
 		recordError(span, err)
 		return Proposal{}, err
 	}
-	after, err := renderManifest(target.Resource, desired)
+	after, err := renderManifestWithRestart(target.Resource, desired, restartToken)
 	if err != nil {
 		recordError(span, err)
 		return Proposal{}, err
@@ -357,11 +455,12 @@ func (s *Service) Create(ctx context.Context, incidentID string, req CreateReque
 		IncidentID:       incidentID,
 		ActionKind:       req.ActionKind,
 		TargetID:         target.ID,
+		Executor:         s.config.Executor,
 		TargetRepository: s.config.Repository,
 		TargetPath:       target.Path,
 		TargetResource:   target.Resource,
 		ExpectedState:    ReplicaState{Replicas: expected},
-		DesiredChange:    ReplicaState{Replicas: desired},
+		DesiredChange:    ReplicaState{Replicas: desired, RestartToken: restartToken},
 		Summary:          strings.TrimSpace(req.Summary),
 		Rationale:        strings.TrimSpace(req.Rationale),
 		RiskLevel:        req.Risk.Level,
@@ -431,10 +530,14 @@ func (s *Service) Reject(ctx context.Context, proposalID string, req DecisionReq
 }
 
 func (s *Service) Submit(ctx context.Context, proposalID string) (Proposal, error) {
-	ctx, span := tracer.Start(ctx, "remediation.submit")
+	return s.Execute(ctx, proposalID)
+}
+
+func (s *Service) Execute(ctx context.Context, proposalID string) (Proposal, error) {
+	ctx, span := tracer.Start(ctx, "remediation.execute")
 	defer span.End()
-	if s.submitter == nil {
-		err := invalid("GitHub App submission is not configured")
+	if s.executor == nil {
+		err := invalid("remediation executor is not configured")
 		recordError(span, err)
 		return Proposal{}, err
 	}
@@ -446,15 +549,22 @@ func (s *Service) Submit(ctx context.Context, proposalID string) (Proposal, erro
 	if existing.SubmissionStatus == SubmissionSubmitted {
 		return existing, nil
 	}
+	target, allowed := s.targets[existing.TargetID]
+	if !allowed || existing.Executor != s.config.Executor || existing.TargetResource != target.Resource || existing.TargetPath != target.Path {
+		err := fmt.Errorf("%w: remediation target is no longer allowlisted for executor %q", ErrConflict, s.config.Executor)
+		recordError(span, err)
+		return Proposal{}, err
+	}
 	proposal, err := s.store.BeginProposalSubmission(ctx, proposalID)
 	if err != nil {
 		recordError(span, err)
 		return Proposal{}, err
 	}
-	result, err := s.submitter.Submit(ctx, SubmissionRequest{
-		ProposalID: proposal.ID, Repository: proposal.TargetRepository, Path: proposal.TargetPath,
+	result, err := s.executor.Execute(ctx, ExecutionRequest{
+		ProposalID: proposal.ID, ActionKind: proposal.ActionKind, Repository: proposal.TargetRepository, Path: proposal.TargetPath,
 		Resource: proposal.TargetResource, ExpectedReplicas: proposal.ExpectedState.Replicas,
-		DesiredReplicas: proposal.DesiredChange.Replicas, Summary: proposal.Summary, Rationale: proposal.Rationale,
+		DesiredReplicas: proposal.DesiredChange.Replicas, RestartToken: proposal.DesiredChange.RestartToken,
+		Summary: proposal.Summary, Rationale: proposal.Rationale,
 	})
 	if err != nil {
 		message := err.Error()
@@ -531,23 +641,32 @@ func (s *Service) validateCreate(incidentID string, req CreateRequest) (Target, 
 		return Target{}, 0, 0, 0, invalid("incident id is required")
 	}
 	if len(s.targets) == 0 {
-		return Target{}, 0, 0, 0, invalid("GitOps remediation is not configured")
+		return Target{}, 0, 0, 0, invalid("remediation is not configured")
 	}
-	if req.ActionKind != ActionSetWorkloadReplicas {
-		return Target{}, 0, 0, 0, invalid("action_kind must be %s", ActionSetWorkloadReplicas)
+	if req.ActionKind != ActionSetWorkloadReplicas && req.ActionKind != ActionRestartWorkload {
+		return Target{}, 0, 0, 0, invalid("action_kind must be %s or %s", ActionSetWorkloadReplicas, ActionRestartWorkload)
+	}
+	if req.ActionKind == ActionRestartWorkload && s.config.Executor != ExecutorKubernetes {
+		return Target{}, 0, 0, 0, invalid("%s requires the kubernetes remediation executor", ActionRestartWorkload)
 	}
 	target, ok := s.targets[req.TargetID]
 	if !ok {
 		return Target{}, 0, 0, 0, invalid("target_id is not allowlisted")
 	}
-	if req.Expected.Replicas == nil || req.Desired.Replicas == nil {
-		return Target{}, 0, 0, 0, invalid("expected.replicas and desired.replicas are required")
+	if req.Expected.Replicas == nil {
+		return Target{}, 0, 0, 0, invalid("expected.replicas is required")
 	}
-	expected, desired := *req.Expected.Replicas, *req.Desired.Replicas
+	expected, desired := *req.Expected.Replicas, *req.Expected.Replicas
+	if req.ActionKind == ActionSetWorkloadReplicas {
+		if req.Desired.Replicas == nil {
+			return Target{}, 0, 0, 0, invalid("desired.replicas is required")
+		}
+		desired = *req.Desired.Replicas
+	}
 	if expected < MinReplicas || expected > MaxReplicas || desired < MinReplicas || desired > MaxReplicas {
 		return Target{}, 0, 0, 0, invalid("replicas must be between %d and %d", MinReplicas, MaxReplicas)
 	}
-	if expected == desired {
+	if req.ActionKind == ActionSetWorkloadReplicas && expected == desired {
 		return Target{}, 0, 0, 0, invalid("expected.replicas and desired.replicas must differ")
 	}
 	if err := boundedRequired("summary", req.Summary, MaxSummaryLength); err != nil {
@@ -600,12 +719,29 @@ func renderManifest(resource Resource, replicas int) (string, error) {
 	return fmt.Sprintf("apiVersion: %s\nkind: %s\nmetadata:\n  name: %s\n  namespace: %s\nspec:\n  replicas: %d\n", resource.APIVersion, resource.Kind, resource.Name, resource.Namespace, replicas), nil
 }
 
+func renderManifestWithRestart(resource Resource, replicas int, restartToken string) (string, error) {
+	manifest, err := renderManifest(resource, replicas)
+	if err != nil || restartToken == "" {
+		return manifest, err
+	}
+	manifest = strings.TrimSuffix(manifest, "\n")
+	return manifest + "\n  template:\n    metadata:\n      annotations:\n        nerv.io/restartedAt: " + restartToken + "\n", nil
+}
+
 func renderDiff(targetPath, before, after string) string {
 	beforeLines := strings.Split(strings.TrimSuffix(before, "\n"), "\n")
 	afterLines := strings.Split(strings.TrimSuffix(after, "\n"), "\n")
 	var builder strings.Builder
 	fmt.Fprintf(&builder, "--- a/%s\n+++ b/%s\n@@ -1,%d +1,%d @@\n", targetPath, targetPath, len(beforeLines), len(afterLines))
-	for i := range beforeLines {
+	for i := 0; i < max(len(beforeLines), len(afterLines)); i++ {
+		if i >= len(beforeLines) {
+			fmt.Fprintf(&builder, "+%s\n", afterLines[i])
+			continue
+		}
+		if i >= len(afterLines) {
+			fmt.Fprintf(&builder, "-%s\n", beforeLines[i])
+			continue
+		}
 		if beforeLines[i] == afterLines[i] {
 			fmt.Fprintf(&builder, " %s\n", beforeLines[i])
 			continue
