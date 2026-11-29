@@ -6,11 +6,16 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/mvaldes14/nerv/internal/investigation"
@@ -18,8 +23,8 @@ import (
 
 func TestAgentToolDefinitionsAreStrict(t *testing.T) {
 	tools := NewWithClient(fake.NewClientset()).Definitions()
-	if len(tools) != 7 {
-		t.Fatalf("definitions = %d, want 7", len(tools))
+	if len(tools) != 11 {
+		t.Fatalf("definitions = %d, want 11", len(tools))
 	}
 	for _, tool := range tools {
 		if !tool.Function.Strict {
@@ -100,6 +105,63 @@ func TestAgentListWorkloadsPreservesCountWithinOutputLimit(t *testing.T) {
 	}
 }
 
+func TestAgentFluxDiagnosticsFindNotReadyResources(t *testing.T) {
+	gvr := schema.GroupVersionResource{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"}
+	ready := fluxObject("healthy", "True", "ReconciliationSucceeded", "main@sha1:abc")
+	failed := fluxObject("broken", "False", "BuildFailed", "main@sha1:def")
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{gvr: "KustomizationList"}, ready, failed)
+	client := NewWithClients(fake.NewClientset(), dynamicClient)
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "flux-1", Function: investigation.ToolCallFunction{Name: "list_flux_resources", Arguments: `{"kind":"kustomization","namespace":"flux-system","status":"not_ready","limit":20,"max_bytes":4096}`}})
+	if result.Error != "" {
+		t.Fatal(result.Error)
+	}
+	if !strings.Contains(result.Content, `"name":"broken"`) || !strings.Contains(result.Content, `"reason":"BuildFailed"`) || strings.Contains(result.Content, `"name":"healthy"`) {
+		t.Fatalf("unexpected Flux result: %s", result.Content)
+	}
+}
+
+func TestAgentWarningEventsDiscoverNamespaceFailures(t *testing.T) {
+	now := time.Now().UTC()
+	client := NewWithClient(fake.NewClientset(
+		&corev1.Event{ObjectMeta: metav1.ObjectMeta{Name: "old", Namespace: "apps"}, Type: corev1.EventTypeWarning, Reason: "FailedMount", Message: "missing secret", InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "api-1"}, LastTimestamp: metav1.NewTime(now.Add(-time.Minute))},
+		&corev1.Event{ObjectMeta: metav1.ObjectMeta{Name: "new", Namespace: "apps"}, Type: corev1.EventTypeWarning, Reason: "Unhealthy", Message: "readiness failed", InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "api-2"}, LastTimestamp: metav1.NewTime(now)},
+		&corev1.Event{ObjectMeta: metav1.ObjectMeta{Name: "normal", Namespace: "apps"}, Type: corev1.EventTypeNormal, Reason: "Pulled", Message: "image pulled"},
+	))
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "events-1", Function: investigation.ToolCallFunction{Name: "list_warning_events", Arguments: `{"namespace":"apps","limit":1,"max_bytes":4096}`}})
+	if result.Error != "" {
+		t.Fatal(result.Error)
+	}
+	if !strings.Contains(result.Content, "Unhealthy") || strings.Contains(result.Content, "FailedMount") || strings.Contains(result.Content, "Pulled") {
+		t.Fatalf("unexpected warning events: %s", result.Content)
+	}
+}
+
+func TestAgentServiceDependenciesTraceEndpointsAndPods(t *testing.T) {
+	ready := true
+	client := NewWithClient(fake.NewClientset(
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "apps"}, Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "api"}, Ports: []corev1.ServicePort{{Name: "http", Port: 80}}}},
+		&discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: "api-abc", Namespace: "apps", Labels: map[string]string{"kubernetes.io/service-name": "api"}}, AddressType: discoveryv1.AddressTypeIPv4, Endpoints: []discoveryv1.Endpoint{{Addresses: []string{"10.42.0.10"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}, TargetRef: &corev1.ObjectReference{Kind: "Pod", Name: "api-1"}}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "api-1", Namespace: "apps", Labels: map[string]string{"app": "api"}}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
+	))
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "service-1", Function: investigation.ToolCallFunction{Name: "get_service_dependencies", Arguments: `{"namespace":"apps","name":"api","max_bytes":8192}`}})
+	if result.Error != "" {
+		t.Fatal(result.Error)
+	}
+	for _, want := range []string{`"ready_endpoint_count":1`, `"api-abc"`, `"api-1"`} {
+		if !strings.Contains(result.Content, want) {
+			t.Fatalf("service dependencies missing %s: %s", want, result.Content)
+		}
+	}
+}
+
+func fluxObject(name, ready, reason, revision string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kustomize.toolkit.fluxcd.io/v1", "kind": "Kustomization",
+		"metadata": map[string]any{"name": name, "namespace": "flux-system", "generation": int64(2)},
+		"status":   map[string]any{"observedGeneration": int64(2), "lastAppliedRevision": revision, "conditions": []any{map[string]any{"type": "Ready", "status": ready, "reason": reason, "message": reason}}},
+	}}
+}
+
 func TestBoundJSONBytesReturnsUsablePreview(t *testing.T) {
 	content := boundJSONBytes([]byte(`{"ok":true,"result":"`+strings.Repeat(`\"value\"`, 1000)+`"}`), 256)
 	if len(content) > 256 || strings.Contains(content, "tool output exceeded") || !json.Valid([]byte(content)) {
@@ -121,6 +183,7 @@ func TestAgentToolsRejectUnsafeAndMalformedCalls(t *testing.T) {
 		{Function: investigation.ToolCallFunction{Name: "get_owner_chain", Arguments: `{"namespace":"default","name":"pod","max_bytes":2048}`}},
 		{Function: investigation.ToolCallFunction{Name: "get_owner_chain", Arguments: `not-json`}},
 		{Function: investigation.ToolCallFunction{Name: "get_node", Arguments: `{"name":"node","max_bytes":512,"extra":true}`}},
+		{Function: investigation.ToolCallFunction{Name: "list_flux_resources", Arguments: `{"kind":"Kustomization","namespace":"flux-system","status":"all","limit":20,"max_bytes":512}`}},
 	}
 	for _, call := range tests {
 		result := client.Execute(context.Background(), call)

@@ -83,10 +83,12 @@ Model receives only explicit typed read operations:
 
 - list Pods, Deployments, StatefulSets, and DaemonSets in one namespace or all namespaces
 - describe Pods, Deployments, StatefulSets, DaemonSets, and Nodes
-- list attached Kubernetes Events
+- list attached Kubernetes Events or recent namespace-wide Warning events
 - current and previous Pod logs
 - Pod owner chain
 - get Node status summary
+- list and inspect Flux Kustomizations, HelmReleases, GitRepositories, and HelmRepositories
+- trace a Service through EndpointSlices to selector-matched Pods
 
 Schemas reject extra properties and bound selectors, discovery count, log tails, and output bytes. Resource summaries exclude environment variables, annotations, managed fields, and full Pod specs. No shell, exec, Helm, arbitrary URL, generic resource client, Secret/ConfigMap read, or mutation tool exists.
 
@@ -139,7 +141,7 @@ NERV checks for a recorded successful delivery before sending again. A process f
 
 ## Security boundary
 
-The Kubernetes ServiceAccount has `get`, `list`, and `watch` permissions only. The base ClusterRole covers Pods, Pod logs, Events, Nodes, Deployments, ReplicaSets, StatefulSets, and DaemonSets.
+The Kubernetes ServiceAccount has `get`, `list`, and `watch` permissions only. The base ClusterRole covers Pods, Pod logs, Events, Nodes, Services, EndpointSlices, Deployments, ReplicaSets, StatefulSets, DaemonSets, and approved Flux reconciliation resources.
 
 The base role is cluster-wide. A production overlay should replace it with namespace-scoped Roles when NERV only monitors an allowlist of namespaces.
 
