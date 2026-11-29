@@ -1,12 +1,14 @@
 package detection
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 func TestEvaluatePodDeterministicFailures(t *testing.T) {
@@ -96,6 +98,55 @@ func TestEvaluateWorkloadFailures(t *testing.T) {
 	assertOneFailure(t, EvaluateDeployment(deployment, RuleConfig{}), FailureDeploymentUnavailable)
 	assertOneFailure(t, EvaluateStatefulSet(statefulSet, RuleConfig{}), FailureStatefulUnavailable)
 	assertOneFailure(t, EvaluateDaemonSet(daemonSet, RuleConfig{}), FailureDaemonUnavailable)
+}
+
+func TestEvaluateFluxResourceIgnoresEmptyObject(t *testing.T) {
+	if failures := EvaluateFluxResource(&unstructured.Unstructured{}, "Kustomization", RuleConfig{}); len(failures) != 0 {
+		t.Fatalf("empty object produced failures: %+v", failures)
+	}
+}
+
+func TestEvaluateFluxResourceDetectsCurrentNotReadyCondition(t *testing.T) {
+	resource := fluxResource("Kustomization", "broken", 3, 3, false)
+	failures := EvaluateFluxResource(resource, "Kustomization", RuleConfig{})
+	assertOneFailure(t, failures, FailureFluxKustomization)
+	if failures[0].Reason != "BuildFailed" || !strings.Contains(failures[0].Summary, "manifest generation failed") {
+		t.Fatalf("failure = %+v", failures[0])
+	}
+}
+
+func TestEvaluateFluxResourceIgnoresTransientSuspendedAndMaintenanceStates(t *testing.T) {
+	tests := []*unstructured.Unstructured{
+		fluxResource("Kustomization", "reconciling", 3, 2, false),
+		fluxResource("HelmRelease", "ready", 3, 3, true),
+		fluxResource("Kustomization", "suspended", 3, 3, false),
+		fluxResource("Kustomization", "maintenance", 3, 3, false),
+		fluxResource("Kustomization", "dependency", 3, 3, false),
+	}
+	_ = unstructured.SetNestedField(tests[2].Object, true, "spec", "suspend")
+	tests[3].SetAnnotations(map[string]string{"nerv.io/maintenance": "true"})
+	conditions, _, _ := unstructured.NestedSlice(tests[4].Object, "status", "conditions")
+	conditions[0].(map[string]any)["reason"] = "DependencyNotReady"
+	_ = unstructured.SetNestedSlice(tests[4].Object, conditions, "status", "conditions")
+	for _, resource := range tests {
+		if got := EvaluateFluxResource(resource, resource.GetKind(), RuleConfig{MaintenanceAnnotation: "nerv.io/maintenance"}); len(got) != 0 {
+			t.Errorf("%s produced failures: %+v", resource.GetName(), got)
+		}
+	}
+}
+
+func fluxResource(kind, name string, generation, observed int64, ready bool) *unstructured.Unstructured {
+	status := "False"
+	reason := "BuildFailed"
+	message := "manifest generation failed"
+	if ready {
+		status, reason, message = "True", "ReconciliationSucceeded", "applied"
+	}
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kustomize.toolkit.fluxcd.io/v1", "kind": kind,
+		"metadata": map[string]any{"name": name, "namespace": "flux-system", "generation": generation},
+		"status":   map[string]any{"observedGeneration": observed, "conditions": []any{map[string]any{"type": "Ready", "status": status, "reason": reason, "message": message}}},
+	}}
 }
 
 func TestEvaluateWorkloadWaitsForObservedGeneration(t *testing.T) {

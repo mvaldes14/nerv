@@ -11,6 +11,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
+	dynamicinformer "k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
@@ -38,28 +42,32 @@ type Config struct {
 	Namespaces            []string
 	MaintenanceAnnotation string
 	AcceptTimeout         time.Duration
+	FluxEnabled           bool
 }
 
 type Detector struct {
-	factory      informers.SharedInformerFactory
-	pods         cache.SharedIndexInformer
-	deployments  cache.SharedIndexInformer
-	statefulSets cache.SharedIndexInformer
-	daemonSets   cache.SharedIndexInformer
-	acceptor     Acceptor
-	tracker      *Tracker
-	queue        *boundedQueue
-	clock        Clock
-	logger       *slog.Logger
-	cfg          Config
-	namespaces   map[string]struct{}
+	factory            informers.SharedInformerFactory
+	fluxFactory        dynamicinformer.DynamicSharedInformerFactory
+	fluxKustomizations cache.SharedIndexInformer
+	fluxHelmReleases   cache.SharedIndexInformer
+	pods               cache.SharedIndexInformer
+	deployments        cache.SharedIndexInformer
+	statefulSets       cache.SharedIndexInformer
+	daemonSets         cache.SharedIndexInformer
+	acceptor           Acceptor
+	tracker            *Tracker
+	queue              *boundedQueue
+	clock              Clock
+	logger             *slog.Logger
+	cfg                Config
+	namespaces         map[string]struct{}
 }
 
 type realClock struct{}
 
 func (realClock) Now() time.Time { return time.Now() }
 
-func New(client kubernetes.Interface, acceptor Acceptor, cfg Config, logger *slog.Logger) (*Detector, error) {
+func New(client kubernetes.Interface, dynamicClient dynamic.Interface, acceptor Acceptor, cfg Config, logger *slog.Logger) (*Detector, error) {
 	if client == nil || acceptor == nil {
 		return nil, fmt.Errorf("Kubernetes client and investigation acceptor are required")
 	}
@@ -102,6 +110,17 @@ func New(client kubernetes.Interface, acceptor Acceptor, cfg Config, logger *slo
 		cfg:          cfg,
 		namespaces:   namespaces,
 	}
+	if cfg.FluxEnabled {
+		if dynamicClient == nil {
+			return nil, fmt.Errorf("dynamic Kubernetes client is required when Flux detection is enabled")
+		}
+		d.fluxFactory = dynamicinformer.NewDynamicSharedInformerFactory(dynamicClient, cfg.Resync)
+		d.fluxKustomizations = d.fluxFactory.ForResource(schema.GroupVersionResource{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"}).Informer()
+		d.fluxHelmReleases = d.fluxFactory.ForResource(schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}).Informer()
+		if d.fluxFactory == nil || d.fluxKustomizations == nil || d.fluxHelmReleases == nil {
+			return nil, fmt.Errorf("initialize Flux informer factory")
+		}
+	}
 	if err := d.registerHandlers(); err != nil {
 		return nil, err
 	}
@@ -109,14 +128,21 @@ func New(client kubernetes.Interface, acceptor Acceptor, cfg Config, logger *slo
 }
 
 func (d *Detector) registerHandlers() error {
-	items := []struct {
+	type informerRegistration struct {
 		kind     string
 		informer cache.SharedIndexInformer
-	}{
+	}
+	items := []informerRegistration{
 		{"pod", d.pods},
 		{"deployment", d.deployments},
 		{"statefulset", d.statefulSets},
 		{"daemonset", d.daemonSets},
+	}
+	if d.cfg.FluxEnabled {
+		items = append(items,
+			informerRegistration{"flux-kustomization", d.fluxKustomizations},
+			informerRegistration{"flux-helmrelease", d.fluxHelmReleases},
+		)
 	}
 	for _, item := range items {
 		kind := item.kind
@@ -153,7 +179,12 @@ func (d *Detector) Run(ctx context.Context) error {
 	}()
 
 	d.factory.Start(ctx.Done())
-	if !cache.WaitForCacheSync(ctx.Done(), d.pods.HasSynced, d.deployments.HasSynced, d.statefulSets.HasSynced, d.daemonSets.HasSynced) {
+	syncFunctions := []cache.InformerSynced{d.pods.HasSynced, d.deployments.HasSynced, d.statefulSets.HasSynced, d.daemonSets.HasSynced}
+	if d.cfg.FluxEnabled {
+		d.fluxFactory.Start(ctx.Done())
+		syncFunctions = append(syncFunctions, d.fluxKustomizations.HasSynced, d.fluxHelmReleases.HasSynced)
+	}
+	if !cache.WaitForCacheSync(ctx.Done(), syncFunctions...) {
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -163,6 +194,10 @@ func (d *Detector) Run(ctx context.Context) error {
 	d.enqueueStore("deployment", d.deployments)
 	d.enqueueStore("statefulset", d.statefulSets)
 	d.enqueueStore("daemonset", d.daemonSets)
+	if d.cfg.FluxEnabled {
+		d.enqueueStore("flux-kustomization", d.fluxKustomizations)
+		d.enqueueStore("flux-helmrelease", d.fluxHelmReleases)
+	}
 
 	<-ctx.Done()
 	return nil
@@ -242,6 +277,18 @@ func (d *Detector) process(ctx context.Context, key string) {
 		if err == nil {
 			failures = EvaluateDaemonSet(value, rules)
 		}
+	case "flux-kustomization":
+		var value *unstructured.Unstructured
+		value, err = getUnstructured(d.fluxKustomizations, namespace, name)
+		if err == nil {
+			failures = EvaluateFluxResource(value, "Kustomization", rules)
+		}
+	case "flux-helmrelease":
+		var value *unstructured.Unstructured
+		value, err = getUnstructured(d.fluxHelmReleases, namespace, name)
+		if err == nil {
+			failures = EvaluateFluxResource(value, "HelmRelease", rules)
+		}
 	}
 	if err != nil && !apierrors.IsNotFound(err) {
 		d.logger.Warn("failed reading informer cache", "kind", kind, "namespace", namespace, "name", name, "error", err)
@@ -252,7 +299,26 @@ func (d *Detector) process(ctx context.Context, key string) {
 	}
 }
 
+func getUnstructured(informer cache.SharedIndexInformer, namespace, name string) (*unstructured.Unstructured, error) {
+	value, exists, err := informer.GetStore().GetByKey(namespace + "/" + name)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "flux-resource"}, name)
+	}
+	resource, ok := value.(*unstructured.Unstructured)
+	if !ok {
+		return nil, fmt.Errorf("unexpected Flux informer object %T", value)
+	}
+	return resource, nil
+}
+
 func (d *Detector) trigger(ctx context.Context, failure Failure) {
+	failureType := "Kubernetes failure"
+	if strings.HasPrefix(failure.Identity, "flux-") {
+		failureType = "Flux reconciliation failure"
+	}
 	request := investigation.Request{
 		IdempotencyKey: investigation.CorrelationKey(&investigation.Target{
 			Namespace: failure.Namespace,
@@ -260,7 +326,7 @@ func (d *Detector) trigger(ctx context.Context, failure Failure) {
 			Name:      failure.Name,
 			Container: failure.Container,
 		}, failure.Identity),
-		Question: fmt.Sprintf("Investigate autonomous Kubernetes failure: %s. %s", failure.Reason, failure.Summary),
+		Question: fmt.Sprintf("Investigate autonomous %s: %s. %s", failureType, failure.Reason, failure.Summary),
 		Source:   investigation.SourceKubernetesDetector,
 		Target: &investigation.Target{
 			Namespace: failure.Namespace,

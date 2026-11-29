@@ -8,6 +8,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 const (
@@ -19,6 +20,8 @@ const (
 	FailureDeploymentUnavailable = "deployment-unavailable"
 	FailureStatefulUnavailable   = "statefulset-unavailable"
 	FailureDaemonUnavailable     = "daemonset-unavailable"
+	FailureFluxKustomization     = "flux-kustomization-not-ready"
+	FailureFluxHelmRelease       = "flux-helmrelease-not-ready"
 )
 
 type Failure struct {
@@ -121,6 +124,55 @@ func EvaluateDaemonSet(value *appsv1.DaemonSet, cfg RuleConfig) []Failure {
 			fmt.Sprintf("daemonset has %d/%d available replicas", value.Status.NumberAvailable, desired))}
 	}
 	return nil
+}
+
+func EvaluateFluxResource(value *unstructured.Unstructured, kind string, cfg RuleConfig) []Failure {
+	if value == nil || len(value.Object) == 0 || value.GetDeletionTimestamp() != nil || maintenanceSuppressed(value.GetAnnotations(), cfg.MaintenanceAnnotation) {
+		return nil
+	}
+	suspended, _, _ := unstructured.NestedBool(value.Object, "spec", "suspend")
+	if suspended {
+		return nil
+	}
+	observedGeneration, found, _ := unstructured.NestedInt64(value.Object, "status", "observedGeneration")
+	if found && observedGeneration < value.GetGeneration() {
+		return nil
+	}
+	conditions, _, _ := unstructured.NestedSlice(value.Object, "status", "conditions")
+	for _, raw := range conditions {
+		condition, ok := raw.(map[string]any)
+		if !ok || condition["type"] != "Ready" || condition["status"] != "False" {
+			continue
+		}
+		reason, _ := condition["reason"].(string)
+		if reason == "DependencyNotReady" {
+			return nil
+		}
+		message, _ := condition["message"].(string)
+		reason = boundedFailureText(reason, 253)
+		message = boundedFailureText(message, 2048)
+		identity := FailureFluxKustomization
+		if strings.EqualFold(kind, "HelmRelease") {
+			identity = FailureFluxHelmRelease
+		}
+		if strings.TrimSpace(message) == "" {
+			message = fmt.Sprintf("Flux %s is not ready", kind)
+		}
+		return []Failure{{
+			Identity: identity, Kind: kind, Namespace: value.GetNamespace(), Name: value.GetName(), Reason: reason,
+			Summary: fmt.Sprintf("Flux %s reconciliation is not ready: %s", kind, message),
+		}}
+	}
+	return nil
+}
+
+func boundedFailureText(value string, limit int) string {
+	value = strings.TrimSpace(value)
+	runes := []rune(value)
+	if len(runes) <= limit {
+		return value
+	}
+	return string(runes[:limit]) + "…"
 }
 
 func podFailure(pod *corev1.Pod, container, identity, reason, summary string) Failure {

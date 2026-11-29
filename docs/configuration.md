@@ -50,6 +50,7 @@ NERV reads configuration from environment variables. The Kubernetes manifests lo
 | `NERV_ADMISSION_DAILY_MAX_TOKENS` | `240000` | Settled token usage allowed per UTC day before new work is rejected |
 | `NERV_ADMISSION_DAILY_MAX_COST_USD` | `0` | Optional settled daily cost ceiling; zero disables it and nonzero requires model prices |
 | `NERV_DETECTION_ENABLED` | `false` | Run autonomous Kubernetes detection with `serve`; the base manifest enables it explicitly |
+| `NERV_DETECTION_FLUX_ENABLED` | `false` | Watch Flux Kustomizations and HelmReleases for sustained current-generation `Ready=False` conditions |
 | `NERV_DETECTION_PERSISTENCE` | `2m` | Time a deterministic failure must remain present before workflow acceptance |
 | `NERV_DETECTION_COOLDOWN` | `30m` | Minimum interval before a recovered failure identity can open another investigation |
 | `NERV_DETECTION_RESYNC` | `30s` | Informer resync interval used for persistence checks and reconnect reconciliation |
@@ -122,7 +123,7 @@ Operational metrics include `nerv.admission.requests`, `nerv.admission.active`, 
 
 `serve` starts shared informers for Pods, Deployments, StatefulSets, and DaemonSets when detection is explicitly enabled. Initial informer lists reconcile resources that were unhealthy before NERV started. Periodic resyncs re-evaluate persistence without relying on Kubernetes Events and recover state after watch reconnects. Set `NERV_DETECTION_NAMESPACES` before enabling detection in a shared cluster; an empty value watches every namespace.
 
-A condition must remain continuously present for `NERV_DETECTION_PERSISTENCE`. Recovery before that threshold clears it. One active condition opens one workflow; repeated updates and relists are suppressed. Completed incident correlations remain in cooldown for `NERV_DETECTION_COOLDOWN` before they can resolve to a new incident. NERV and recognized external alerts use the same stable PostgreSQL correlation key, so overlapping intake returns the existing DBOS workflow even across watcher restarts.
+A condition must remain continuously present for `NERV_DETECTION_PERSISTENCE`. Recovery before that threshold clears it. Flux detection evaluates only current-generation `Ready=False` conditions, skips suspended or maintenance-annotated objects, and suppresses propagated `DependencyNotReady` failures so the upstream reconciliation failure owns the investigation. One active condition opens one workflow; repeated updates and relists are suppressed. Completed incident correlations remain in cooldown for `NERV_DETECTION_COOLDOWN` before they can resolve to a new incident. NERV and recognized external alerts use the same stable PostgreSQL correlation key, so overlapping intake returns the existing DBOS workflow even across watcher restarts.
 
 Repeated restart detection ignores historical restart counts unless the latest unexpected termination occurred inside `NERV_DETECTION_RESTART_WINDOW`. This prevents a rollout or old node disruption from opening incidents indefinitely.
 

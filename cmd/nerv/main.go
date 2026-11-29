@@ -260,7 +260,7 @@ func runServe(ctx context.Context, args []string, cfg config.Config, svc *invest
 		if kubeClient == nil {
 			logger.Warn("autonomous Kubernetes detection disabled because Kubernetes client is unavailable")
 		} else {
-			detector, err := detection.New(kubeClient.Clientset(), svc, detection.Config{
+			detector, err := detection.New(kubeClient.Clientset(), kubeClient.Dynamic(), svc, detection.Config{
 				Persistence:           cfg.DetectionPersistence,
 				Cooldown:              cfg.DetectionCooldown,
 				Resync:                cfg.DetectionResync,
@@ -271,6 +271,7 @@ func runServe(ctx context.Context, args []string, cfg config.Config, svc *invest
 				Namespaces:            cfg.DetectionNamespaces,
 				MaintenanceAnnotation: cfg.DetectionMaintenanceAnnotation,
 				AcceptTimeout:         cfg.HTTPTimeout,
+				FluxEnabled:           cfg.DetectionFluxEnabled,
 			}, logger)
 			if err != nil {
 				return fmt.Errorf("configure autonomous Kubernetes detection: %w", err)

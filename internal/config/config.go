@@ -52,6 +52,7 @@ type Config struct {
 	AdmissionDailyMaxTokens        int
 	AdmissionDailyMaxCostUSD       float64
 	DetectionEnabled               bool
+	DetectionFluxEnabled           bool
 	DetectionPersistence           time.Duration
 	DetectionCooldown              time.Duration
 	DetectionResync                time.Duration
@@ -154,6 +155,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if cfg.DetectionEnabled, err = boolOr("NERV_DETECTION_ENABLED", false); err != nil {
+		return Config{}, err
+	}
+	if cfg.DetectionFluxEnabled, err = boolOr("NERV_DETECTION_FLUX_ENABLED", false); err != nil {
 		return Config{}, err
 	}
 	if cfg.DetectionPersistence, err = durationOr("NERV_DETECTION_PERSISTENCE", 2*time.Minute); err != nil {

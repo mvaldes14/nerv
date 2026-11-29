@@ -20,6 +20,20 @@ func TestLoadAgentDefaultsAndFallbackDisabled(t *testing.T) {
 	if cfg.LLMFallbackModel != "" {
 		t.Fatalf("fallback model = %q, want disabled", cfg.LLMFallbackModel)
 	}
+	if cfg.DetectionFluxEnabled {
+		t.Fatal("Flux detection enabled by default")
+	}
+}
+
+func TestLoadEnablesFluxDetectionExplicitly(t *testing.T) {
+	t.Setenv("NERV_DETECTION_FLUX_ENABLED", "true")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.DetectionFluxEnabled {
+		t.Fatal("Flux detection was not enabled")
+	}
 }
 
 func TestLoadRejectsUnsafeAgentConfiguration(t *testing.T) {
