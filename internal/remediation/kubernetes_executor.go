@@ -108,7 +108,7 @@ func (e *KubernetesExecutor) restart(ctx context.Context, request ExecutionReque
 		if workload.Spec.Replicas == nil || int(*workload.Spec.Replicas) != request.ExpectedReplicas {
 			return ExecutionResult{}, fmt.Errorf("%w: Deployment has replicas %d, expected %d", ErrConflict, replicaValue(workload.Spec.Replicas), request.ExpectedReplicas)
 		}
-		if workload.Spec.Template.Annotations[restartAnnotation] != request.RestartToken {
+		if workload.Spec.Template.Annotations == nil || workload.Spec.Template.Annotations[restartAnnotation] != request.RestartToken {
 			desired := workload.DeepCopy()
 			if desired.Spec.Template.Annotations == nil {
 				desired.Spec.Template.Annotations = map[string]string{}
@@ -131,7 +131,7 @@ func (e *KubernetesExecutor) restart(ctx context.Context, request ExecutionReque
 		if workload.Spec.Replicas == nil || int(*workload.Spec.Replicas) != request.ExpectedReplicas {
 			return ExecutionResult{}, fmt.Errorf("%w: StatefulSet has replicas %d, expected %d", ErrConflict, replicaValue(workload.Spec.Replicas), request.ExpectedReplicas)
 		}
-		if workload.Spec.Template.Annotations[restartAnnotation] != request.RestartToken {
+		if workload.Spec.Template.Annotations == nil || workload.Spec.Template.Annotations[restartAnnotation] != request.RestartToken {
 			desired := workload.DeepCopy()
 			if desired.Spec.Template.Annotations == nil {
 				desired.Spec.Template.Annotations = map[string]string{}

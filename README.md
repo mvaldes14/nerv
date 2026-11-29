@@ -8,7 +8,7 @@
 
 NERV runs inside a cluster, accepts questions and alerts, autonomously detects sustained Kubernetes failures, gathers evidence, and records each investigation in PostgreSQL. DBOS checkpoints the workflow so it can resume after a restart instead of repeating completed work.
 
-NERV keeps investigation access read-only. It can notify operators and execute human-approved remediation through either a least-privilege GitOps pull request or an optional Kubernetes-native executor for scaling and rolling restarts. Kubernetes-native writes remain separate from model tools and require dedicated narrow RBAC.
+NERV keeps investigation access read-only. It can notify operators and execute human-approved remediation through either a least-privilege GitOps pull request or an optional Kubernetes-native executor (disabled by default) for scaling and rolling restarts. Kubernetes-native writes remain separate from model tools and require dedicated narrow RBAC.
 
 ## How it works
 

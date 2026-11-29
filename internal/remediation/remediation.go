@@ -107,17 +107,8 @@ func ParseConfig(values ...string) (Config, error) {
 	if config.Executor == "" && config.Repository == "" && targetsJSON == "" {
 		return config, nil
 	}
-	if config.Executor == "" {
-		config.Executor = ExecutorGitOps
-	}
 	if targetsJSON == "" {
 		return Config{}, fmt.Errorf("remediation targets must be configured")
-	}
-	if config.Executor == ExecutorGitOps && config.Repository == "" {
-		return Config{}, fmt.Errorf("NERV_GITOPS_REPOSITORY is required for gitops remediation")
-	}
-	if config.Executor == ExecutorKubernetes {
-		config.Repository = "kubernetes/native"
 	}
 	decoder := json.NewDecoder(strings.NewReader(targetsJSON))
 	decoder.DisallowUnknownFields()
@@ -127,7 +118,19 @@ func ParseConfig(values ...string) (Config, error) {
 	if err := requireJSONEOF(decoder); err != nil {
 		return Config{}, fmt.Errorf("decode remediation targets: %w", err)
 	}
+	config = normalizeConfig(config)
+	if err := config.Validate(); err != nil {
+		return Config{}, err
+	}
+	return config, nil
+}
+
+func normalizeConfig(config Config) Config {
+	if config.Executor == "" && (config.Repository != "" || len(config.Targets) > 0) {
+		config.Executor = ExecutorGitOps
+	}
 	if config.Executor == ExecutorKubernetes {
+		config.Repository = "kubernetes/native"
 		for i := range config.Targets {
 			if config.Targets[i].Path == "" {
 				resource := config.Targets[i].Resource
@@ -135,18 +138,13 @@ func ParseConfig(values ...string) (Config, error) {
 			}
 		}
 	}
-	if err := config.Validate(); err != nil {
-		return Config{}, err
-	}
-	return config, nil
+	return config
 }
 
 func (c Config) Validate() error {
+	c = normalizeConfig(c)
 	if c.Executor == "" && c.Repository == "" && len(c.Targets) == 0 {
 		return nil
-	}
-	if c.Executor == "" {
-		c.Executor = ExecutorGitOps
 	}
 	if c.Executor != ExecutorGitOps && c.Executor != ExecutorKubernetes {
 		return fmt.Errorf("NERV_REMEDIATION_EXECUTOR must be gitops or kubernetes")
@@ -400,20 +398,9 @@ func NewService(config Config, store Store, configuredExecutors ...Executor) (*S
 	if store == nil {
 		return nil, errors.New("remediation store is required")
 	}
+	config = normalizeConfig(config)
 	if err := config.Validate(); err != nil {
 		return nil, err
-	}
-	if config.Executor == "" && len(config.Targets) > 0 {
-		config.Executor = ExecutorGitOps
-	}
-	if config.Executor == ExecutorKubernetes {
-		config.Repository = "kubernetes/native"
-		for i := range config.Targets {
-			if config.Targets[i].Path == "" {
-				resource := config.Targets[i].Resource
-				config.Targets[i].Path = fmt.Sprintf("%s/%s/%s", resource.Namespace, strings.ToLower(resource.Kind), resource.Name)
-			}
-		}
 	}
 	targets := make(map[string]Target, len(config.Targets))
 	for _, target := range config.Targets {
