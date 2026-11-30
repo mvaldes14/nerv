@@ -102,6 +102,45 @@ func TestRemediationProposalRequiresCompletedIncidentAndValidEvidence(t *testing
 	}
 }
 
+func TestNotificationBatchBoundsDelayAndReelectsTerminalLeader(t *testing.T) {
+	postgres := openIntegrationPostgres(t)
+	ctx := context.Background()
+	firstID, secondID := uuid.NewString(), uuid.NewString()
+	for _, id := range []string{firstID, secondID} {
+		if _, err := postgres.pool.Exec(ctx, `INSERT INTO nerv.incidents (id, workflow_id, source, question, status) VALUES ($1, $2, $3, 'test', 'running')`, id, "workflow-"+id, investigation.SourceKubernetesDetector); err != nil {
+			t.Fatal(err)
+		}
+	}
+	batchID, leader, err := postgres.QueueNotificationBatch(ctx, firstID, "gotify", time.Second)
+	if err != nil || !leader {
+		t.Fatalf("first queue = batch %q leader %v err %v", batchID, leader, err)
+	}
+	if _, err := postgres.pool.Exec(ctx, `UPDATE nerv.notification_batches SET created_at = now() - interval '10 seconds' WHERE id = $1`, batchID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := postgres.pool.Exec(ctx, `UPDATE nerv.incidents SET status = 'failed' WHERE id = $1`, firstID); err != nil {
+		t.Fatal(err)
+	}
+	secondBatchID, secondLeader, err := postgres.QueueNotificationBatch(ctx, secondID, "gotify", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secondBatchID != batchID || !secondLeader {
+		t.Fatalf("second queue = batch %q leader %v, want batch %q elected leader", secondBatchID, secondLeader, batchID)
+	}
+	var leaderID string
+	var dueAt, createdAt time.Time
+	if err := postgres.pool.QueryRow(ctx, `SELECT leader_incident_id, due_at, created_at FROM nerv.notification_batches WHERE id = $1`, batchID).Scan(&leaderID, &dueAt, &createdAt); err != nil {
+		t.Fatal(err)
+	}
+	if leaderID != secondID {
+		t.Fatalf("leader = %q, want %q", leaderID, secondID)
+	}
+	if dueAt.After(createdAt.Add(5 * time.Second)) {
+		t.Fatalf("due_at %s exceeds maximum batch delay from %s", dueAt, createdAt)
+	}
+}
+
 func TestKubernetesRestartProposalPersistsEqualReplicaState(t *testing.T) {
 	postgres := openIntegrationPostgres(t)
 	incidentID := uuid.NewString()
