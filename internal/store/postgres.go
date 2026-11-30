@@ -956,14 +956,15 @@ func (p *Postgres) QueueNotificationBatch(ctx context.Context, incidentID, sink 
 		return "", false, fmt.Errorf("lock notification batch: %w", err)
 	}
 
-	var batchID, leaderIncidentID string
+	var batchID, leaderIncidentID, leaderStatus string
 	err = tx.QueryRow(ctx, `
-SELECT id, leader_incident_id
-FROM nerv.notification_batches
-WHERE sink = $1 AND state = 'pending'
-ORDER BY created_at
+SELECT b.id, b.leader_incident_id, COALESCE(i.status, 'missing')
+FROM nerv.notification_batches b
+LEFT JOIN nerv.incidents i ON i.id = b.leader_incident_id
+WHERE b.sink = $1 AND b.state = 'pending'
+ORDER BY b.created_at
 LIMIT 1
-FOR UPDATE`, sink).Scan(&batchID, &leaderIncidentID)
+FOR UPDATE OF b`, sink).Scan(&batchID, &leaderIncidentID, &leaderStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		batchID = uuid.NewString()
 		leaderIncidentID = incidentID
@@ -974,6 +975,15 @@ VALUES ($1, $2, $3, now() + $4 * interval '1 millisecond')`, batchID, sink, inci
 	if err != nil {
 		return "", false, fmt.Errorf("resolve notification batch: %w", err)
 	}
+	if leaderStatus == "failed" || leaderStatus == "completed" || leaderStatus == "missing" {
+		leaderIncidentID = incidentID
+		if _, err := tx.Exec(ctx, `
+UPDATE nerv.notification_batches
+SET leader_incident_id = $2, updated_at = now()
+WHERE id = $1`, batchID, incidentID); err != nil {
+			return "", false, fmt.Errorf("re-elect notification batch leader: %w", err)
+		}
+	}
 	if _, err := tx.Exec(ctx, `
 INSERT INTO nerv.notification_batch_items (batch_id, incident_id)
 VALUES ($1, $2)
@@ -982,9 +992,13 @@ ON CONFLICT (batch_id, incident_id) DO NOTHING`, batchID, incidentID); err != ni
 	}
 	if _, err := tx.Exec(ctx, `
 UPDATE nerv.notification_batches
-SET due_at = now() + $2 * interval '1 millisecond', updated_at = now()
+SET due_at = LEAST(
+        now() + $2 * interval '1 millisecond',
+        created_at + ($2 * 5) * interval '1 millisecond'
+    ),
+    updated_at = now()
 WHERE id = $1`, batchID, debounce.Milliseconds()); err != nil {
-		return "", false, fmt.Errorf("extend notification batch debounce: %w", err)
+		return "", false, fmt.Errorf("update bounded notification batch debounce: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", false, fmt.Errorf("commit notification batch: %w", err)
