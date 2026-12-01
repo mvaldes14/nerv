@@ -274,6 +274,9 @@ func TestOperatorUIAndAssetsLoadWithoutAuthentication(t *testing.T) {
 		if response.Code != http.StatusOK {
 			t.Errorf("GET %s status = %d, want %d", path, response.Code, http.StatusOK)
 		}
+		if cacheControl := response.Header().Get("Cache-Control"); cacheControl != "no-store" {
+			t.Errorf("GET %s Cache-Control = %q, want no-store", path, cacheControl)
+		}
 	}
 }
 
