@@ -267,19 +267,22 @@ func TestInvestigationHistoryRejectsInvalidPagination(t *testing.T) {
 
 func TestOperatorUIAndAssetsLoadWithoutAuthentication(t *testing.T) {
 	handler := NewHandler(Dependencies{Service: &fakeInvestigationService{}, AuthToken: "secret"})
-	for _, path := range []string{"/ui/", "/ui/app.js", "/ui/styles.css", "/ui/nerv-mark.svg"} {
+	for _, path := range []string{"/", "/app.js", "/styles.css", "/nerv-mark.svg"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, req)
 		if response.Code != http.StatusOK {
 			t.Errorf("GET %s status = %d, want %d", path, response.Code, http.StatusOK)
 		}
+		if cacheControl := response.Header().Get("Cache-Control"); cacheControl != "no-store" {
+			t.Errorf("GET %s Cache-Control = %q, want no-store", path, cacheControl)
+		}
 	}
 }
 
 func TestOperatorUIStartsBehindAuthenticationGate(t *testing.T) {
 	handler := NewHandler(Dependencies{Service: &fakeInvestigationService{}, AuthToken: "secret"})
-	req := httptest.NewRequest(http.MethodGet, "/ui/", nil)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, req)
 	body := response.Body.String()
@@ -295,7 +298,7 @@ func TestOperatorUIStartsBehindAuthenticationGate(t *testing.T) {
 
 func TestOperatorUIUsesConversationAndDropdownFilters(t *testing.T) {
 	handler := NewHandler(Dependencies{Service: &fakeInvestigationService{}})
-	req := httptest.NewRequest(http.MethodGet, "/ui/", nil)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, req)
 	body := response.Body.String()
@@ -459,7 +462,7 @@ func TestRemediationErrorsMapToContractStatus(t *testing.T) {
 
 func TestOperatorUIRendersSuppressionAsPolicyOutcome(t *testing.T) {
 	handler := NewHandler(Dependencies{Service: &fakeInvestigationService{}})
-	req := httptest.NewRequest(http.MethodGet, "/ui/app.js", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, req)
 	if response.Code != http.StatusOK {
