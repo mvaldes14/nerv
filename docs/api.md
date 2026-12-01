@@ -1,6 +1,6 @@
 # HTTP API
 
-NERV serves JSON over HTTP. All data routes require a bearer token when `NERV_AUTH_TOKEN` is set. `/healthz`, `/readyz`, and the static `/ui/` shell do not require credentials; every API call made by the UI uses the bearer token.
+NERV serves JSON over HTTP. All data routes require a bearer token when `NERV_AUTH_TOKEN` is set. `/healthz`, `/readyz`, and the static `/` UI shell do not require credentials; every API call made by the UI uses the bearer token.
 
 ```http
 Authorization: Bearer <token>
@@ -280,7 +280,7 @@ NERV never merges pull requests, pushes to the base branch, or calls Flux mutati
 
 ## Operator UI
 
-### `GET /ui/`
+### `GET /`
 
 Serves embedded HTML, CSS, and vanilla JavaScript from the same Go binary. The initial screen is an authentication gate; operator panels remain hidden until `GET /auth/check` validates the bearer token. The token is stored only in browser `sessionStorage` with a 30-minute expiry and is never inserted into HTML, JavaScript, URLs, or server logs. Static UI assets are not a security boundary; every data and mutation API remains bearer-protected.
 

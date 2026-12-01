@@ -17,7 +17,7 @@ NERV starts the same investigation workflow from two inputs:
 - `POST /ask` for operator questions
 - `POST /alert` for Alertmanager-compatible webhooks
 - client-go informers for sustained Pod, workload, and optional Flux reconciliation failures
-- the embedded private operator UI at `/ui/`
+- the embedded private operator UI at `/`
 
 For non-suppressed work, bounded durable agent loop lets model discover workloads and choose approved typed read-only tools for status, events, logs, owner chains, nodes, Flux reconciliation, and Service backend dependencies. Operator questions receive local `investigate` decision; alerts and autonomous detections use Decision Gateway to choose whether to suppress, investigate, research, or escalate. Every model round and tool execution is separate DBOS checkpoint. NERV persists executed evidence, structured finding, budget accounting, and Gotify notification.
 
@@ -73,7 +73,7 @@ task db:up
 task run:serve
 ```
 
-Open `http://127.0.0.1:8080/ui/` and enter `NERV_AUTH_TOKEN`. Operator panels remain hidden until token validation succeeds. Console separates freeform Ask, incident history, and remediation review into tabs. UI keeps token in browser `sessionStorage` for at most 30 minutes and calls only NERV HTTP APIs.
+Open `http://127.0.0.1:8080/` and enter `NERV_AUTH_TOKEN`. Operator panels remain hidden until token validation succeeds. Console separates freeform Ask, incident history, and remediation review into tabs. UI keeps token in browser `sessionStorage` for at most 30 minutes and calls only NERV HTTP APIs.
 
 Ask about a pod from the CLI:
 
@@ -104,7 +104,7 @@ The local environment uses the echo provider unless you configure cluster AI ser
 | `POST /remediation-proposals/{id}/reject` | Record human rejection only |
 | `POST /remediation-proposals/{id}/execute` | Execute through configured GitOps or Kubernetes-native executor (`/submit` remains an alias) |
 | `POST /remediation-proposals/{id}/refresh` | Poll and persist PR open/closed/merged state |
-| `GET /ui/` | Embedded operator UI shell (API calls still require bearer authentication) |
+| `GET /` | Embedded operator UI shell (API calls still require bearer authentication) |
 
 Request examples and response fields: [docs/api.md](docs/api.md).
 
