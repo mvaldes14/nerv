@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -30,6 +31,7 @@ type Config struct {
 	DecisionVersion                string
 	GotifyURL                      string
 	GotifyToken                    string
+	UIURL                          string
 	NotificationDebounce           time.Duration
 	HTTPTimeout                    time.Duration
 	AgentMaxRounds                 int
@@ -89,6 +91,7 @@ func Load() (Config, error) {
 		DecisionVersion:                envOr("NERV_DECISION_VERSION", "v1"),
 		GotifyURL:                      os.Getenv("NERV_GOTIFY_URL"),
 		GotifyToken:                    os.Getenv("NERV_GOTIFY_TOKEN"),
+		UIURL:                          strings.TrimSpace(os.Getenv("NERV_UI_URL")),
 		HTTPTimeout:                    httpTimeout,
 		DetectionNamespaces:            listOr("NERV_DETECTION_NAMESPACES", nil),
 		DetectionMaintenanceAnnotation: envOr("NERV_DETECTION_MAINTENANCE_ANNOTATION", "nerv.io/maintenance"),
@@ -206,6 +209,12 @@ func Load() (Config, error) {
 }
 
 func (c Config) Validate() error {
+	if c.UIURL != "" {
+		parsed, err := url.Parse(c.UIURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return fmt.Errorf("NERV_UI_URL must be an absolute HTTP(S) URL without credentials, query, or fragment")
+		}
+	}
 	if err := c.Remediation.Validate(); err != nil {
 		return err
 	}

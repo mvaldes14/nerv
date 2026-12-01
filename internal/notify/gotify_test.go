@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -86,10 +87,14 @@ func (r *memoryRecorder) CompleteNotificationBatch(_ context.Context, _, _, exte
 
 func TestGotifySendDeduplicatesRecordedDelivery(t *testing.T) {
 	requests := 0
+	var payload gotifyRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
 		if r.Header.Get("X-Gotify-Key") != "token" {
 			t.Fatal("missing Gotify token")
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":42}`))
@@ -97,7 +102,7 @@ func TestGotifySendDeduplicatesRecordedDelivery(t *testing.T) {
 	defer server.Close()
 
 	recorder := &memoryRecorder{}
-	client := NewGotify(server.URL, "token", time.Second, 2*time.Minute, recorder)
+	client := NewGotify(server.URL, "token", "https://nerv.example.com", time.Second, 2*time.Minute, recorder)
 	finding := investigation.Finding{ID: "inc-1", WorkflowID: "wf-1", Question: "why", Answer: "because", Decision: investigation.Decision{Action: "investigate"}}
 
 	for range 2 {
@@ -111,6 +116,12 @@ func TestGotifySendDeduplicatesRecordedDelivery(t *testing.T) {
 	}
 	if requests != 1 {
 		t.Fatalf("expected one Gotify request, got %d", requests)
+	}
+	if !strings.Contains(payload.Message, "[Open NERV operator console](https://nerv.example.com/)") {
+		t.Fatalf("message missing UI link: %q", payload.Message)
+	}
+	if got := clickURL(payload.Extras); got != "https://nerv.example.com/" {
+		t.Fatalf("click URL = %q", got)
 	}
 }
 
@@ -128,7 +139,7 @@ func TestGotifyDebouncesDetectorNotificationsIntoBatch(t *testing.T) {
 	defer server.Close()
 
 	recorder := &memoryRecorder{}
-	client := NewGotify(server.URL, "token", time.Second, 20*time.Millisecond, recorder)
+	client := NewGotify(server.URL, "token", "https://nerv.example.com/", time.Second, 20*time.Millisecond, recorder)
 	first := investigation.Finding{ID: "inc-1", Source: investigation.SourceKubernetesDetector, Decision: investigation.Decision{Action: "escalate"}}
 	second := investigation.Finding{ID: "inc-2", Source: investigation.SourceKubernetesDetector, Decision: investigation.Decision{Action: "escalate"}}
 
@@ -152,4 +163,14 @@ func TestGotifyDebouncesDetectorNotificationsIntoBatch(t *testing.T) {
 	if payload.Title != "NERV: 2 related incidents" {
 		t.Fatalf("title = %q", payload.Title)
 	}
+	if got := clickURL(payload.Extras); got != "https://nerv.example.com/" {
+		t.Fatalf("click URL = %q", got)
+	}
+}
+
+func clickURL(extras map[string]any) string {
+	notification, _ := extras["client::notification"].(map[string]any)
+	click, _ := notification["click"].(map[string]any)
+	url, _ := click["url"].(string)
+	return url
 }
