@@ -25,6 +25,17 @@ func TestLoadAgentDefaultsAndFallbackDisabled(t *testing.T) {
 	}
 }
 
+func TestLoadReadsUIURL(t *testing.T) {
+	t.Setenv("NERV_UI_URL", "  https://nerv.example.com/  ")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.UIURL != "https://nerv.example.com/" {
+		t.Fatalf("UI URL = %q", cfg.UIURL)
+	}
+}
+
 func TestLoadEnablesFluxDetectionExplicitly(t *testing.T) {
 	t.Setenv("NERV_DETECTION_FLUX_ENABLED", "true")
 	cfg, err := Load()

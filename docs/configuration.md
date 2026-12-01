@@ -19,6 +19,7 @@ NERV reads configuration from environment variables. The Kubernetes manifests lo
 | `NERV_DECISION_VERSION` | `v1` | Decision contract version |
 | `NERV_GOTIFY_URL` | empty | Gotify base URL; empty disables delivery |
 | `NERV_GOTIFY_TOKEN` | empty | Gotify application token |
+| `NERV_UI_URL` | empty | Public operator-console URL added as a Markdown link and Gotify notification click target |
 | `NERV_NOTIFICATION_DEBOUNCE` | `2m` | Quiet period before one digest is sent for a burst of autonomous detector incidents |
 | `NERV_HTTP_TIMEOUT` | `30s` | General outbound HTTP timeout |
 | `NERV_REMEDIATION_EXECUTOR` | inferred | `gitops` or `kubernetes`; defaults to `gitops` when legacy GitOps variables are configured |
@@ -127,7 +128,7 @@ A condition must remain continuously present for `NERV_DETECTION_PERSISTENCE`. R
 
 Repeated restart detection ignores historical restart counts unless the latest unexpected termination occurred inside `NERV_DETECTION_RESTART_WINDOW`. This prevents a rollout or old node disruption from opening incidents indefinitely.
 
-Autonomous detector findings keep separate incident records, but Gotify delivery uses a sliding `NERV_NOTIFICATION_DEBOUNCE` quiet period. Related findings arriving during that period extend the deadline and produce one cluster-level digest instead of one notification per workload. Operator questions and external alerts remain immediate.
+When `NERV_UI_URL` is set, Gotify messages include an operator-console link and set Gotify's notification click target to the same URL. Autonomous detector findings keep separate incident records, but Gotify delivery uses a sliding `NERV_NOTIFICATION_DEBOUNCE` quiet period. Related findings arriving during that period extend the deadline and produce one cluster-level digest instead of one notification per workload. Operator questions and external alerts remain immediate.
 
 Set the configured maintenance annotation on a Pod or workload to suppress autonomous detection for that resource. Detection resumes after annotation removal and persistence threshold elapses. NERV only reads annotations; it never creates or changes them.
 

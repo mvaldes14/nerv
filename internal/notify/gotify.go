@@ -24,15 +24,17 @@ type AttemptRecorder interface {
 type Gotify struct {
 	baseURL  string
 	token    string
+	uiURL    string
 	client   *http.Client
 	record   AttemptRecorder
 	debounce time.Duration
 }
 
-func NewGotify(baseURL, token string, timeout, debounce time.Duration, recorder AttemptRecorder) *Gotify {
+func NewGotify(baseURL, token, uiURL string, timeout, debounce time.Duration, recorder AttemptRecorder) *Gotify {
 	return &Gotify{
 		baseURL:  strings.TrimRight(baseURL, "/"),
 		token:    token,
+		uiURL:    canonicalUIURL(uiURL),
 		client:   &http.Client{Timeout: timeout},
 		record:   recorder,
 		debounce: debounce,
@@ -68,16 +70,13 @@ func (g *Gotify) Send(ctx context.Context, finding investigation.Finding) (strin
 	}
 	payload := gotifyRequest{
 		Title:    fmt.Sprintf("NERV: %s", actionTitle(finding.Decision.Action)),
-		Message:  formatMessage(finding),
+		Message:  formatMessage(finding, g.uiURL),
 		Priority: priority(finding.Decision.Action),
-		Extras: map[string]any{
-			"client::display": map[string]any{"contentType": "text/markdown"},
-			"nerv": map[string]any{
-				"incident_id": finding.ID,
-				"workflow_id": finding.WorkflowID,
-				"action":      finding.Decision.Action,
-			},
-		},
+		Extras: notificationExtras(g.uiURL, map[string]any{
+			"incident_id": finding.ID,
+			"workflow_id": finding.WorkflowID,
+			"action":      finding.Decision.Action,
+		}),
 	}
 	externalID, err := g.send(ctx, payload)
 	if err != nil {
@@ -124,7 +123,7 @@ func (g *Gotify) sendDetectorBatch(ctx context.Context, finding investigation.Fi
 			}
 			continue
 		}
-		payload := formatBatch(batch)
+		payload := formatBatch(batch, g.uiURL)
 		externalID, err := g.send(ctx, payload)
 		if err != nil {
 			_ = g.record.FailNotificationBatch(ctx, batchID)
@@ -173,11 +172,15 @@ func (g *Gotify) recordAttempt(ctx context.Context, incidentID, externalID, stat
 	return g.record.RecordNotification(ctx, incidentID, "gotify", externalID, status, errorMessage)
 }
 
-func formatMessage(f investigation.Finding) string {
-	return fmt.Sprintf("**Incident:** `%s`\n\n**Question:** %s\n\n**Decision:** `%s`\n\n%s", f.ID, f.Question, f.Decision.Action, f.Answer)
+func formatMessage(f investigation.Finding, uiURL string) string {
+	message := fmt.Sprintf("**Incident:** `%s`\n\n**Question:** %s\n\n**Decision:** `%s`\n\n%s", f.ID, f.Question, f.Decision.Action, f.Answer)
+	if uiURL != "" {
+		message += fmt.Sprintf("\n\n[Open NERV operator console](%s)", uiURL)
+	}
+	return message
 }
 
-func formatBatch(batch investigation.NotificationBatch) gotifyRequest {
+func formatBatch(batch investigation.NotificationBatch, uiURL string) gotifyRequest {
 	highestAction := "investigate"
 	lines := []string{fmt.Sprintf("**%d related Kubernetes incidents**", len(batch.Items)), ""}
 	for i, item := range batch.Items {
@@ -197,19 +200,40 @@ func formatBatch(batch investigation.NotificationBatch) gotifyRequest {
 		lines = append(lines, fmt.Sprintf("- …and %d more", remaining))
 	}
 	lines = append(lines, "", fmt.Sprintf("**Batch:** `%s`", batch.ID))
+	if uiURL != "" {
+		lines = append(lines, "", fmt.Sprintf("[Open NERV operator console](%s)", uiURL))
+	}
 	return gotifyRequest{
 		Title:    fmt.Sprintf("NERV: %d related incidents", len(batch.Items)),
 		Message:  strings.Join(lines, "\n"),
 		Priority: priority(highestAction),
-		Extras: map[string]any{
-			"client::display": map[string]any{"contentType": "text/markdown"},
-			"nerv": map[string]any{
-				"batch_id":       batch.ID,
-				"incident_count": len(batch.Items),
-				"action":         highestAction,
-			},
-		},
+		Extras: notificationExtras(uiURL, map[string]any{
+			"batch_id":       batch.ID,
+			"incident_count": len(batch.Items),
+			"action":         highestAction,
+		}),
 	}
+}
+
+func canonicalUIURL(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	return strings.TrimRight(value, "/") + "/"
+}
+
+func notificationExtras(uiURL string, nerv map[string]any) map[string]any {
+	extras := map[string]any{
+		"client::display": map[string]any{"contentType": "text/markdown"},
+		"nerv":            nerv,
+	}
+	if uiURL != "" {
+		extras["client::notification"] = map[string]any{
+			"click": map[string]any{"url": uiURL},
+		}
+	}
+	return extras
 }
 
 func actionTitle(action string) string {

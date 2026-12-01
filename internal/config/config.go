@@ -30,6 +30,7 @@ type Config struct {
 	DecisionVersion                string
 	GotifyURL                      string
 	GotifyToken                    string
+	UIURL                          string
 	NotificationDebounce           time.Duration
 	HTTPTimeout                    time.Duration
 	AgentMaxRounds                 int
@@ -89,6 +90,7 @@ func Load() (Config, error) {
 		DecisionVersion:                envOr("NERV_DECISION_VERSION", "v1"),
 		GotifyURL:                      os.Getenv("NERV_GOTIFY_URL"),
 		GotifyToken:                    os.Getenv("NERV_GOTIFY_TOKEN"),
+		UIURL:                          strings.TrimSpace(os.Getenv("NERV_UI_URL")),
 		HTTPTimeout:                    httpTimeout,
 		DetectionNamespaces:            listOr("NERV_DETECTION_NAMESPACES", nil),
 		DetectionMaintenanceAnnotation: envOr("NERV_DETECTION_MAINTENANCE_ANNOTATION", "nerv.io/maintenance"),
