@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -208,6 +209,12 @@ func Load() (Config, error) {
 }
 
 func (c Config) Validate() error {
+	if c.UIURL != "" {
+		parsed, err := url.Parse(c.UIURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return fmt.Errorf("NERV_UI_URL must be an absolute HTTP(S) URL without credentials, query, or fragment")
+		}
+	}
 	if err := c.Remediation.Validate(); err != nil {
 		return err
 	}

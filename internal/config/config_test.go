@@ -63,6 +63,10 @@ func TestLoadRejectsUnsafeAgentConfiguration(t *testing.T) {
 		{key: "NERV_ADMISSION_LEASE_TTL", value: "30s"},
 		{key: "NERV_ADMISSION_DAILY_MAX_TOKENS", value: "100000001"},
 		{key: "NERV_ADMISSION_DAILY_MAX_COST_USD", value: "1"},
+		{key: "NERV_UI_URL", value: "not-a-url"},
+		{key: "NERV_UI_URL", value: "ftp://nerv.example.com"},
+		{key: "NERV_UI_URL", value: "https://user:secret@nerv.example.com"},
+		{key: "NERV_UI_URL", value: "https://nerv.example.com/?token=secret"},
 	}
 	for _, test := range tests {
 		t.Run(test.key+"="+test.value, func(t *testing.T) {
