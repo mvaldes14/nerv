@@ -1,0 +1,3 @@
+[pr_description]
+enable_pr_diagram = false
+extra_instructions = "Do not include diagrams, Mermaid, flowcharts, or visual walkthroughs in pull request descriptions. Use concise text and checklists only."
