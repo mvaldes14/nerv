@@ -292,7 +292,7 @@
     button.append(top, text('strong', incident.question || incident.id));
     const meta = document.createElement('div');
     meta.className = 'meta';
-    meta.append(text('span', targetName(incident.target)), text('span', formatTime(incident.updated_at)));
+    meta.append(text('span', formatTime(incident.updated_at)));
     button.append(meta);
     button.addEventListener('click', () => loadIncidentDetail(incident.id));
     return button;
