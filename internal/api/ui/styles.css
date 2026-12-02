@@ -68,10 +68,11 @@ button.danger { color: #fff; background: #9f2942; border: 1px solid #d65670; }
 .filters input, .filters select { margin: 6px 0 0; }
 .filters label { display: block; }
 .incident-list { display: grid; gap: 8px; max-height: 600px; overflow-x: hidden; overflow-y: auto; }
-.incident { width: 100%; min-width: 0; text-align: left; color: var(--text); background: #0d1521; border: 1px solid transparent; padding: 13px; }
+.incident { width: 100%; min-width: 0; overflow-x: hidden; text-align: left; color: var(--text); background: #0d1521; border: 1px solid transparent; padding: 13px; }
 .incident:hover, .incident.active { border-color: var(--accent); background: #131e2e; }
 .incident-top, .meta, .detail-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.incident-top, .incident .meta, .incident-top > * { min-width: 0; overflow-wrap: anywhere; }
+.incident-top, .incident .meta { min-width: 0; overflow-wrap: anywhere; }
+.incident-top > * { min-width: 0; }
 .incident strong { display: -webkit-box; margin: 8px 0 5px; overflow: hidden; overflow-wrap: anywhere; line-height: 1.35; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .meta, .detail-meta, .status-line, .pager { color: var(--muted); font-size: .78rem; }
 .pill { display: inline-flex; padding: 4px 8px; border-radius: 99px; background: rgba(101,214,166,.12); color: var(--good); border: 1px solid rgba(101,214,166,.28); font-size: .72rem; font-weight: 700; }
