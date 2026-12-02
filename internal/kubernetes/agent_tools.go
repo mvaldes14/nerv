@@ -33,7 +33,10 @@ func (c *Client) Definitions() []investigation.ToolDefinition {
 	stringField := func(max int) map[string]any { return map[string]any{"type": "string", "maxLength": max} }
 	maxBytesField := map[string]any{"type": "integer", "minimum": 256, "maximum": maxBytes}
 	return []investigation.ToolDefinition{
-		{Type: "function", Function: investigation.ToolFunction{Name: "list_workloads", Description: "List bounded Pod, Deployment, StatefulSet, and DaemonSet summaries. Empty namespace searches all namespaces. Use name_contains for cluster-wide product discovery. For count questions, set include_items=false and use matched_count only when count_complete is true. This tool does not provide CPU or memory usage.", Strict: true, Parameters: objectSchema(map[string]any{
+		{Type: "function", Function: investigation.ToolFunction{Name: "get_cluster_health", Description: "Summarize current cluster-wide Kubernetes health from API state: node readiness, pod phases/readiness/restarts, workload replica readiness, and recent Warning events. Use for general cluster health questions. Does not provide live CPU, memory, control-plane component, or capacity metrics.", Strict: true, Parameters: objectSchema(map[string]any{
+			"warning_limit": map[string]any{"type": "integer", "minimum": 0, "maximum": 50}, "max_bytes": maxBytesField,
+		}, "warning_limit", "max_bytes")}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "list_workloads", Description: "List bounded Pod, Deployment, StatefulSet, and DaemonSet summaries. Empty namespace searches all namespaces. Use name_contains for cluster-wide product discovery. For pod count questions, set kind=pod, include_items=false, and report matched_count only when count_complete is true. This tool does not provide CPU or memory usage.", Strict: true, Parameters: objectSchema(map[string]any{
 			"namespace": stringField(253), "kind": map[string]any{"type": "string", "enum": []string{"all", "pod", "deployment", "statefulset", "daemonset"}}, "label_selector": stringField(1024), "name_contains": stringField(253), "include_items": map[string]any{"type": "boolean"}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": maxBytesField,
 		}, "namespace", "kind", "label_selector", "name_contains", "include_items", "limit", "max_bytes")}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "describe_resource", Description: "Read a bounded status summary for an approved Kubernetes resource kind.", Strict: true, Parameters: objectSchema(map[string]any{
@@ -65,6 +68,11 @@ func logSchema(stringField func(int) map[string]any, maxBytesField map[string]an
 	return objectSchema(map[string]any{
 		"namespace": stringField(253), "name": stringField(253), "container": stringField(253), "tail_lines": map[string]any{"type": "integer", "minimum": 1, "maximum": maxTail}, "max_bytes": maxBytesField,
 	}, "namespace", "name", "container", "tail_lines", "max_bytes")
+}
+
+type clusterHealthArgs struct {
+	WarningLimit int `json:"warning_limit"`
+	MaxBytes     int `json:"max_bytes"`
 }
 
 type listArgs struct {
@@ -139,6 +147,22 @@ func (c *Client) Execute(ctx context.Context, call investigation.ToolCall) inves
 
 func (c *Client) execute(ctx context.Context, name, raw string) (string, error) {
 	switch name {
+	case "get_cluster_health":
+		var args clusterHealthArgs
+		if err := decodeStrict(raw, &args); err != nil {
+			return "", err
+		}
+		if err := c.validateMaxBytes(args.MaxBytes); err != nil {
+			return "", err
+		}
+		if args.WarningLimit < 0 || args.WarningLimit > 50 {
+			return "", fmt.Errorf("warning_limit must be between 0 and 50")
+		}
+		value, err := c.getClusterHealth(ctx, args.WarningLimit)
+		if err != nil {
+			return "", err
+		}
+		return encodeToolOutput(value, args.MaxBytes)
 	case "list_workloads":
 		var args listArgs
 		if err := decodeStrict(raw, &args); err != nil {

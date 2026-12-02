@@ -46,6 +46,11 @@
           <textarea id="question" name="question" rows="6" required placeholder="Ask about cluster health, an incident, previous findings, or what NERV recommends next."></textarea>
           <div class="form-actions"><button type="submit">Investigate</button><span id="ask-status" role="status"></span></div>
         </form>
+        <section class="ask-history">
+          <div class="section-heading"><div><p class="eyebrow">Persisted investigations</p><h2>Ask history</h2></div><button id="refresh-ask-history" type="button" class="secondary">Refresh</button></div>
+          <div id="ask-history-status" class="status-line" role="status"></div>
+          <div id="ask-history-list" class="ask-history-list"></div>
+        </section>
       </section>
 
       <section id="tab-incidents" class="tab-panel" role="tabpanel" hidden>

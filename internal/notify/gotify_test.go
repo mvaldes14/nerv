@@ -117,10 +117,10 @@ func TestGotifySendDeduplicatesRecordedDelivery(t *testing.T) {
 	if requests != 1 {
 		t.Fatalf("expected one Gotify request, got %d", requests)
 	}
-	if !strings.Contains(payload.Message, "[Open NERV operator console](https://nerv.example.com/)") {
-		t.Fatalf("message missing UI link: %q", payload.Message)
+	if !strings.Contains(payload.Message, "[Open incident in NERV](https://nerv.example.com/#incidents/inc-1)") {
+		t.Fatalf("message missing incident link: %q", payload.Message)
 	}
-	if got := clickURL(payload.Extras); got != "https://nerv.example.com/" {
+	if got := clickURL(payload.Extras); got != "https://nerv.example.com/#incidents/inc-1" {
 		t.Fatalf("click URL = %q", got)
 	}
 }
@@ -163,8 +163,11 @@ func TestGotifyDebouncesDetectorNotificationsIntoBatch(t *testing.T) {
 	if payload.Title != "NERV: 2 related incidents" {
 		t.Fatalf("title = %q", payload.Title)
 	}
-	if got := clickURL(payload.Extras); got != "https://nerv.example.com/" {
+	if got := clickURL(payload.Extras); got != "https://nerv.example.com/#incidents" {
 		t.Fatalf("click URL = %q", got)
+	}
+	if !strings.Contains(payload.Message, "[Open NERV incidents](https://nerv.example.com/#incidents)") {
+		t.Fatalf("batch message missing incidents link: %q", payload.Message)
 	}
 }
 

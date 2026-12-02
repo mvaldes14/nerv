@@ -23,8 +23,8 @@ import (
 
 func TestAgentToolDefinitionsAreStrict(t *testing.T) {
 	tools := NewWithClient(fake.NewClientset()).Definitions()
-	if len(tools) != 11 {
-		t.Fatalf("definitions = %d, want 11", len(tools))
+	if len(tools) != 12 {
+		t.Fatalf("definitions = %d, want 12", len(tools))
 	}
 	for _, tool := range tools {
 		if !tool.Function.Strict {
@@ -35,6 +35,27 @@ func TestAgentToolDefinitionsAreStrict(t *testing.T) {
 		}
 		if _, ok := tool.Function.Parameters["required"]; !ok {
 			t.Errorf("tool %s missing required fields", tool.Function.Name)
+		}
+	}
+}
+
+func TestAgentClusterHealthSummarizesCurrentAPIState(t *testing.T) {
+	replicas := int32(2)
+	client := NewWithClient(fake.NewClientset(
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}},
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-2"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "healthy", Namespace: "apps"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: "apps"}, Status: corev1.PodStatus{Phase: corev1.PodPending}},
+		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "apps", Generation: 1}, Spec: appsv1.DeploymentSpec{Replicas: &replicas}, Status: appsv1.DeploymentStatus{ObservedGeneration: 1, AvailableReplicas: 1}},
+		&corev1.Event{ObjectMeta: metav1.ObjectMeta{Name: "warning", Namespace: "apps"}, Type: corev1.EventTypeWarning, Reason: "FailedScheduling", Message: "no capacity", InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "pending"}},
+	))
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "health-1", Function: investigation.ToolCallFunction{Name: "get_cluster_health", Arguments: `{"warning_limit":10,"max_bytes":8192}`}})
+	if result.Error != "" {
+		t.Fatal(result.Error)
+	}
+	for _, want := range []string{`"api_server_reachable":true`, `"nodes":{"total":2,"ready":1,"not_ready":1`, `"pods":{"total":2,"ready":1,"not_ready":1,"pending":1,"running":1`, `"deployments":{"total":1,"healthy":0,"degraded":1}`, `"reason":"FailedScheduling"`, `Live CPU and memory usage are not available.`} {
+		if !strings.Contains(result.Content, want) {
+			t.Fatalf("cluster health missing %s: %s", want, result.Content)
 		}
 	}
 }

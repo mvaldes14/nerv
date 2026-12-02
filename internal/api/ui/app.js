@@ -16,6 +16,7 @@
   const $ = (selector) => document.querySelector(selector);
   const incidentList = $('#incident-list');
   const incidentDetail = $('#detail');
+  const askHistoryList = $('#ask-history-list');
   const remediationList = $('#remediation-list');
   const remediationDetail = $('#remediation-detail');
 
@@ -54,6 +55,7 @@
     selectedProposalID = '';
     filterOptionsLoaded = false;
     incidentList.replaceChildren();
+    askHistoryList.replaceChildren();
     remediationList.replaceChildren();
     const greeting = document.createElement('div');
     greeting.className = 'message assistant';
@@ -201,7 +203,17 @@
     return disclosure;
   }
 
-  function activateTab(name) {
+  function routeFromHash() {
+    const parts = location.hash.slice(1).split('/');
+    const tab = ['ask', 'incidents', 'remediation'].includes(parts[0]) ? parts[0] : 'ask';
+    let incidentID = '';
+    if (tab === 'incidents' && parts[1]) {
+      try { incidentID = decodeURIComponent(parts.slice(1).join('/')); } catch (_) { incidentID = ''; }
+    }
+    return {tab, incidentID};
+  }
+
+  function activateTab(name, incidentID = '') {
     activeTab = name;
     for (const button of document.querySelectorAll('.tab')) {
       const selected = button.dataset.tab === name;
@@ -209,8 +221,13 @@
       button.setAttribute('aria-selected', String(selected));
     }
     for (const panel of document.querySelectorAll('.tab-panel')) panel.hidden = panel.id !== `tab-${name}`;
-    history.replaceState(null, '', `#${name}`);
-    if (name === 'incidents') loadFilterOptions().then(loadIncidents);
+    const route = name === 'incidents' && incidentID ? `#incidents/${encodeURIComponent(incidentID)}` : `#${name}`;
+    history.replaceState(null, '', route);
+    if (name === 'ask') loadAskHistory();
+    if (name === 'incidents') {
+      loadFilterOptions().then(loadIncidents);
+      if (incidentID) loadIncidentDetail(incidentID, false);
+    }
     if (name === 'remediation') loadRemediationQueue();
   }
 
@@ -295,6 +312,35 @@
     meta.append(text('span', formatTime(incident.updated_at)));
     button.append(meta);
     button.addEventListener('click', () => loadIncidentDetail(incident.id));
+    return button;
+  }
+
+  async function loadAskHistory() {
+    if (!token()) return;
+    const status = $('#ask-history-status');
+    status.textContent = 'Loading persisted questions…';
+    status.className = 'status-line';
+    askHistoryList.replaceChildren();
+    try {
+      const page = await api(`/investigations?limit=${pageSize}&offset=0&source=${encodeURIComponent('http.ask')}`);
+      if (!page.items.length) askHistoryList.append(text('p', 'No persisted Ask investigations yet.', 'status-line'));
+      for (const incident of page.items) askHistoryList.append(askHistoryButton(incident));
+      status.textContent = `${page.items.length} persisted question${page.items.length === 1 ? '' : 's'} loaded`;
+    } catch (error) {
+      status.textContent = error.message;
+      status.className = 'status-line error';
+    }
+  }
+
+  function askHistoryButton(incident) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'incident';
+    const top = document.createElement('div');
+    top.className = 'incident-top';
+    top.append(badge(incident.status, incident.status !== 'completed'), text('span', formatTime(incident.updated_at), 'meta'));
+    button.append(top, text('strong', incident.question || incident.id), text('div', `ID ${incident.id}`, 'meta'));
+    button.addEventListener('click', () => activateTab('incidents', incident.id));
     return button;
   }
 
@@ -394,8 +440,9 @@
     incidentDetail.append(remediationLink);
   }
 
-  async function loadIncidentDetail(id) {
+  async function loadIncidentDetail(id, updateRoute = true) {
     selectedIncidentID = id;
+    if (updateRoute && activeTab === 'incidents') history.replaceState(null, '', `#incidents/${encodeURIComponent(id)}`);
     incidentDetail.replaceChildren(text('p', 'Loading investigation…', 'status-line'));
     try {
       const data = await api(`/investigations/${encodeURIComponent(id)}`);
@@ -619,7 +666,8 @@
       $('#token').value = '';
       status.textContent = '';
       setAuthenticated(true);
-      activateTab(['ask', 'incidents', 'remediation'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'ask');
+      const route = routeFromHash();
+      activateTab(route.tab, route.incidentID);
     } catch (error) {
       lockOperator();
       status.textContent = error.message;
@@ -636,10 +684,9 @@
     if (incidentID) {
       const open = text('button', 'Open investigation', 'secondary');
       open.type = 'button';
-      open.addEventListener('click', async () => {
+      open.addEventListener('click', () => {
         selectedIncidentID = incidentID;
-        activateTab('incidents');
-        await loadIncidentDetail(incidentID);
+        activateTab('incidents', incidentID);
       });
       message.append(open);
     }
@@ -665,6 +712,7 @@
       form.reset();
       selectedIncidentID = finding.id;
       offset = 0;
+      await loadAskHistory();
     } catch (error) {
       status.textContent = error.message;
       status.className = 'error';
@@ -681,6 +729,7 @@
     offset = 0;
     loadIncidents();
   });
+  $('#refresh-ask-history').addEventListener('click', loadAskHistory);
   $('#refresh').addEventListener('click', async () => {
     filterOptionsLoaded = false;
     await loadFilterOptions();
@@ -697,12 +746,18 @@
     try {
       await api('/auth/check');
       setAuthenticated(true);
-      const requested = location.hash.slice(1);
-      activateTab(['ask', 'incidents', 'remediation'].includes(requested) ? requested : activeTab);
+      const route = routeFromHash();
+      activateTab(route.tab, route.incidentID);
     } catch (_) {
       lockOperator();
     }
   }
+
+  window.addEventListener('hashchange', () => {
+    if (!token()) return;
+    const route = routeFromHash();
+    if (route.tab !== activeTab || route.incidentID !== selectedIncidentID) activateTab(route.tab, route.incidentID);
+  });
 
   initialize();
 })();

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -68,11 +69,12 @@ func (g *Gotify) Send(ctx context.Context, finding investigation.Finding) (strin
 			return externalID, nil
 		}
 	}
+	incidentURL := incidentUIURL(g.uiURL, finding.ID)
 	payload := gotifyRequest{
 		Title:    fmt.Sprintf("NERV: %s", actionTitle(finding.Decision.Action)),
-		Message:  formatMessage(finding, g.uiURL),
+		Message:  formatMessage(finding, incidentURL),
 		Priority: priority(finding.Decision.Action),
-		Extras: notificationExtras(g.uiURL, map[string]any{
+		Extras: notificationExtras(incidentURL, map[string]any{
 			"incident_id": finding.ID,
 			"workflow_id": finding.WorkflowID,
 			"action":      finding.Decision.Action,
@@ -172,10 +174,10 @@ func (g *Gotify) recordAttempt(ctx context.Context, incidentID, externalID, stat
 	return g.record.RecordNotification(ctx, incidentID, "gotify", externalID, status, errorMessage)
 }
 
-func formatMessage(f investigation.Finding, uiURL string) string {
+func formatMessage(f investigation.Finding, incidentURL string) string {
 	message := fmt.Sprintf("**Incident:** `%s`\n\n**Question:** %s\n\n**Decision:** `%s`\n\n%s", f.ID, f.Question, f.Decision.Action, f.Answer)
-	if uiURL != "" {
-		message += fmt.Sprintf("\n\n[Open NERV operator console](%s)", uiURL)
+	if incidentURL != "" {
+		message += fmt.Sprintf("\n\n[Open incident in NERV](%s)", incidentURL)
 	}
 	return message
 }
@@ -200,14 +202,15 @@ func formatBatch(batch investigation.NotificationBatch, uiURL string) gotifyRequ
 		lines = append(lines, fmt.Sprintf("- …and %d more", remaining))
 	}
 	lines = append(lines, "", fmt.Sprintf("**Batch:** `%s`", batch.ID))
-	if uiURL != "" {
-		lines = append(lines, "", fmt.Sprintf("[Open NERV operator console](%s)", uiURL))
+	incidentsURL := incidentsUIURL(uiURL)
+	if incidentsURL != "" {
+		lines = append(lines, "", fmt.Sprintf("[Open NERV incidents](%s)", incidentsURL))
 	}
 	return gotifyRequest{
 		Title:    fmt.Sprintf("NERV: %d related incidents", len(batch.Items)),
 		Message:  strings.Join(lines, "\n"),
 		Priority: priority(highestAction),
-		Extras: notificationExtras(uiURL, map[string]any{
+		Extras: notificationExtras(incidentsURL, map[string]any{
 			"batch_id":       batch.ID,
 			"incident_count": len(batch.Items),
 			"action":         highestAction,
@@ -220,7 +223,21 @@ func canonicalUIURL(value string) string {
 	if value == "" {
 		return ""
 	}
-	return strings.TrimRight(value, "/") + "/"
+	return strings.TrimRight(strings.SplitN(value, "#", 2)[0], "/") + "/"
+}
+
+func incidentsUIURL(uiURL string) string {
+	if uiURL == "" {
+		return ""
+	}
+	return uiURL + "#incidents"
+}
+
+func incidentUIURL(uiURL, incidentID string) string {
+	if uiURL == "" {
+		return ""
+	}
+	return uiURL + "#incidents/" + url.PathEscape(incidentID)
 }
 
 func notificationExtras(uiURL string, nerv map[string]any) map[string]any {

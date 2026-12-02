@@ -61,6 +61,10 @@ button.danger { color: #fff; background: #9f2942; border: 1px solid #d65670; }
 .message p { margin: 7px 0 0; white-space: pre-wrap; line-height: 1.5; }
 .message button { margin-top: 10px; }
 .conversation-form { padding-top: 18px; border-top: 1px solid var(--line); }
+.ask-history { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--line); }
+.ask-history .section-heading { align-items: center; margin-bottom: 4px; }
+.ask-history-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px; max-height: 340px; overflow-y: auto; }
+.ask-history-list .incident { min-height: 108px; }
 .workspace { display: grid; grid-template-columns: minmax(330px, .85fr) minmax(480px, 1.5fr); gap: 22px; align-items: start; }
 .history, .detail { padding: 20px; min-height: 580px; }
 .history { position: static; }

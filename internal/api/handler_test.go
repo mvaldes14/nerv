@@ -308,7 +308,7 @@ func TestOperatorUIUsesConversationAndDropdownFilters(t *testing.T) {
 		t.Fatal("tab sections missing")
 	}
 	ask := body[askStart:incidentStart]
-	if strings.Contains(ask, "target-grid") || !strings.Contains(ask, `id="conversation"`) {
+	if strings.Contains(ask, "target-grid") || !strings.Contains(ask, `id="conversation"`) || !strings.Contains(ask, `id="ask-history-list"`) {
 		t.Fatalf("unexpected Ask panel: %s", ask)
 	}
 	for _, name := range []string{"source", "status", "namespace", "workload"} {
