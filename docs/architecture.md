@@ -90,7 +90,7 @@ Model receives only explicit typed read operations:
 - list and inspect Flux Kustomizations, HelmReleases, GitRepositories, and HelmRepositories
 - trace a Service through EndpointSlices to selector-matched Pods
 
-Schemas reject extra properties and bound selectors, discovery count, log tails, and output bytes. Resource summaries exclude environment variables, annotations, managed fields, and full Pod specs. No shell, exec, Helm, arbitrary URL, generic resource client, Secret/ConfigMap read, or mutation tool exists.
+Schemas reject extra properties and bound selectors, discovery count, log tails, and output bytes. Pod summaries expose bounded diagnostic state including current and previous termination details, exit codes, resource requests/limits, QoS class, and init-container status. This allows explicit `OOMKilled` diagnosis without claiming live usage; exit code 137 alone is not treated as proof of OOM. Resource summaries exclude environment variables, annotations, managed fields, and full Pod specs. No shell, exec, Helm, arbitrary URL, generic resource client, Secret/ConfigMap read, or mutation tool exists.
 
 ## Source-aware decision routing
 
