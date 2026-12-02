@@ -272,37 +272,126 @@ type conditionSummary struct {
 	Message string `json:"message,omitempty"`
 }
 
+type terminationSummary struct {
+	Reason     string       `json:"reason,omitempty"`
+	Message    string       `json:"message,omitempty"`
+	ExitCode   int32        `json:"exitCode"`
+	Signal     int32        `json:"signal,omitempty"`
+	StartedAt  *metav1.Time `json:"startedAt,omitempty"`
+	FinishedAt *metav1.Time `json:"finishedAt,omitempty"`
+}
+
+type resourceRequirementsSummary struct {
+	Requests map[string]string `json:"requests,omitempty"`
+	Limits   map[string]string `json:"limits,omitempty"`
+}
+
 type containerSummary struct {
-	Name         string `json:"name"`
-	Image        string `json:"image"`
-	Ready        bool   `json:"ready"`
-	RestartCount int32  `json:"restartCount"`
-	State        string `json:"state"`
-	Reason       string `json:"reason,omitempty"`
-	Message      string `json:"message,omitempty"`
+	Name            string                       `json:"name"`
+	Image           string                       `json:"image"`
+	Ready           bool                         `json:"ready"`
+	RestartCount    int32                        `json:"restartCount"`
+	State           string                       `json:"state"`
+	Reason          string                       `json:"reason,omitempty"`
+	Message         string                       `json:"message,omitempty"`
+	StartedAt       *metav1.Time                 `json:"startedAt,omitempty"`
+	Termination     *terminationSummary          `json:"termination,omitempty"`
+	LastTermination *terminationSummary          `json:"lastTermination,omitempty"`
+	Resources       *resourceRequirementsSummary `json:"resources,omitempty"`
 }
 
 func summarizePod(pod *corev1.Pod) any {
-	containers := make([]containerSummary, 0, len(pod.Status.ContainerStatuses))
-	for _, status := range pod.Status.ContainerStatuses {
-		state, reason, message := containerState(status.State)
-		containers = append(containers, containerSummary{Name: status.Name, Image: status.Image, Ready: status.Ready, RestartCount: status.RestartCount, State: state, Reason: reason, Message: message})
+	containerResources := make(map[string]corev1.ResourceRequirements, len(pod.Spec.Containers))
+	for _, container := range pod.Spec.Containers {
+		containerResources[container.Name] = container.Resources
 	}
+	initContainerResources := make(map[string]corev1.ResourceRequirements, len(pod.Spec.InitContainers))
+	for _, container := range pod.Spec.InitContainers {
+		initContainerResources[container.Name] = container.Resources
+	}
+	containers := summarizeContainerStatuses(pod.Status.ContainerStatuses, containerResources)
+	initContainers := summarizeContainerStatuses(pod.Status.InitContainerStatuses, initContainerResources)
 	conditions := make([]conditionSummary, 0, len(pod.Status.Conditions))
 	for _, condition := range pod.Status.Conditions {
 		conditions = append(conditions, conditionSummary{Type: string(condition.Type), Status: string(condition.Status), Reason: condition.Reason, Message: condition.Message})
 	}
 	return struct {
-		Name       string                  `json:"name"`
-		Namespace  string                  `json:"namespace"`
-		Phase      corev1.PodPhase         `json:"phase"`
-		Node       string                  `json:"node,omitempty"`
-		PodIP      string                  `json:"podIP,omitempty"`
-		CreatedAt  metav1.Time             `json:"createdAt"`
-		Owners     []metav1.OwnerReference `json:"owners,omitempty"`
-		Conditions []conditionSummary      `json:"conditions,omitempty"`
-		Containers []containerSummary      `json:"containers,omitempty"`
-	}{pod.Name, pod.Namespace, pod.Status.Phase, pod.Spec.NodeName, pod.Status.PodIP, pod.CreationTimestamp, pod.OwnerReferences, conditions, containers}
+		Name           string                  `json:"name"`
+		Namespace      string                  `json:"namespace"`
+		Phase          corev1.PodPhase         `json:"phase"`
+		Reason         string                  `json:"reason,omitempty"`
+		Message        string                  `json:"message,omitempty"`
+		QoSClass       corev1.PodQOSClass      `json:"qosClass,omitempty"`
+		Node           string                  `json:"node,omitempty"`
+		PodIP          string                  `json:"podIP,omitempty"`
+		CreatedAt      metav1.Time             `json:"createdAt"`
+		Owners         []metav1.OwnerReference `json:"owners,omitempty"`
+		Conditions     []conditionSummary      `json:"conditions,omitempty"`
+		InitContainers []containerSummary      `json:"initContainers,omitempty"`
+		Containers     []containerSummary      `json:"containers,omitempty"`
+	}{pod.Name, pod.Namespace, pod.Status.Phase, pod.Status.Reason, pod.Status.Message, pod.Status.QOSClass, pod.Spec.NodeName, pod.Status.PodIP, pod.CreationTimestamp, pod.OwnerReferences, conditions, initContainers, containers}
+}
+
+func summarizeContainerStatuses(statuses []corev1.ContainerStatus, resources map[string]corev1.ResourceRequirements) []containerSummary {
+	containers := make([]containerSummary, 0, len(statuses))
+	for _, status := range statuses {
+		state, reason, message, startedAt, termination := containerState(status.State)
+		containers = append(containers, containerSummary{
+			Name:            status.Name,
+			Image:           status.Image,
+			Ready:           status.Ready,
+			RestartCount:    status.RestartCount,
+			State:           state,
+			Reason:          reason,
+			Message:         message,
+			StartedAt:       startedAt,
+			Termination:     termination,
+			LastTermination: summarizeTermination(status.LastTerminationState.Terminated),
+			Resources:       summarizeResourceRequirements(resources[status.Name]),
+		})
+	}
+	return containers
+}
+
+func summarizeTermination(terminated *corev1.ContainerStateTerminated) *terminationSummary {
+	if terminated == nil {
+		return nil
+	}
+	return &terminationSummary{
+		Reason:     terminated.Reason,
+		Message:    terminated.Message,
+		ExitCode:   terminated.ExitCode,
+		Signal:     terminated.Signal,
+		StartedAt:  nonZeroTime(terminated.StartedAt),
+		FinishedAt: nonZeroTime(terminated.FinishedAt),
+	}
+}
+
+func nonZeroTime(value metav1.Time) *metav1.Time {
+	if value.IsZero() {
+		return nil
+	}
+	return &value
+}
+
+func summarizeResourceRequirements(resources corev1.ResourceRequirements) *resourceRequirementsSummary {
+	requests := summarizeResourceList(resources.Requests)
+	limits := summarizeResourceList(resources.Limits)
+	if len(requests) == 0 && len(limits) == 0 {
+		return nil
+	}
+	return &resourceRequirementsSummary{Requests: requests, Limits: limits}
+}
+
+func summarizeResourceList(resources corev1.ResourceList) map[string]string {
+	if len(resources) == 0 {
+		return nil
+	}
+	values := make(map[string]string, len(resources))
+	for name, quantity := range resources {
+		values[string(name)] = quantity.String()
+	}
+	return values
 }
 
 func summarizeDeployment(value *appsv1.Deployment) any {
@@ -337,17 +426,17 @@ func summarizeNode(value *corev1.Node) any {
 	return map[string]any{"name": value.Name, "unschedulable": value.Spec.Unschedulable, "conditions": conditions, "capacity": value.Status.Capacity, "allocatable": value.Status.Allocatable}
 }
 
-func containerState(state corev1.ContainerState) (string, string, string) {
+func containerState(state corev1.ContainerState) (string, string, string, *metav1.Time, *terminationSummary) {
 	if state.Waiting != nil {
-		return "waiting", state.Waiting.Reason, state.Waiting.Message
+		return "waiting", state.Waiting.Reason, state.Waiting.Message, nil, nil
 	}
 	if state.Terminated != nil {
-		return "terminated", state.Terminated.Reason, state.Terminated.Message
+		return "terminated", state.Terminated.Reason, state.Terminated.Message, nil, summarizeTermination(state.Terminated)
 	}
 	if state.Running != nil {
-		return "running", "", ""
+		return "running", "", "", nonZeroTime(state.Running.StartedAt), nil
 	}
-	return "unknown", "", ""
+	return "unknown", "", "", nil, nil
 }
 
 func boundedJSON(value any) (string, error) {
