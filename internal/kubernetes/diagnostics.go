@@ -171,6 +171,171 @@ func (c *Client) listWarningEvents(ctx context.Context, namespace string, limit 
 	return events, nil
 }
 
+type clusterHealthCount struct {
+	Total     int `json:"total"`
+	Ready     int `json:"ready,omitempty"`
+	NotReady  int `json:"not_ready,omitempty"`
+	Pending   int `json:"pending,omitempty"`
+	Running   int `json:"running,omitempty"`
+	Succeeded int `json:"succeeded,omitempty"`
+	Failed    int `json:"failed,omitempty"`
+	Unknown   int `json:"unknown,omitempty"`
+	Restarts  int `json:"container_restarts,omitempty"`
+}
+
+type workloadHealthCount struct {
+	Total    int `json:"total"`
+	Healthy  int `json:"healthy"`
+	Degraded int `json:"degraded"`
+}
+
+type clusterHealthResult struct {
+	ObservedAt         time.Time                      `json:"observed_at"`
+	Complete           bool                           `json:"complete"`
+	APIServerReachable bool                           `json:"api_server_reachable"`
+	Nodes              clusterHealthCount             `json:"nodes"`
+	Pods               clusterHealthCount             `json:"pods"`
+	Workloads          map[string]workloadHealthCount `json:"workloads"`
+	WarningEvents      []warningEventSummary          `json:"warning_events"`
+	Limitations        []string                       `json:"limitations"`
+}
+
+func (c *Client) getClusterHealth(ctx context.Context, warningLimit int) (clusterHealthResult, error) {
+	const queryLimit int64 = 1000
+	result := clusterHealthResult{
+		ObservedAt:         time.Now().UTC(),
+		Complete:           true,
+		APIServerReachable: true,
+		Workloads:          map[string]workloadHealthCount{},
+		WarningEvents:      []warningEventSummary{},
+		Limitations: []string{
+			"Live CPU and memory usage are not available.",
+			"Control-plane component health and cluster capacity are not directly assessed.",
+		},
+	}
+
+	nodes, err := c.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{Limit: queryLimit})
+	if err != nil {
+		return clusterHealthResult{}, fmt.Errorf("list Nodes for cluster health: %w", err)
+	}
+	result.Complete = result.Complete && nodes.Continue == ""
+	result.Nodes.Total = len(nodes.Items)
+	for i := range nodes.Items {
+		ready := false
+		for _, condition := range nodes.Items[i].Status.Conditions {
+			if condition.Type == corev1.NodeReady && condition.Status == corev1.ConditionTrue {
+				ready = true
+				break
+			}
+		}
+		if ready {
+			result.Nodes.Ready++
+		} else {
+			result.Nodes.NotReady++
+		}
+	}
+
+	pods, err := c.client.CoreV1().Pods("").List(ctx, metav1.ListOptions{Limit: queryLimit})
+	if err != nil {
+		return clusterHealthResult{}, fmt.Errorf("list Pods for cluster health: %w", err)
+	}
+	result.Complete = result.Complete && pods.Continue == ""
+	result.Pods.Total = len(pods.Items)
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		ready := false
+		for _, condition := range pod.Status.Conditions {
+			if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
+				ready = true
+				break
+			}
+		}
+		if ready {
+			result.Pods.Ready++
+		} else {
+			result.Pods.NotReady++
+		}
+		switch pod.Status.Phase {
+		case corev1.PodPending:
+			result.Pods.Pending++
+		case corev1.PodRunning:
+			result.Pods.Running++
+		case corev1.PodSucceeded:
+			result.Pods.Succeeded++
+		case corev1.PodFailed:
+			result.Pods.Failed++
+		default:
+			result.Pods.Unknown++
+		}
+		for _, container := range pod.Status.ContainerStatuses {
+			result.Pods.Restarts += int(container.RestartCount)
+		}
+	}
+
+	deployments, err := c.client.AppsV1().Deployments("").List(ctx, metav1.ListOptions{Limit: queryLimit})
+	if err != nil {
+		return clusterHealthResult{}, fmt.Errorf("list Deployments for cluster health: %w", err)
+	}
+	result.Complete = result.Complete && deployments.Continue == ""
+	deploymentHealth := workloadHealthCount{Total: len(deployments.Items)}
+	for i := range deployments.Items {
+		desired := int32(1)
+		if deployments.Items[i].Spec.Replicas != nil {
+			desired = *deployments.Items[i].Spec.Replicas
+		}
+		if deployments.Items[i].Status.ObservedGeneration >= deployments.Items[i].Generation && deployments.Items[i].Status.AvailableReplicas >= desired {
+			deploymentHealth.Healthy++
+		} else {
+			deploymentHealth.Degraded++
+		}
+	}
+	result.Workloads["deployments"] = deploymentHealth
+
+	statefulSets, err := c.client.AppsV1().StatefulSets("").List(ctx, metav1.ListOptions{Limit: queryLimit})
+	if err != nil {
+		return clusterHealthResult{}, fmt.Errorf("list StatefulSets for cluster health: %w", err)
+	}
+	result.Complete = result.Complete && statefulSets.Continue == ""
+	statefulSetHealth := workloadHealthCount{Total: len(statefulSets.Items)}
+	for i := range statefulSets.Items {
+		desired := int32(1)
+		if statefulSets.Items[i].Spec.Replicas != nil {
+			desired = *statefulSets.Items[i].Spec.Replicas
+		}
+		if statefulSets.Items[i].Status.ObservedGeneration >= statefulSets.Items[i].Generation && statefulSets.Items[i].Status.ReadyReplicas >= desired {
+			statefulSetHealth.Healthy++
+		} else {
+			statefulSetHealth.Degraded++
+		}
+	}
+	result.Workloads["statefulsets"] = statefulSetHealth
+
+	daemonSets, err := c.client.AppsV1().DaemonSets("").List(ctx, metav1.ListOptions{Limit: queryLimit})
+	if err != nil {
+		return clusterHealthResult{}, fmt.Errorf("list DaemonSets for cluster health: %w", err)
+	}
+	result.Complete = result.Complete && daemonSets.Continue == ""
+	daemonSetHealth := workloadHealthCount{Total: len(daemonSets.Items)}
+	for i := range daemonSets.Items {
+		item := &daemonSets.Items[i]
+		if item.Status.ObservedGeneration >= item.Generation && item.Status.NumberReady >= item.Status.DesiredNumberScheduled {
+			daemonSetHealth.Healthy++
+		} else {
+			daemonSetHealth.Degraded++
+		}
+	}
+	result.Workloads["daemonsets"] = daemonSetHealth
+
+	if warningLimit > 0 {
+		warnings, err := c.listWarningEvents(ctx, "", warningLimit)
+		if err != nil {
+			return clusterHealthResult{}, fmt.Errorf("list Warning events for cluster health: %w", err)
+		}
+		result.WarningEvents = warnings
+	}
+	return result, nil
+}
+
 func (c *Client) getServiceDependencies(ctx context.Context, namespace, name string) (any, error) {
 	service, err := c.client.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
