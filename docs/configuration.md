@@ -1,9 +1,10 @@
 # Configuration
 
-NERV reads configuration from environment variables. The Kubernetes manifests load non-secret values from `nerv-config` and secrets from `nerv-secrets`.
+NERV reads configuration from YAML plus environment variables. Set `NERV_CONFIG_FILE` to load a version-1 YAML file. Precedence is built-in defaults < YAML < environment variables. Environment variables remain supported as compatibility overrides; secret values stay in the environment and YAML refers to them with `token_env`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
+| `NERV_CONFIG_FILE` | empty | Optional version-1 YAML configuration path; unset keeps environment-only behavior |
 | `NERV_ADDR` | `127.0.0.1:8080` | HTTP listen address |
 | `NERV_AUTH_TOKEN` | empty | Bearer token for protected API routes and operator UI data calls; set it in private/shared deployments |
 | `DATABASE_URL` | required | PostgreSQL URL used by DBOS and NERV tables |
@@ -63,6 +64,37 @@ NERV reads configuration from environment variables. The Kubernetes manifests lo
 | `NERV_DETECTION_MAINTENANCE_ANNOTATION` | `nerv.io/maintenance` | Resource annotation that suppresses detection when set to `true` or present with an empty value |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | empty | OTLP gRPC URL; empty disables HTTP, service, and GenAI trace/metric export |
 | `OTEL_EXPORTER_OTLP_INSECURE` | `true` | Use plaintext OTLP gRPC |
+
+### YAML example
+
+```yaml
+version: 1
+llm:
+  endpoint: http://agentgateway-proxy.agentgateway.svc.cluster.local
+  model: openai/gpt-5-mini
+  auth:
+    token_env: NERV_AGENTGATEWAY_TOKEN
+agent:
+  max_rounds: 4
+  max_tool_calls: 6
+  max_tokens: 12000
+  timeout: 75s
+notification:
+  debounce: 2m
+mcp:
+  servers:
+    observability:
+      transport: streamable_http
+      url: https://mcp.example.com/mcp
+      auth:
+        token_env: OBSERVABILITY_MCP_TOKEN
+      tools:
+        allow: [query_metrics, search_logs]
+      timeout: 15s
+      max_output_bytes: 32768
+```
+
+`token_env` resolves only from process environment. Inline secret values are not part of YAML schema. MCP server entries are parsed and validated here; MCP execution is separate configuration work.
 
 Agent and admission limits must be positive and within built-in safety caps. Startup fails on invalid values. Configure both price variables together; configuring a per-investigation or daily cost ceiling without both prices also fails startup. When prices are absent, token limits still apply and findings report cost accounting as `unknown_disabled` rather than inventing a cost.
 
