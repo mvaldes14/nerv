@@ -68,9 +68,18 @@ type Config struct {
 	OTLPInsecure                   bool
 	Remediation                    remediation.Config
 	GitHubApp                      githubapp.Config
+	MCPServers                     map[string]MCPServer
 }
 
 func Load() (Config, error) {
+	configLoadMu.Lock()
+	defer configLoadMu.Unlock()
+	mcpServers, restore, err := loadYAMLDefaults()
+	if err != nil {
+		return Config{}, err
+	}
+	defer restore()
+
 	httpTimeout, err := durationOr("NERV_HTTP_TIMEOUT", 30*time.Second)
 	if err != nil {
 		return Config{}, err
@@ -202,6 +211,7 @@ func Load() (Config, error) {
 		APIURL:         envOr("NERV_GITHUB_API_URL", "https://api.github.com"),
 		Timeout:        httpTimeout,
 	}
+	cfg.MCPServers = mcpServers
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}

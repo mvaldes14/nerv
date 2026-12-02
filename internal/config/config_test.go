@@ -1,6 +1,12 @@
 package config
 
-import "testing"
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestLoadAgentDefaultsAndFallbackDisabled(t *testing.T) {
 	t.Setenv("NERV_LLM_FALLBACK_MODEL", "")
@@ -106,6 +112,97 @@ func TestLoadRejectsPartialGitOpsConfiguration(t *testing.T) {
 	t.Setenv("NERV_GITOPS_REPOSITORY", "mvaldes14/k8s-apps")
 	if _, err := Load(); err == nil {
 		t.Fatal("partial GitOps configuration accepted")
+	}
+}
+
+func TestLoadYAMLPrecedenceAndSecretReferences(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "nerv.yaml")
+	if err := os.WriteFile(path, []byte(`version: 1
+llm:
+  endpoint: http://yaml-agentgateway
+  model: yaml-model
+  auth:
+    token_env: YAML_TOKEN
+agent:
+  max_rounds: 9
+  timeout: 45s
+notification:
+  debounce: 5m
+mcp:
+  servers:
+    observability:
+      transport: streamable_http
+      url: https://mcp.example.com/mcp
+      auth:
+        token_env: MCP_TOKEN
+      tools:
+        allow: [query_metrics]
+      timeout: 15s
+      max_output_bytes: 4096
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NERV_CONFIG_FILE", path)
+	t.Setenv("YAML_TOKEN", "yaml-secret")
+	t.Setenv("MCP_TOKEN", "mcp-secret")
+	t.Setenv("NERV_LLM_MODEL", "env-model")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LLMModel != "env-model" || cfg.AgentgatewayURL != "http://yaml-agentgateway" || cfg.AgentMaxRounds != 9 || cfg.NotificationDebounce.String() != "5m0s" {
+		t.Fatalf("unexpected merged config: %#v", cfg)
+	}
+	if cfg.AgentgatewayToken != "yaml-secret" {
+		t.Fatalf("llm token = %q", cfg.AgentgatewayToken)
+	}
+	server := cfg.MCPServers["observability"]
+	if server.TokenEnv != "MCP_TOKEN" || server.TimeoutSeconds != 15 || len(server.AllowedTools) != 1 {
+		t.Fatalf("mcp server = %#v", server)
+	}
+}
+
+func TestLoadRejectsMissingYAMLFile(t *testing.T) {
+	t.Setenv("NERV_CONFIG_FILE", filepath.Join(t.TempDir(), "missing.yaml"))
+	if _, err := Load(); err == nil {
+		t.Fatal("missing config file accepted")
+	}
+}
+
+func TestLoadRejectsUnknownAndDuplicateYAMLKeys(t *testing.T) {
+	for name, body := range map[string]string{
+		"unknown":   "version: 1\nwat: true\n",
+		"duplicate": "version: 1\nversion: 1\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "nerv.yaml")
+			if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("NERV_CONFIG_FILE", path)
+			if _, err := Load(); err == nil {
+				t.Fatal("invalid YAML accepted")
+			}
+		})
+	}
+}
+
+func TestSanitizedSettingsNeverContainsSecrets(t *testing.T) {
+	secret := "do-not-expose"
+	cfg := Config{LLMModel: "model", AgentMaxRounds: 4, AgentgatewayToken: secret, MCPServers: map[string]MCPServer{
+		"docs": {URL: "https://mcp.example.com", TokenEnv: "DOCS_TOKEN"},
+	}}
+	settings := cfg.SanitizedSettings()
+	if !settings.MCPServers["docs"].Token.Configured {
+		t.Fatal("token status not reported")
+	}
+	encoded, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), secret) || strings.Contains(string(encoded), "DOCS_TOKEN") {
+		t.Fatalf("secret data leaked: %s", encoded)
 	}
 }
 
