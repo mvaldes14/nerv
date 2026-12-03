@@ -48,11 +48,6 @@ tasks:
           -d '{"question":"what is latency on service demo right now?"}' \
           http://127.0.0.1:8080/ask | jq
 
-  eval:
-    desc: Run repeatable operational evaluation against a NERV API
-    cmds:
-      - go run ./cmd/nerv-eval --base-url '{{.NERV_EVAL_URL | default "http://127.0.0.1:8080"}}' --provider-label '{{.PROVIDER_LABEL | default "local"}}'
-
   smoke:alert:
     desc: Call the local /alert endpoint with a sample SigNoz/Alertmanager webhook
     cmds:

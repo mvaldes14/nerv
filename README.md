@@ -87,16 +87,6 @@ go run ./cmd/nerv ask \
 
 The local environment uses the echo provider unless you configure cluster AI services.
 
-Run the same six operational scenarios against any deployed provider/model configuration:
-
-```bash
-NERV_EVAL_URL=https://nerv.example.internal \
-NERV_AUTH_TOKEN=... \
-task eval PROVIDER_LABEL=deepseek-v3.2
-```
-
-Evaluator fails non-zero when required tools/evidence are missing, model output truncates, execution stops, or an answer is incomplete. Operator evaluation questions do not emit Gotify notifications.
-
 ## API
 
 | Route | Behavior |
