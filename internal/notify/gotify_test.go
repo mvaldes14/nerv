@@ -169,6 +169,28 @@ func TestGotifyDebouncesDetectorNotificationsIntoBatch(t *testing.T) {
 	if !strings.Contains(payload.Message, "[Open NERV incidents](https://nerv.example.com/#incidents)") {
 		t.Fatalf("batch message missing incidents link: %q", payload.Message)
 	}
+	for _, want := range []string{
+		"[apps/inc-1](https://nerv.example.com/#incidents/inc-1)",
+		"[apps/inc-2](https://nerv.example.com/#incidents/inc-2)",
+	} {
+		if !strings.Contains(payload.Message, want) {
+			t.Fatalf("batch message missing incident link %q: %s", want, payload.Message)
+		}
+	}
+}
+
+func TestFormatSingleItemBatchDeepLinksToIncident(t *testing.T) {
+	payload := formatBatch(investigation.NotificationBatch{
+		ID:    "batch-1",
+		Items: []investigation.NotificationBatchItem{{IncidentID: "inc-1", Action: "escalate"}},
+	}, "https://nerv.example.com/")
+	want := "https://nerv.example.com/#incidents/inc-1"
+	if got := clickURL(payload.Extras); got != want {
+		t.Fatalf("click URL = %q, want %q", got, want)
+	}
+	if !strings.Contains(payload.Message, "[Open incident in NERV]("+want+")") {
+		t.Fatalf("message missing incident link: %q", payload.Message)
+	}
 }
 
 func clickURL(extras map[string]any) string {
