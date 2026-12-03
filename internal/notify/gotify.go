@@ -196,21 +196,32 @@ func formatBatch(batch investigation.NotificationBatch, uiURL string) gotifyRequ
 		if item.Target != nil {
 			target = fmt.Sprintf("%s/%s", item.Target.Namespace, item.Target.Name)
 		}
-		lines = append(lines, fmt.Sprintf("- `%s` — %s", target, item.Action))
+		if uiURL != "" && len(batch.Items) > 1 {
+			lines = append(lines, fmt.Sprintf("- [%s](%s) — %s", target, incidentUIURL(uiURL, item.IncidentID), item.Action))
+		} else {
+			lines = append(lines, fmt.Sprintf("- `%s` — %s", target, item.Action))
+		}
 	}
 	if remaining := len(batch.Items) - 20; remaining > 0 {
 		lines = append(lines, fmt.Sprintf("- …and %d more", remaining))
 	}
 	lines = append(lines, "", fmt.Sprintf("**Batch:** `%s`", batch.ID))
-	incidentsURL := incidentsUIURL(uiURL)
-	if incidentsURL != "" {
-		lines = append(lines, "", fmt.Sprintf("[Open NERV incidents](%s)", incidentsURL))
+	clickURL := incidentsUIURL(uiURL)
+	if len(batch.Items) == 1 {
+		clickURL = incidentUIURL(uiURL, batch.Items[0].IncidentID)
+	}
+	if uiURL != "" {
+		if len(batch.Items) == 1 {
+			lines = append(lines, "", fmt.Sprintf("[Open incident in NERV](%s)", clickURL))
+		} else {
+			lines = append(lines, "", fmt.Sprintf("[Open NERV incidents](%s)", clickURL))
+		}
 	}
 	return gotifyRequest{
 		Title:    fmt.Sprintf("NERV: %d related incidents", len(batch.Items)),
 		Message:  strings.Join(lines, "\n"),
 		Priority: priority(highestAction),
-		Extras: notificationExtras(incidentsURL, map[string]any{
+		Extras: notificationExtras(clickURL, map[string]any{
 			"batch_id":       batch.ID,
 			"incident_count": len(batch.Items),
 			"action":         highestAction,
