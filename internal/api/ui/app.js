@@ -47,6 +47,17 @@
     if (authenticated) $('#connection').textContent = 'Token active for 30 minutes';
   }
 
+  function resetConversation() {
+    const greeting = document.createElement('div');
+    greeting.className = 'message assistant';
+    greeting.append(text('strong', 'NERV'), text('p', 'Ask a freeform question. Each question runs as a separate investigation; responses stay visible in this browser session and can be opened from Incidents.'));
+    $('#conversation').replaceChildren(greeting);
+    $('#ask-form').reset();
+    $('#ask-status').textContent = '';
+    $('#ask-status').className = '';
+    $('#new-conversation').hidden = true;
+  }
+
   function resetOperatorState() {
     activeTab = 'ask';
     offset = 0;
@@ -57,10 +68,7 @@
     incidentList.replaceChildren();
     askHistoryList.replaceChildren();
     remediationList.replaceChildren();
-    const greeting = document.createElement('div');
-    greeting.className = 'message assistant';
-    greeting.append(text('strong', 'NERV'), text('p', 'Ask a freeform question. Each question runs as a separate investigation; responses stay visible in this browser session and can be opened from Incidents.'));
-    $('#conversation').replaceChildren(greeting);
+    resetConversation();
     incidentDetail.replaceChildren(text('p', 'Select an incident after reconnecting.', 'status-line'));
     remediationDetail.replaceChildren(text('p', 'Select a proposal after reconnecting.', 'status-line'));
   }
@@ -413,7 +421,10 @@
       fact('Rounds', `${finding?.budget?.rounds_used ?? '—'} / ${finding?.budget?.max_rounds ?? '—'}`),
       fact('Tool calls', `${finding?.budget?.tool_calls_used ?? '—'} / ${finding?.budget?.max_tool_calls ?? '—'}`),
       fact('Tokens', `${finding?.budget?.total_tokens ?? '—'} / ${finding?.budget?.max_tokens ?? '—'}`),
-      fact('Budget stop reason', finding?.budget?.stop_reason || 'Completed within budget')
+      fact('Model finish reason', finding?.budget?.model_finish_reason || 'Not reported'),
+      fact('Output truncations', finding?.budget?.output_truncations ?? 0),
+      fact('Validation failures', finding?.budget?.validation_failures ?? 0),
+      fact('Execution stop reason', finding?.budget?.stop_reason || 'Completed within budget')
     );
     decision.append(grid);
     if (!suppressed) decision.append(fact('Uncertainty', finding?.uncertainty?.length ? finding.uncertainty.join(' • ') : 'No structured uncertainty recorded.'));
@@ -678,6 +689,7 @@
   $('#forget-token').addEventListener('click', lockOperator);
 
   function appendConversationMessage(role, content, incidentID = '') {
+    $('#new-conversation').hidden = false;
     const message = document.createElement('div');
     message.className = `message ${role}`;
     message.append(text('strong', role === 'assistant' ? 'NERV' : 'You'), text('p', content));
@@ -703,6 +715,7 @@
     const body = {question: String(data.get('question') || '').trim()};
     appendConversationMessage('user', body.question);
     submit.disabled = true;
+    $('#new-conversation').disabled = true;
     status.textContent = 'Investigation running…';
     status.className = '';
     try {
@@ -719,8 +732,11 @@
       appendConversationMessage('assistant', `Request failed: ${error.message}`);
     } finally {
       submit.disabled = false;
+      $('#new-conversation').disabled = false;
     }
   });
+
+  $('#new-conversation').addEventListener('click', resetConversation);
 
   for (const button of document.querySelectorAll('.tab')) button.addEventListener('click', () => activateTab(button.dataset.tab));
   $('#filters').addEventListener('submit', (event) => { event.preventDefault(); offset = 0; loadIncidents(); });

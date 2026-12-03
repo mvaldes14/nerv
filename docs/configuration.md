@@ -96,6 +96,8 @@ mcp:
 
 `token_env` resolves only from process environment. Inline secret values are not part of YAML schema. MCP server entries are parsed and validated here; MCP execution is separate configuration work.
 
+`get_resource_utilization` uses the optional `metrics.k8s.io/v1beta1` Pod Metrics API. Base manifests grant read-only `get`/`list` access. When Metrics API is absent, only utilization and right-sizing questions report a capability gap; native status, events, logs, and health tools continue working.
+
 Agent and admission limits must be positive and within built-in safety caps. Startup fails on invalid values. Configure both price variables together; configuring a per-investigation or daily cost ceiling without both prices also fails startup. When prices are absent, token limits still apply and findings report cost accounting as `unknown_disabled` rather than inventing a cost.
 
 ## Remediation executor configuration
@@ -160,7 +162,7 @@ A condition must remain continuously present for `NERV_DETECTION_PERSISTENCE`. R
 
 Repeated restart detection ignores historical restart counts unless the latest unexpected termination occurred inside `NERV_DETECTION_RESTART_WINDOW`. This prevents a rollout or old node disruption from opening incidents indefinitely.
 
-When `NERV_UI_URL` is set, per-incident Gotify messages and click targets deep-link to that incident in the operator console. Debounced detector digests link to the Incidents tab. Autonomous detector findings keep separate incident records, but Gotify delivery uses a sliding `NERV_NOTIFICATION_DEBOUNCE` quiet period. Related findings arriving during that period extend the deadline and produce one cluster-level digest instead of one notification per workload. Operator questions and external alerts remain immediate.
+When `NERV_UI_URL` is set, per-incident Gotify messages and click targets deep-link to that incident in the operator console. Debounced detector digests link to the Incidents tab. Autonomous detector findings keep separate incident records, but Gotify delivery uses a sliding `NERV_NOTIFICATION_DEBOUNCE` quiet period. Related findings arriving during that period extend the deadline and produce one cluster-level digest instead of one notification per workload. Operator questions do not send Gotify notifications; external alerts remain immediate.
 
 Set the configured maintenance annotation on a Pod or workload to suppress autonomous detection for that resource. Detection resumes after annotation removal and persistence threshold elapses. NERV only reads annotations; it never creates or changes them.
 

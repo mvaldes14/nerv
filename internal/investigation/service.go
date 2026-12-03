@@ -607,6 +607,9 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 	}
 
 	_, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
+		if !shouldNotifySource(req.Source) {
+			return "skipped-operator-question", nil
+		}
 		return s.notifier.Send(stepCtx, finding)
 	},
 		dbos.WithStepName("notify-gotify"),
@@ -672,6 +675,10 @@ type defaultDecisionEngine struct{}
 
 func (defaultDecisionEngine) Evaluate(context.Context, Request, []Evidence) (Decision, error) {
 	return Decision{Action: "investigate", Reason: "default NERV policy", Provider: "nerv.local"}, nil
+}
+
+func shouldNotifySource(source string) bool {
+	return source != SourceHTTPAsk && source != SourceCLI
 }
 
 type noopNotifier struct{}

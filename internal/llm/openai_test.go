@@ -122,6 +122,37 @@ func TestOpenAICompatibleCompleteSupportsToolsAndStructuredResponse(t *testing.T
 	}
 }
 
+func TestOpenAICompatiblePreservesForcedToolChoice(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request chatRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Fatal(err)
+		}
+		choice, ok := request.ToolChoice.(map[string]any)
+		if !ok {
+			t.Fatalf("tool choice = %#v", request.ToolChoice)
+		}
+		function, _ := choice["function"].(map[string]any)
+		if choice["type"] != "function" || function["name"] != "get_cluster_health" {
+			t.Fatalf("forced tool choice = %#v", choice)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"forced","model":"primary","choices":[{"message":{"role":"assistant","tool_calls":[{"id":"tool-1","type":"function","function":{"name":"get_cluster_health","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}`))
+	}))
+	defer server.Close()
+	client := NewOpenAICompatible(server.URL, "", "agentgateway", "primary", time.Second)
+	response, err := client.Complete(context.Background(), investigation.AgentRequest{
+		Messages:   []investigation.AgentMessage{{Role: "user", Content: "cluster health"}},
+		ToolChoice: map[string]any{"type": "function", "function": map[string]any{"name": "get_cluster_health"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Message.ToolCalls) != 1 || response.Message.ToolCalls[0].Function.Name != "get_cluster_health" {
+		t.Fatalf("unexpected response: %#v", response)
+	}
+}
+
 func TestOpenAICompatibleFallbackOnlyAfterRetryablePrimaryFailure(t *testing.T) {
 	var models []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

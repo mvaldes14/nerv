@@ -11,7 +11,7 @@ NERV is a Go service that runs inside Kubernetes. It uses DBOS for durable execu
 | DBOS | Checkpoint workflow steps and recover interrupted investigations |
 | PostgreSQL | Store DBOS state, NERV reporting tables, and remediation approval state |
 | Remediation domain | Validate allowlisted GitOps targets, render deterministic projections/diffs, and record human decisions |
-| Kubernetes tools | Read pods, workloads, nodes, events, logs, and owner references |
+| Kubernetes tools | Read pods, workloads, nodes, events, logs, owner references, and optional Metrics API utilization |
 | Decision Gateway | Classify alert disposition and urgency |
 | Agentgateway | Route OpenAI-compatible LLM requests |
 | Gotify | Deliver investigation findings |
@@ -27,11 +27,12 @@ NERV is a Go service that runs inside Kubernetes. It uses DBOS for durable execu
 4. Persist normalized trigger evidence and route the decision by explicit intake source. Operator questions (`http.ask` and `cli`) receive a local `investigate` decision; alerts and autonomous Kubernetes failures use configured Decision Gateway.
 5. Skip Agentgateway when decision is `suppress` and build policy outcome containing decision reason, provider, and request ID when available.
 6. Otherwise start bounded agent loop with question, trigger evidence, optional target, strict read-only tool definitions, and structured finding schema.
-7. Run each model round as deterministic DBOS step. Model may return final structured finding or request approved tools.
+7. Run each model round as deterministic DBOS step. Conservative intent routing forces cluster-health and Pod-discovery questions through their relevant native tool on the first round; other questions retain automatic tool choice.
 8. Validate every tool call. Unknown, malformed, unsafe, duplicate, and over-budget calls return bounded error results and never reach Kubernetes.
 9. Run independent tool calls as named DBOS steps with concurrency cap, append results as untrusted tool messages, and persist tool evidence.
-10. Stop deterministically on structured final finding or round, tool, token, time, or known-cost budget boundary.
-11. Persist finding, send it to Gotify, and mark incident complete.
+10. Validate final findings against successful evidence references and observed quoted `namespace/name` identities. Reject incomplete fields and provider output-limit finishes, then retry within budget.
+11. Stop deterministically on grounded structured finding or round, tool, token, time, model-output, or known-cost budget boundary.
+12. Persist finding, conditionally notify event-driven sources through Gotify, and mark incident complete.
 
 Completed model and tool steps replay from DBOS state after recovery instead of repeating external calls.
 
@@ -81,16 +82,18 @@ Submitted PRs are polled through GitHub REST and persist open/closed/merged stat
 
 Model receives only explicit typed read operations:
 
-- list Pods, Deployments, StatefulSets, and DaemonSets in one namespace or all namespaces
+- list Pods, Deployments, StatefulSets, and DaemonSets in one namespace or all namespaces, with product-name/label discovery and complete-count metadata
+- filter Pods by Pending, failed, not-ready, current restart state, or recent repeated restarts without treating stale lifetime restart counts as current failures
+- join optional `metrics.k8s.io` Pod usage with configured requests/limits and aggregate it by owning workload for point-in-time utilization analysis
 - describe Pods, Deployments, StatefulSets, DaemonSets, and Nodes
-- list attached Kubernetes Events or recent namespace-wide Warning events
+- list attached Kubernetes Events or recent namespace-wide or cluster-wide Warning events
 - current and previous Pod logs
 - Pod owner chain
 - get Node status summary
 - list and inspect Flux Kustomizations, HelmReleases, GitRepositories, and HelmRepositories
 - trace a Service through EndpointSlices to selector-matched Pods
 
-Schemas reject extra properties and bound selectors, discovery count, log tails, and output bytes. Pod summaries expose bounded diagnostic state including current and previous termination details, exit codes, resource requests/limits, QoS class, and init-container status. This allows explicit `OOMKilled` diagnosis without claiming live usage; exit code 137 alone is not treated as proof of OOM. Resource summaries exclude environment variables, annotations, managed fields, and full Pod specs. No shell, exec, Helm, arbitrary URL, generic resource client, Secret/ConfigMap read, or mutation tool exists.
+Schemas reject extra properties and bound selectors, discovery count, restart windows, log tails, and output bytes. List results include observation timestamps and completeness metadata so zero counts and current-state claims can fail closed. Pod summaries expose bounded diagnostic state including current and previous termination details, exit codes, resource requests/limits, QoS class, and init-container status. This allows explicit `OOMKilled` diagnosis without claiming live usage; exit code 137 alone is not treated as proof of OOM. Resource summaries exclude environment variables, annotations, managed fields, and full Pod specs. No shell, exec, Helm, arbitrary URL, generic resource client, Secret/ConfigMap read, or mutation tool exists.
 
 ## Source-aware decision routing
 
@@ -135,15 +138,17 @@ NERV runs its schema migration during startup. Readiness fails when PostgreSQL i
 
 ## Notifications
 
-Gotify delivery is a DBOS step with bounded retries. Operator questions and external alerts notify immediately. Autonomous detector findings enter a PostgreSQL-backed sliding debounce batch; each new finding extends the quiet-period deadline up to five debounce intervals from batch creation, then the leader workflow sends one digest covering every incident in the batch. If a leader incident becomes terminal before delivery, the next joining incident is elected leader so a pending batch cannot remain permanently orphaned. Individual investigations and per-incident delivery records remain available.
+Gotify delivery is a DBOS step with bounded retries. Operator questions (`http.ask` and `cli`) skip notification because the response is returned directly; external alerts notify immediately. Autonomous detector findings enter a PostgreSQL-backed sliding debounce batch; each new finding extends the quiet-period deadline up to five debounce intervals from batch creation, then the leader workflow sends one digest covering every incident in the batch. If a leader incident becomes terminal before delivery, the next joining incident is elected leader so a pending batch cannot remain permanently orphaned. Individual investigations and per-incident delivery records remain available.
 
 NERV checks for a recorded successful delivery before sending again. A process failure after Gotify accepts a message but before PostgreSQL records it can still produce a duplicate. Gotify does not provide an idempotency key for this case.
 
 ## Security boundary
 
-The Kubernetes ServiceAccount has `get`, `list`, and `watch` permissions only. The base ClusterRole covers Pods, Pod logs, Events, Nodes, Services, EndpointSlices, Deployments, ReplicaSets, StatefulSets, DaemonSets, and approved Flux reconciliation resources.
+The Kubernetes ServiceAccount has read-only permissions only. The base ClusterRole covers Pods, Pod logs, Events, Nodes, Services, EndpointSlices, Deployments, ReplicaSets, StatefulSets, DaemonSets, approved Flux reconciliation resources, and `get`/`list` access to Pod metrics. Metrics API absence degrades only utilization questions; baseline investigation remains available.
 
 The base role is cluster-wide. A production overlay should replace it with namespace-scoped Roles when NERV only monitors an allowlist of namespaces.
+
+Native Kubernetes tools remain sufficient for baseline cluster investigation. Future MCP integrations may add optional deeper research, but core answers cannot depend on an MCP server or external observability backend.
 
 NERV does not expose a shell tool or a generic Kubernetes mutation client to the model. Prompt instructions do not change RBAC permissions. GitOps mode retains read-only Kubernetes RBAC; GitHub writes are isolated to an App installation scoped to selected repositories and NERV has no merge operation. Optional Kubernetes-native mode requires a dedicated namespace-scoped identity limited to workload reads, `/scale` updates, and Pod-template updates needed for rolling restart; only approved allowlisted actions can reach it. Operator UI is a bearer-authenticated thin client with separate Ask, Incidents, and Remediation views.
 

@@ -19,7 +19,7 @@ NERV starts the same investigation workflow from two inputs:
 - client-go informers for sustained Pod, workload, and optional Flux reconciliation failures
 - the embedded private operator UI at `/`
 
-For non-suppressed work, bounded durable agent loop lets model discover workloads and choose approved typed read-only tools for cluster health, status, events, logs, owner chains, nodes, Flux reconciliation, and Service backend dependencies. Operator questions receive local `investigate` decision; alerts and autonomous detections use Decision Gateway to choose whether to suppress, investigate, research, or escalate. Every model round and tool execution is separate DBOS checkpoint. NERV persists executed evidence, structured finding, budget accounting, and Gotify notification.
+For non-suppressed work, bounded durable agent loop lets model discover workloads and choose approved typed read-only tools for cluster health, status, events, logs, owner chains, nodes, Flux reconciliation, Service backend dependencies, and optional Kubernetes Metrics API utilization. Operator questions receive local `investigate` decision; alerts and autonomous detections use Decision Gateway to choose whether to suppress, investigate, research, or escalate. Every model round and tool execution is separate DBOS checkpoint. NERV persists executed evidence, structured finding, budget accounting, and Gotify notification.
 
 ```text
 question or alert
@@ -73,7 +73,7 @@ task db:up
 task run:serve
 ```
 
-Open `http://127.0.0.1:8080/` and enter `NERV_AUTH_TOKEN`. Operator panels remain hidden until token validation succeeds. Console separates freeform Ask, incident history, and remediation review into tabs. Ask tab loads persisted `http.ask` history from PostgreSQL. UI keeps token in browser `sessionStorage` for at most 30 minutes and calls only NERV HTTP APIs.
+Open `http://127.0.0.1:8080/` and enter `NERV_AUTH_TOKEN`. Operator panels remain hidden until token validation succeeds. Console separates freeform Ask, incident history, and remediation review into tabs. Ask tab loads persisted `http.ask` history from PostgreSQL and exposes a New conversation control for clearing the browser-session thread. UI keeps token in browser `sessionStorage` for at most 30 minutes and calls only NERV HTTP APIs.
 
 Ask about a pod from the CLI:
 
@@ -86,6 +86,16 @@ go run ./cmd/nerv ask \
 ```
 
 The local environment uses the echo provider unless you configure cluster AI services.
+
+Run the same six operational scenarios against any deployed provider/model configuration:
+
+```bash
+NERV_EVAL_URL=https://nerv.example.internal \
+NERV_AUTH_TOKEN=... \
+task eval PROVIDER_LABEL=deepseek-v3.2
+```
+
+Evaluator fails non-zero when required tools/evidence are missing, model output truncates, execution stops, or an answer is incomplete. Operator evaluation questions do not emit Gotify notifications.
 
 ## API
 
@@ -159,6 +169,7 @@ docs/                 architecture, API, and testing notes
 
 - Kubernetes access is read-only.
 - Tools use `client-go`; NERV does not execute shell commands.
+- Core investigation uses native Kubernetes API reads. Optional Metrics API and future MCP integrations may deepen research but are not required for baseline answers.
 - Agent rounds, tool calls, tokens, time, concurrency, logs, evidence, and tool output have validated limits.
 - Logs, events, status messages, and annotations are treated as untrusted input.
 - Agentgateway fallback is disabled unless `NERV_LLM_FALLBACK_MODEL` is explicitly configured, and only retryable primary provider/transport failures qualify.

@@ -1,0 +1,42 @@
+[
+  {
+    "id": "cluster-health",
+    "question": "What's the health of the cluster?",
+    "expected_tools": ["get_cluster_health"],
+    "minimum_tool_calls": 1,
+    "minimum_node_count": 1
+  },
+  {
+    "id": "pod-discovery",
+    "question": "How many nerv pods are running?",
+    "expected_tools": ["list_workloads"],
+    "minimum_tool_calls": 1,
+    "minimum_matched_count": 1,
+    "require_complete_count": true
+  },
+  {
+    "id": "pending-restarting-pods",
+    "question": "Which pods are pending and restarting?",
+    "expected_tools": ["list_workloads"],
+    "minimum_tool_calls": 1
+  },
+  {
+    "id": "root-cause-analysis",
+    "question": "Are there any workloads experiencing repeated restarts or failures? Investigate the underlying cause and recommend how to resolve it.",
+    "expected_tools": ["list_workloads"],
+    "minimum_tool_calls": 2
+  },
+  {
+    "id": "resource-optimization",
+    "question": "Which workloads are overprovisioned or underprovisioned? Identify potential resource bottlenecks and recommend changes based on actual utilization.",
+    "expected_tools": ["get_resource_utilization"],
+    "minimum_tool_calls": 1,
+    "minimum_matched_workload_count": 1
+  },
+  {
+    "id": "proactive-investigation",
+    "question": "What problems are developing in my cluster that haven't caused an outage yet? Investigate warning signs and recommend preventive actions.",
+    "expected_tools": ["get_cluster_health"],
+    "minimum_tool_calls": 1
+  }
+]

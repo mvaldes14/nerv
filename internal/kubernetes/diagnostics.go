@@ -209,7 +209,7 @@ func (c *Client) getClusterHealth(ctx context.Context, warningLimit int) (cluste
 		Workloads:          map[string]workloadHealthCount{},
 		WarningEvents:      []warningEventSummary{},
 		Limitations: []string{
-			"Live CPU and memory usage are not available.",
+			"CPU and memory usage are not included in this health summary; use get_resource_utilization when the optional Metrics API is available.",
 			"Control-plane component health and cluster capacity are not directly assessed.",
 		},
 	}
