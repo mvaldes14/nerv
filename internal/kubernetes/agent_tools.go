@@ -17,7 +17,10 @@ import (
 	"github.com/mvaldes14/nerv/internal/telemetry"
 )
 
-const maxDiscoveryItems = 200
+const (
+	maxDiscoveryItems           = 200
+	maxResourceUtilizationBytes = 12 * 1024
+)
 
 func objectSchema(properties map[string]any, required ...string) map[string]any {
 	return map[string]any{"type": "object", "additionalProperties": false, "properties": properties, "required": required}
@@ -34,12 +37,13 @@ func (c *Client) Definitions() []investigation.ToolDefinition {
 	}
 	stringField := func(max int) map[string]any { return map[string]any{"type": "string", "maxLength": max} }
 	maxBytesField := map[string]any{"type": "integer", "minimum": 256, "maximum": maxBytes}
+	utilizationMaxBytesField := map[string]any{"type": "integer", "minimum": 256, "maximum": min(maxBytes, maxResourceUtilizationBytes)}
 	return []investigation.ToolDefinition{
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_cluster_health", Description: "Summarize current cluster-wide Kubernetes health from API state: node readiness, pod phases/readiness/restarts, workload replica readiness, and recent Warning events. Use for general cluster health questions. Does not provide live CPU, memory, control-plane component, or capacity metrics.", Strict: true, Parameters: objectSchema(map[string]any{
 			"warning_limit": map[string]any{"type": "integer", "minimum": 0, "maximum": 50}, "max_bytes": maxBytesField,
 		}, "warning_limit", "max_bytes")}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_resource_utilization", Description: "Read current Pod CPU and memory usage from the optional Kubernetes Metrics API, join it with Pod requests and limits, and aggregate by owning workload. Empty namespace searches all namespaces; name_contains matches Pod, workload, and label values. Use for potential overprovisioning, underprovisioning, and current resource bottleneck questions. Results are a point-in-time sample, not historical capacity analysis. If metrics.k8s.io is unavailable, report that capability gap.", Strict: true, Parameters: objectSchema(map[string]any{
-			"namespace": stringField(253), "label_selector": stringField(1024), "name_contains": stringField(253), "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": maxBytesField,
+			"namespace": stringField(253), "label_selector": stringField(1024), "name_contains": stringField(253), "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": utilizationMaxBytesField,
 		}, "namespace", "label_selector", "name_contains", "limit", "max_bytes")}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "list_workloads", Description: "Query bounded Pod, Deployment, StatefulSet, and DaemonSet summaries from current Kubernetes API state. Empty namespace searches all namespaces. name_contains matches resource names and label values for product discovery. For pod counts, set kind=pod and include_items=false; report matched_count only when count_complete is true. For pending, currently restarting, failed, or not-ready Pods, set kind=pod, include_items=true, and pod_status; min_restarts plus restart_window_seconds switches restarting filters to a recent repeated-restart threshold, avoiding stale lifetime counts. Pod items include current container state plus last termination evidence. This tool does not provide CPU or memory usage.", Strict: true, Parameters: objectSchema(map[string]any{
 			"namespace": stringField(253), "kind": map[string]any{"type": "string", "enum": []string{"all", "pod", "deployment", "statefulset", "daemonset"}}, "label_selector": stringField(1024), "name_contains": stringField(253), "pod_status": map[string]any{"type": "string", "enum": []string{"all", "pending", "restarting", "pending_or_restarting", "failed", "not_ready"}}, "min_restarts": map[string]any{"type": "integer", "minimum": 0, "maximum": 1000000}, "restart_window_seconds": map[string]any{"type": "integer", "minimum": 0, "maximum": 86400}, "include_items": map[string]any{"type": "boolean"}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": maxBytesField,
@@ -187,6 +191,7 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		if err := c.validateMaxBytes(args.MaxBytes); err != nil {
 			return "", err
 		}
+		args.MaxBytes = min(args.MaxBytes, maxResourceUtilizationBytes)
 		args.Namespace = normalizeOptionalNamespace(args.Namespace)
 		if args.Namespace != "" {
 			if err := validateNamespace(args.Namespace); err != nil {
