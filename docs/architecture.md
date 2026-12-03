@@ -95,6 +95,8 @@ Model receives only explicit typed read operations:
 
 Schemas reject extra properties and bound selectors, discovery count, restart windows, log tails, and output bytes. List results include observation timestamps and completeness metadata so zero counts and current-state claims can fail closed. Pod summaries expose bounded diagnostic state including current and previous termination details, exit codes, resource requests/limits, QoS class, and init-container status. This allows explicit `OOMKilled` diagnosis without claiming live usage; exit code 137 alone is not treated as proof of OOM. Resource summaries exclude environment variables, annotations, managed fields, and full Pod specs. No shell, exec, Helm, arbitrary URL, generic resource client, Secret/ConfigMap read, or mutation tool exists.
 
+Metrics results preserve their structured `result` object when output limits require dropping workload rows. Previously, generic byte bounding replaced oversized utilization results with a string `preview`; downstream structured consumers then observed a missing `result` and interpreted its zero-value workload count as no data even though Metrics API retrieval succeeded. Utilization output now retains counts and state while setting `truncated`, and distinguishes API data, an empty Metrics API response, unmatched Pod/container correlation, unparseable usage, and API errors. Correlation keys are namespace, Pod name, and container name. Usage remains reportable when requests or limits are absent; only corresponding utilization percentages are omitted.
+
 ## Source-aware decision routing
 
 NERV routes decisions by exact source values:

@@ -206,7 +206,7 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		if err != nil {
 			return "", err
 		}
-		return encodeToolOutput(value, args.MaxBytes)
+		return encodeResourceUtilizationOutput(value, args.MaxBytes)
 	case "list_workloads":
 		var args listArgs
 		if err := decodeStrict(raw, &args); err != nil {
@@ -523,6 +523,33 @@ func encodeWorkloadOutput(value workloadListResult, maxBytes int) (string, error
 	}
 	if len(best) == 0 {
 		return "", fmt.Errorf("max_bytes too small for workload metadata")
+	}
+	return string(best), nil
+}
+
+func encodeResourceUtilizationOutput(value resourceUtilizationResult, maxBytes int) (string, error) {
+	allWorkloads := value.Workloads
+	low, high := 0, len(allWorkloads)
+	var best []byte
+	for low <= high {
+		middle := low + (high-low)/2
+		candidate := value
+		candidate.Workloads = allWorkloads[:middle]
+		candidate.ReturnedCount = middle
+		candidate.Truncated = value.Truncated || middle < len(allWorkloads)
+		data, err := json.Marshal(map[string]any{"ok": true, "result": candidate})
+		if err != nil {
+			return "", err
+		}
+		if len(data) <= maxBytes {
+			best = data
+			low = middle + 1
+		} else {
+			high = middle - 1
+		}
+	}
+	if len(best) == 0 {
+		return "", fmt.Errorf("max_bytes too small for resource utilization metadata")
 	}
 	return string(best), nil
 }

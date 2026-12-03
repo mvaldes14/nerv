@@ -3,6 +3,7 @@ package kubernetes
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/mvaldes14/nerv/internal/investigation"
 )
@@ -242,13 +244,108 @@ func TestAgentResourceUtilizationReportsMissingRequests(t *testing.T) {
 	if result.Error != "" {
 		t.Fatal(result.Error)
 	}
-	for _, want := range []string{`"missing_request_count":1`, `"missing_limit_count":1`} {
+	for _, want := range []string{`"usage":20`, `"usage":67108864`, `"missing_request_count":1`, `"missing_limit_count":1`} {
 		if !strings.Contains(result.Content, want) {
 			t.Errorf("missing resource metadata absent %s: %s", want, result.Content)
 		}
 	}
 	if strings.Contains(result.Content, `request_utilization_pct`) {
 		t.Fatalf("utilization percentage invented without requests: %s", result.Content)
+	}
+}
+
+func TestAgentResourceUtilizationPreservesStructuredResultWhenBounded(t *testing.T) {
+	const workloadCount = 40
+	pods := make([]runtime.Object, 0, workloadCount)
+	metrics := make([]runtime.Object, 0, workloadCount)
+	for i := 0; i < workloadCount; i++ {
+		name := fmt.Sprintf("worker-%02d", i)
+		pods = append(pods, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "apps"},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}},
+		})
+		metrics = append(metrics, &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "metrics.k8s.io/v1beta1", "kind": "PodMetrics",
+			"metadata":   map[string]any{"name": name, "namespace": "apps"},
+			"containers": []any{map[string]any{"name": "app", "usage": map[string]any{"cpu": "20m", "memory": "64Mi"}}},
+		}})
+	}
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{podMetricsGVR: "PodMetricsList"})
+	for _, object := range metrics {
+		if err := dynamicClient.Tracker().Create(podMetricsGVR, object, "apps"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	client := NewWithClients(fake.NewClientset(pods...), dynamicClient)
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "bounded-utilization", Function: investigation.ToolCallFunction{Name: "get_resource_utilization", Arguments: `{"namespace":"apps","label_selector":"","name_contains":"","limit":200,"max_bytes":4096}`}})
+	if result.Error != "" {
+		t.Fatal(result.Error)
+	}
+	if strings.Contains(result.Content, `"preview"`) {
+		t.Fatalf("resource utilization degraded to opaque preview: %s", result.Content)
+	}
+	var output struct {
+		OK     bool                      `json:"ok"`
+		Result resourceUtilizationResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(result.Content), &output); err != nil {
+		t.Fatal(err)
+	}
+	if !output.OK || output.Result.MatchedWorkloadCount != workloadCount || output.Result.ReturnedCount == 0 || !output.Result.Truncated {
+		t.Fatalf("bounded utilization lost structured metadata or all workloads: %#v", output.Result)
+	}
+}
+
+func TestAgentResourceUtilizationDistinguishesEmptyMetrics(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}}}
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{podMetricsGVR: "PodMetricsList"})
+	client := NewWithClients(fake.NewClientset(pod), dynamicClient)
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "empty-utilization", Function: investigation.ToolCallFunction{Name: "get_resource_utilization", Arguments: `{"namespace":"apps","label_selector":"","name_contains":"","limit":20,"max_bytes":4096}`}})
+	if result.Error != "" {
+		t.Fatal(result.Error)
+	}
+	for _, want := range []string{`"state":"empty"`, `"empty_reason":"no_pod_metrics"`, `"metrics_pod_count":0`, `"selected_pod_count":1`, `"pods_without_metrics_count":1`} {
+		if !strings.Contains(result.Content, want) {
+			t.Errorf("empty metrics result missing %s: %s", want, result.Content)
+		}
+	}
+}
+
+func TestAgentResourceUtilizationSurfacesMetricsAPIErrors(t *testing.T) {
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{podMetricsGVR: "PodMetricsList"})
+	dynamicClient.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("metrics backend unavailable")
+	})
+	client := NewWithClients(fake.NewClientset(), dynamicClient)
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "failed-utilization", Function: investigation.ToolCallFunction{Name: "get_resource_utilization", Arguments: `{"namespace":"","label_selector":"","name_contains":"","limit":20,"max_bytes":4096}`}})
+	if result.Error == "" || !strings.Contains(result.Error, "metrics backend unavailable") || !strings.Contains(result.Content, `"ok":false`) {
+		t.Fatalf("Metrics API error was not surfaced: %#v", result)
+	}
+}
+
+func TestAgentResourceUtilizationReportsCorrelationGaps(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}}}
+	metric := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "metrics.k8s.io/v1beta1", "kind": "PodMetrics",
+		"metadata": map[string]any{"name": "worker", "namespace": "apps"},
+		"containers": []any{
+			map[string]any{"name": "app", "usage": map[string]any{"cpu": "20m", "memory": "64Mi"}},
+			map[string]any{"name": "stale-sidecar", "usage": map[string]any{"cpu": "10m", "memory": "32Mi"}},
+		},
+	}}
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{podMetricsGVR: "PodMetricsList"})
+	if err := dynamicClient.Tracker().Create(podMetricsGVR, metric, "apps"); err != nil {
+		t.Fatal(err)
+	}
+	client := NewWithClients(fake.NewClientset(pod), dynamicClient)
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "correlation-utilization", Function: investigation.ToolCallFunction{Name: "get_resource_utilization", Arguments: `{"namespace":"apps","label_selector":"","name_contains":"","limit":20,"max_bytes":4096}`}})
+	if result.Error != "" {
+		t.Fatal(result.Error)
+	}
+	for _, want := range []string{`"correlated_pod_count":1`, `"unmatched_metric_container_count":1`, `"containers_measured":1`, `"usage":20`} {
+		if !strings.Contains(result.Content, want) {
+			t.Errorf("correlation result missing %s: %s", want, result.Content)
+		}
 	}
 }
 

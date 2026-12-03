@@ -37,14 +37,23 @@ type workloadUtilization struct {
 }
 
 type resourceUtilizationResult struct {
-	ObservedAt           time.Time             `json:"observed_at"`
-	Complete             bool                  `json:"complete"`
-	MetricsAvailable     bool                  `json:"metrics_available"`
-	MatchedWorkloadCount int                   `json:"matched_workload_count"`
-	ReturnedCount        int                   `json:"returned_count"`
-	Truncated            bool                  `json:"truncated"`
-	Workloads            []workloadUtilization `json:"workloads"`
-	Limitations          []string              `json:"limitations"`
+	ObservedAt                    time.Time             `json:"observed_at"`
+	Complete                      bool                  `json:"complete"`
+	MetricsAvailable              bool                  `json:"metrics_available"`
+	State                         string                `json:"state"`
+	EmptyReason                   string                `json:"empty_reason,omitempty"`
+	MetricsPodCount               int                   `json:"metrics_pod_count"`
+	SelectedPodCount              int                   `json:"selected_pod_count"`
+	CorrelatedPodCount            int                   `json:"correlated_pod_count"`
+	PodsWithoutMetricsCount       int                   `json:"pods_without_metrics_count"`
+	UnmatchedMetricPodCount       int                   `json:"unmatched_metric_pod_count"`
+	UnmatchedMetricContainerCount int                   `json:"unmatched_metric_container_count"`
+	InvalidUsageCount             int                   `json:"invalid_usage_count"`
+	MatchedWorkloadCount          int                   `json:"matched_workload_count"`
+	ReturnedCount                 int                   `json:"returned_count"`
+	Truncated                     bool                  `json:"truncated"`
+	Workloads                     []workloadUtilization `json:"workloads"`
+	Limitations                   []string              `json:"limitations"`
 }
 
 type workloadIdentity struct {
@@ -58,7 +67,7 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 		return resourceUtilizationResult{}, fmt.Errorf("Kubernetes Metrics API is unavailable: dynamic Kubernetes client is not configured")
 	}
 	const queryLimit int64 = 1000
-	metrics, err := c.dynamic.Resource(podMetricsGVR).Namespace(args.Namespace).List(ctx, metav1.ListOptions{Limit: queryLimit})
+	metrics, err := c.dynamic.Resource(podMetricsGVR).Namespace(args.Namespace).List(ctx, metav1.ListOptions{LabelSelector: args.LabelSelector, Limit: queryLimit})
 	if err != nil {
 		return resourceUtilizationResult{}, fmt.Errorf("query optional Kubernetes Metrics API metrics.k8s.io/v1beta1: %w", err)
 	}
@@ -86,46 +95,73 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 		}
 		replicaSetOwners[replicaSet.Namespace+"/"+replicaSet.Name] = identity
 	}
+	selectedPods := make(map[string]workloadIdentity, len(pods.Items))
+	for key, pod := range podByKey {
+		identity := workloadForPod(pod, replicaSetOwners)
+		if matchesUtilizationSearch(pod, identity, args.NameContains) {
+			selectedPods[key] = identity
+		}
+	}
 
 	aggregates := map[string]*workloadUtilization{}
 	seenPods := map[string]bool{}
+	correlatedPods := map[string]bool{}
+	unmatchedMetricPodCount := 0
+	unmatchedMetricContainerCount := 0
+	invalidUsageCount := 0
 	for i := range metrics.Items {
 		metric := &metrics.Items[i]
-		pod := podByKey[metric.GetNamespace()+"/"+metric.GetName()]
+		podKey := metric.GetNamespace() + "/" + metric.GetName()
+		pod := podByKey[podKey]
 		if pod == nil {
+			unmatchedMetricPodCount++
 			continue
 		}
-		identity := workloadForPod(pod, replicaSetOwners)
-		if !matchesUtilizationSearch(pod, identity, args.NameContains) {
+		identity, selected := selectedPods[podKey]
+		if !selected {
 			continue
 		}
-		key := identity.Kind + "\x00" + identity.Namespace + "\x00" + identity.Name
-		aggregate := aggregates[key]
-		if aggregate == nil {
-			aggregate = &workloadUtilization{Kind: identity.Kind, Namespace: identity.Namespace, Name: identity.Name}
-			aggregates[key] = aggregate
+		correlatedPods[podKey] = true
+		containers, found, err := unstructured.NestedSlice(metric.Object, "containers")
+		if err != nil || !found {
+			invalidUsageCount++
+			continue
 		}
-		podKey := pod.Namespace + "/" + pod.Name
-		if !seenPods[podKey] {
-			aggregate.PodCount++
-			seenPods[podKey] = true
-		}
-		containers, _, _ := unstructured.NestedSlice(metric.Object, "containers")
-		requests := podContainerResources(pod)
+		resourcesByContainer := podContainerResources(pod)
 		for _, raw := range containers {
 			container, ok := raw.(map[string]any)
 			if !ok {
+				invalidUsageCount++
 				continue
 			}
 			name, _ := container["name"].(string)
-			usage, _ := container["usage"].(map[string]any)
-			cpuUsage, cpuOK := quantityValue(usage["cpu"], true)
-			memoryUsage, memoryOK := quantityValue(usage["memory"], false)
-			if !cpuOK && !memoryOK {
+			resources, matched := resourcesByContainer[name]
+			if name == "" || !matched {
+				unmatchedMetricContainerCount++
 				continue
 			}
+			usage, ok := container["usage"].(map[string]any)
+			if !ok {
+				invalidUsageCount++
+				continue
+			}
+			cpuUsage, cpuOK := quantityValue(usage["cpu"], true)
+			memoryUsage, memoryOK := quantityValue(usage["memory"], false)
+			if !cpuOK || !memoryOK {
+				invalidUsageCount++
+				continue
+			}
+			key := identity.Kind + "\x00" + identity.Namespace + "\x00" + identity.Name
+			aggregate := aggregates[key]
+			if aggregate == nil {
+				aggregate = &workloadUtilization{Kind: identity.Kind, Namespace: identity.Namespace, Name: identity.Name}
+				aggregates[key] = aggregate
+			}
+			if !seenPods[podKey] {
+				aggregate.PodCount++
+				seenPods[podKey] = true
+			}
 			aggregate.ContainersMeasured++
-			resources := requests[name]
 			aggregate.CPU.Usage += cpuUsage
 			aggregate.Memory.Usage += memoryUsage
 			addConfiguredResources(&aggregate.CPU, resources.Requests.Cpu(), resources.Limits.Cpu(), true)
@@ -150,16 +186,37 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 	})
 
 	result := resourceUtilizationResult{
-		ObservedAt:           time.Now().UTC(),
-		Complete:             metrics.GetContinue() == "" && pods.Continue == "" && replicaSets.Continue == "",
-		MetricsAvailable:     true,
-		MatchedWorkloadCount: len(items),
-		ReturnedCount:        len(items),
-		Workloads:            items,
+		ObservedAt:                    time.Now().UTC(),
+		Complete:                      metrics.GetContinue() == "" && pods.Continue == "" && replicaSets.Continue == "",
+		MetricsAvailable:              true,
+		State:                         "data",
+		MetricsPodCount:               len(metrics.Items),
+		SelectedPodCount:              len(selectedPods),
+		CorrelatedPodCount:            len(correlatedPods),
+		PodsWithoutMetricsCount:       max(len(selectedPods)-len(correlatedPods), 0),
+		UnmatchedMetricPodCount:       unmatchedMetricPodCount,
+		UnmatchedMetricContainerCount: unmatchedMetricContainerCount,
+		InvalidUsageCount:             invalidUsageCount,
+		MatchedWorkloadCount:          len(items),
+		ReturnedCount:                 len(items),
+		Workloads:                     items,
 		Limitations: []string{
 			"Metrics API values are a point-in-time sample and do not establish sustained utilization or capacity trends.",
 			"Recommendations must account for workload behavior, autoscaling, disruption tolerance, and historical peaks before changing resources.",
 		},
+	}
+	if len(items) == 0 {
+		result.State = "empty"
+		switch {
+		case len(metrics.Items) == 0:
+			result.EmptyReason = "no_pod_metrics"
+		case len(selectedPods) == 0:
+			result.EmptyReason = "no_matching_pods"
+		case len(correlatedPods) == 0:
+			result.EmptyReason = "no_correlated_pod_metrics"
+		default:
+			result.EmptyReason = "no_parseable_container_metrics"
+		}
 	}
 	if len(result.Workloads) > args.Limit {
 		result.Workloads = result.Workloads[:args.Limit]
