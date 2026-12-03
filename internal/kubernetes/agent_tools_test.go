@@ -50,6 +50,20 @@ func TestAgentToolDefinitionsAreStrict(t *testing.T) {
 	}
 }
 
+func TestResourceUtilizationDefinitionCapsEvidenceForTokenBudget(t *testing.T) {
+	for _, tool := range NewWithClient(fake.NewClientset()).Definitions() {
+		if tool.Function.Name != "get_resource_utilization" {
+			continue
+		}
+		maxBytes := tool.Function.Parameters["properties"].(map[string]any)["max_bytes"].(map[string]any)["maximum"]
+		if maxBytes != maxResourceUtilizationBytes {
+			t.Fatalf("utilization max_bytes = %#v, want %d", maxBytes, maxResourceUtilizationBytes)
+		}
+		return
+	}
+	t.Fatal("get_resource_utilization definition not found")
+}
+
 func TestAgentClusterHealthSummarizesCurrentAPIState(t *testing.T) {
 	replicas := int32(2)
 	client := NewWithClient(fake.NewClientset(
@@ -262,7 +276,7 @@ func TestAgentResourceUtilizationReportsMissingRequests(t *testing.T) {
 	}
 }
 
-func TestAgentResourceUtilizationPreservesStructuredResultWhenBounded(t *testing.T) {
+func TestAgentResourceUtilizationPreservesStructuredResultWithinTokenSafeBound(t *testing.T) {
 	const workloadCount = 40
 	pods := make([]runtime.Object, 0, workloadCount)
 	metrics := make([]runtime.Object, 0, workloadCount)
@@ -285,9 +299,12 @@ func TestAgentResourceUtilizationPreservesStructuredResultWhenBounded(t *testing
 		}
 	}
 	client := NewWithClients(fake.NewClientset(pods...), dynamicClient)
-	result := client.Execute(context.Background(), investigation.ToolCall{ID: "bounded-utilization", Function: investigation.ToolCallFunction{Name: "get_resource_utilization", Arguments: `{"namespace":"apps","label_selector":"","name_contains":"","limit":200,"max_bytes":4096}`}})
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "bounded-utilization", Function: investigation.ToolCallFunction{Name: "get_resource_utilization", Arguments: `{"namespace":"apps","label_selector":"","name_contains":"","limit":200,"max_bytes":32768}`}})
 	if result.Error != "" {
 		t.Fatal(result.Error)
+	}
+	if len(result.Content) > maxResourceUtilizationBytes {
+		t.Fatalf("resource utilization content = %d bytes, want at most %d", len(result.Content), maxResourceUtilizationBytes)
 	}
 	if strings.Contains(result.Content, `"preview"`) {
 		t.Fatalf("resource utilization degraded to opaque preview: %s", result.Content)
