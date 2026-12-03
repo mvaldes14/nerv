@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	kvalidation "k8s.io/apimachinery/pkg/util/validation"
@@ -36,9 +38,12 @@ func (c *Client) Definitions() []investigation.ToolDefinition {
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_cluster_health", Description: "Summarize current cluster-wide Kubernetes health from API state: node readiness, pod phases/readiness/restarts, workload replica readiness, and recent Warning events. Use for general cluster health questions. Does not provide live CPU, memory, control-plane component, or capacity metrics.", Strict: true, Parameters: objectSchema(map[string]any{
 			"warning_limit": map[string]any{"type": "integer", "minimum": 0, "maximum": 50}, "max_bytes": maxBytesField,
 		}, "warning_limit", "max_bytes")}},
-		{Type: "function", Function: investigation.ToolFunction{Name: "list_workloads", Description: "List bounded Pod, Deployment, StatefulSet, and DaemonSet summaries. Empty namespace searches all namespaces. Use name_contains for cluster-wide product discovery. For pod count questions, set kind=pod, include_items=false, and report matched_count only when count_complete is true. This tool does not provide CPU or memory usage.", Strict: true, Parameters: objectSchema(map[string]any{
-			"namespace": stringField(253), "kind": map[string]any{"type": "string", "enum": []string{"all", "pod", "deployment", "statefulset", "daemonset"}}, "label_selector": stringField(1024), "name_contains": stringField(253), "include_items": map[string]any{"type": "boolean"}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": maxBytesField,
-		}, "namespace", "kind", "label_selector", "name_contains", "include_items", "limit", "max_bytes")}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "get_resource_utilization", Description: "Read current Pod CPU and memory usage from the optional Kubernetes Metrics API, join it with Pod requests and limits, and aggregate by owning workload. Empty namespace searches all namespaces; name_contains matches Pod, workload, and label values. Use for potential overprovisioning, underprovisioning, and current resource bottleneck questions. Results are a point-in-time sample, not historical capacity analysis. If metrics.k8s.io is unavailable, report that capability gap.", Strict: true, Parameters: objectSchema(map[string]any{
+			"namespace": stringField(253), "label_selector": stringField(1024), "name_contains": stringField(253), "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": maxBytesField,
+		}, "namespace", "label_selector", "name_contains", "limit", "max_bytes")}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "list_workloads", Description: "Query bounded Pod, Deployment, StatefulSet, and DaemonSet summaries from current Kubernetes API state. Empty namespace searches all namespaces. name_contains matches resource names and label values for product discovery. For pod counts, set kind=pod and include_items=false; report matched_count only when count_complete is true. For pending, currently restarting, failed, or not-ready Pods, set kind=pod, include_items=true, and pod_status; min_restarts plus restart_window_seconds switches restarting filters to a recent repeated-restart threshold, avoiding stale lifetime counts. Pod items include current container state plus last termination evidence. This tool does not provide CPU or memory usage.", Strict: true, Parameters: objectSchema(map[string]any{
+			"namespace": stringField(253), "kind": map[string]any{"type": "string", "enum": []string{"all", "pod", "deployment", "statefulset", "daemonset"}}, "label_selector": stringField(1024), "name_contains": stringField(253), "pod_status": map[string]any{"type": "string", "enum": []string{"all", "pending", "restarting", "pending_or_restarting", "failed", "not_ready"}}, "min_restarts": map[string]any{"type": "integer", "minimum": 0, "maximum": 1000000}, "restart_window_seconds": map[string]any{"type": "integer", "minimum": 0, "maximum": 86400}, "include_items": map[string]any{"type": "boolean"}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": maxBytesField,
+		}, "namespace", "kind", "label_selector", "name_contains", "pod_status", "min_restarts", "restart_window_seconds", "include_items", "limit", "max_bytes")}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "describe_resource", Description: "Read a bounded status summary for an approved Kubernetes resource kind.", Strict: true, Parameters: objectSchema(map[string]any{
 			"kind": map[string]any{"type": "string", "enum": []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "Node"}}, "namespace": stringField(253), "name": stringField(253), "max_bytes": maxBytesField,
 		}, "kind", "namespace", "name", "max_bytes")}},
@@ -55,7 +60,7 @@ func (c *Client) Definitions() []investigation.ToolDefinition {
 		{Type: "function", Function: investigation.ToolFunction{Name: "describe_flux_resource", Description: "Read conditions, revisions, dependencies, source reference, and artifact metadata for one exact Flux object.", Strict: true, Parameters: objectSchema(map[string]any{
 			"kind": map[string]any{"type": "string", "enum": []string{"kustomization", "helmrelease", "gitrepository", "helmrepository"}}, "namespace": stringField(253), "name": stringField(253), "max_bytes": maxBytesField,
 		}, "kind", "namespace", "name", "max_bytes")}},
-		{Type: "function", Function: investigation.ToolFunction{Name: "list_warning_events", Description: "List recent namespace-wide Kubernetes Warning events, newest first. Use this for failure discovery when the exact affected resource is unknown.", Strict: true, Parameters: objectSchema(map[string]any{
+		{Type: "function", Function: investigation.ToolFunction{Name: "list_warning_events", Description: "List recent Kubernetes Warning events, newest first. Empty namespace searches all namespaces. Use this for failure discovery when the exact affected resource is unknown.", Strict: true, Parameters: objectSchema(map[string]any{
 			"namespace": stringField(253), "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": maxBytesField,
 		}, "namespace", "limit", "max_bytes")}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_service_dependencies", Description: "Trace one Service to EndpointSlices and selector-matched Pods. Reports ready endpoint count and backend Pod status for diagnosing missing or broken traffic paths.", Strict: true, Parameters: objectSchema(map[string]any{
@@ -75,14 +80,25 @@ type clusterHealthArgs struct {
 	MaxBytes     int `json:"max_bytes"`
 }
 
-type listArgs struct {
+type utilizationArgs struct {
 	Namespace     string `json:"namespace"`
-	Kind          string `json:"kind"`
 	LabelSelector string `json:"label_selector"`
 	NameContains  string `json:"name_contains"`
-	IncludeItems  bool   `json:"include_items"`
 	Limit         int    `json:"limit"`
 	MaxBytes      int    `json:"max_bytes"`
+}
+
+type listArgs struct {
+	Namespace            string `json:"namespace"`
+	Kind                 string `json:"kind"`
+	LabelSelector        string `json:"label_selector"`
+	NameContains         string `json:"name_contains"`
+	PodStatus            string `json:"pod_status"`
+	MinRestarts          int32  `json:"min_restarts"`
+	RestartWindowSeconds int64  `json:"restart_window_seconds"`
+	IncludeItems         bool   `json:"include_items"`
+	Limit                int    `json:"limit"`
+	MaxBytes             int    `json:"max_bytes"`
 }
 type resourceArgs struct {
 	Kind      string `json:"kind"`
@@ -163,6 +179,34 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 			return "", err
 		}
 		return encodeToolOutput(value, args.MaxBytes)
+	case "get_resource_utilization":
+		var args utilizationArgs
+		if err := decodeStrict(raw, &args); err != nil {
+			return "", err
+		}
+		if err := c.validateMaxBytes(args.MaxBytes); err != nil {
+			return "", err
+		}
+		if args.Namespace != "" {
+			if err := validateNamespace(args.Namespace); err != nil {
+				return "", err
+			}
+		}
+		if _, err := labels.Parse(args.LabelSelector); err != nil {
+			return "", fmt.Errorf("invalid label_selector: %w", err)
+		}
+		args.NameContains = strings.ToLower(strings.TrimSpace(args.NameContains))
+		if len(args.NameContains) > 253 {
+			return "", fmt.Errorf("name_contains exceeds 253 bytes")
+		}
+		if args.Limit < 1 || args.Limit > maxDiscoveryItems {
+			return "", fmt.Errorf("limit must be between 1 and %d", maxDiscoveryItems)
+		}
+		value, err := c.getResourceUtilization(ctx, args)
+		if err != nil {
+			return "", err
+		}
+		return encodeToolOutput(value, args.MaxBytes)
 	case "list_workloads":
 		var args listArgs
 		if err := decodeStrict(raw, &args); err != nil {
@@ -190,6 +234,26 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		args.NameContains = strings.ToLower(strings.TrimSpace(args.NameContains))
 		if len(args.NameContains) > 253 {
 			return "", fmt.Errorf("name_contains exceeds 253 bytes")
+		}
+		if args.PodStatus == "" {
+			args.PodStatus = "all"
+		}
+		switch args.PodStatus {
+		case "all", "pending", "restarting", "pending_or_restarting", "failed", "not_ready":
+		default:
+			return "", fmt.Errorf("unsupported pod_status %q", args.PodStatus)
+		}
+		if args.MinRestarts < 0 {
+			return "", fmt.Errorf("min_restarts must not be negative")
+		}
+		if args.RestartWindowSeconds < 0 || args.RestartWindowSeconds > 86400 {
+			return "", fmt.Errorf("restart_window_seconds must be between 0 and 86400")
+		}
+		if args.MinRestarts > 0 && args.RestartWindowSeconds == 0 {
+			return "", fmt.Errorf("restart_window_seconds is required when min_restarts is set")
+		}
+		if args.Kind != "pod" && (args.PodStatus != "all" || args.MinRestarts > 0 || args.RestartWindowSeconds > 0) {
+			return "", fmt.Errorf("Pod status and restart filters require kind=pod")
 		}
 		value, err := c.listWorkloads(ctx, args)
 		if err != nil {
@@ -334,8 +398,10 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		if err := c.validateMaxBytes(args.MaxBytes); err != nil {
 			return "", err
 		}
-		if err := validateNamespace(args.Namespace); err != nil {
-			return "", err
+		if args.Namespace != "" {
+			if err := validateNamespace(args.Namespace); err != nil {
+				return "", err
+			}
 		}
 		if args.Limit < 1 || args.Limit > maxDiscoveryItems {
 			return "", fmt.Errorf("limit must be between 1 and %d", maxDiscoveryItems)
@@ -511,20 +577,22 @@ func boundJSONBytes(data []byte, maxBytes int) string {
 }
 
 type workloadListResult struct {
-	MatchedCount   int   `json:"matched_count"`
-	ReturnedCount  int   `json:"returned_count"`
-	Truncated      bool  `json:"truncated"`
-	CountComplete  bool  `json:"count_complete"`
-	PerKindScanned int   `json:"per_kind_scan_limit"`
-	ItemsIncluded  bool  `json:"items_included"`
-	Items          []any `json:"items"`
+	ObservedAt     time.Time `json:"observed_at"`
+	MatchedCount   int       `json:"matched_count"`
+	ReturnedCount  int       `json:"returned_count"`
+	Truncated      bool      `json:"truncated"`
+	CountComplete  bool      `json:"count_complete"`
+	PerKindScanned int       `json:"per_kind_scan_limit"`
+	ItemsIncluded  bool      `json:"items_included"`
+	Items          []any     `json:"items"`
 }
 
 func (c *Client) listWorkloads(ctx context.Context, args listArgs) (workloadListResult, error) {
 	const queryLimit int64 = 1000
-	result := workloadListResult{Items: make([]any, 0, args.Limit), CountComplete: true, PerKindScanned: int(queryLimit), ItemsIncluded: args.IncludeItems}
-	appendValue := func(kind, name string, value any) {
-		if args.NameContains != "" && !strings.Contains(strings.ToLower(name), args.NameContains) {
+	observedAt := time.Now().UTC()
+	result := workloadListResult{ObservedAt: observedAt, Items: make([]any, 0, args.Limit), CountComplete: true, PerKindScanned: int(queryLimit), ItemsIncluded: args.IncludeItems}
+	appendValue := func(kind, name string, resourceLabels map[string]string, value any) {
+		if !matchesResourceSearch(name, resourceLabels, args.NameContains) {
 			return
 		}
 		result.MatchedCount++
@@ -559,11 +627,11 @@ func (c *Client) listWorkloads(ctx context.Context, args listArgs) (workloadList
 					break
 				}
 			}
-			restarts := int32(0)
-			for _, container := range pod.Status.ContainerStatuses {
-				restarts += container.RestartCount
+			containers, restarts, currentlyRestarting, latestTermination := summarizeAgentContainerStatuses(pod.Status.ContainerStatuses)
+			if !matchesPodStatus(string(pod.Status.Phase), ready, restarts, currentlyRestarting, latestTermination, args.PodStatus, args.MinRestarts, time.Duration(args.RestartWindowSeconds)*time.Second, observedAt) {
+				continue
 			}
-			appendValue("Pod", pod.Name, map[string]any{"name": pod.Name, "namespace": pod.Namespace, "phase": pod.Status.Phase, "ready": ready, "restarts": restarts, "node": pod.Spec.NodeName})
+			appendValue("Pod", pod.Name, pod.Labels, map[string]any{"name": pod.Name, "namespace": pod.Namespace, "phase": pod.Status.Phase, "ready": ready, "restarts": restarts, "currently_restarting": currentlyRestarting, "containers": containers, "node": pod.Spec.NodeName})
 		}
 	}
 	if want("deployment") {
@@ -574,7 +642,7 @@ func (c *Client) listWorkloads(ctx context.Context, args listArgs) (workloadList
 		markIncomplete(items.Continue)
 		for i := range items.Items {
 			item := &items.Items[i]
-			appendValue("Deployment", item.Name, map[string]any{"name": item.Name, "namespace": item.Namespace, "replicas": item.Status.Replicas, "ready_replicas": item.Status.ReadyReplicas, "available_replicas": item.Status.AvailableReplicas})
+			appendValue("Deployment", item.Name, item.Labels, map[string]any{"name": item.Name, "namespace": item.Namespace, "replicas": item.Status.Replicas, "ready_replicas": item.Status.ReadyReplicas, "available_replicas": item.Status.AvailableReplicas})
 		}
 	}
 	if want("statefulset") {
@@ -585,7 +653,7 @@ func (c *Client) listWorkloads(ctx context.Context, args listArgs) (workloadList
 		markIncomplete(items.Continue)
 		for i := range items.Items {
 			item := &items.Items[i]
-			appendValue("StatefulSet", item.Name, map[string]any{"name": item.Name, "namespace": item.Namespace, "replicas": item.Status.Replicas, "ready_replicas": item.Status.ReadyReplicas, "current_replicas": item.Status.CurrentReplicas})
+			appendValue("StatefulSet", item.Name, item.Labels, map[string]any{"name": item.Name, "namespace": item.Namespace, "replicas": item.Status.Replicas, "ready_replicas": item.Status.ReadyReplicas, "current_replicas": item.Status.CurrentReplicas})
 		}
 	}
 	if want("daemonset") {
@@ -596,9 +664,86 @@ func (c *Client) listWorkloads(ctx context.Context, args listArgs) (workloadList
 		markIncomplete(items.Continue)
 		for i := range items.Items {
 			item := &items.Items[i]
-			appendValue("DaemonSet", item.Name, map[string]any{"name": item.Name, "namespace": item.Namespace, "desired": item.Status.DesiredNumberScheduled, "ready": item.Status.NumberReady, "available": item.Status.NumberAvailable})
+			appendValue("DaemonSet", item.Name, item.Labels, map[string]any{"name": item.Name, "namespace": item.Namespace, "desired": item.Status.DesiredNumberScheduled, "ready": item.Status.NumberReady, "available": item.Status.NumberAvailable})
 		}
 	}
 	result.ReturnedCount = len(result.Items)
 	return result, nil
+}
+
+func matchesResourceSearch(name string, resourceLabels map[string]string, needle string) bool {
+	if needle == "" || strings.Contains(strings.ToLower(name), needle) {
+		return true
+	}
+	for _, value := range resourceLabels {
+		if strings.Contains(strings.ToLower(value), needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func summarizeAgentContainerStatuses(statuses []corev1.ContainerStatus) ([]map[string]any, int32, bool, time.Time) {
+	containers := make([]map[string]any, 0, len(statuses))
+	var totalRestarts int32
+	currentlyRestarting := false
+	latestTermination := time.Time{}
+	for _, status := range statuses {
+		totalRestarts += status.RestartCount
+		state := "unknown"
+		reason := ""
+		if status.State.Waiting != nil {
+			state = "waiting"
+			reason = status.State.Waiting.Reason
+			switch reason {
+			case "CrashLoopBackOff", "RunContainerError", "StartError":
+				currentlyRestarting = true
+			}
+		} else if status.State.Running != nil {
+			state = "running"
+		} else if status.State.Terminated != nil {
+			state = "terminated"
+			reason = status.State.Terminated.Reason
+		}
+		summary := map[string]any{
+			"name": status.Name, "ready": status.Ready, "restart_count": status.RestartCount,
+			"state": state, "reason": reason,
+		}
+		if status.LastTerminationState.Terminated != nil {
+			summary["last_termination_reason"] = status.LastTerminationState.Terminated.Reason
+			if !status.LastTerminationState.Terminated.FinishedAt.IsZero() {
+				finishedAt := status.LastTerminationState.Terminated.FinishedAt.Time
+				summary["last_finished_at"] = finishedAt
+				if finishedAt.After(latestTermination) {
+					latestTermination = finishedAt
+				}
+			}
+		}
+		containers = append(containers, summary)
+	}
+	return containers, totalRestarts, currentlyRestarting, latestTermination
+}
+
+func matchesPodStatus(phase string, ready bool, restarts int32, currentlyRestarting bool, latestTermination time.Time, status string, minRestarts int32, restartWindow time.Duration, observedAt time.Time) bool {
+	restarting := currentlyRestarting
+	if minRestarts > 0 {
+		recent := !latestTermination.IsZero() && observedAt.Sub(latestTermination) >= 0 && observedAt.Sub(latestTermination) <= restartWindow
+		restarting = restarts >= minRestarts && recent
+	}
+	switch status {
+	case "all", "":
+		return minRestarts == 0 || restarts >= minRestarts
+	case "pending":
+		return phase == "Pending"
+	case "restarting":
+		return restarting
+	case "pending_or_restarting":
+		return phase == "Pending" || restarting
+	case "failed":
+		return phase == "Failed"
+	case "not_ready":
+		return !ready && phase != "Succeeded"
+	default:
+		return false
+	}
 }

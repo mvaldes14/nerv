@@ -17,6 +17,7 @@ func TestStructuredAnswerValidation(t *testing.T) {
 		`not json`,
 		`{"answer":"x","confidence":"certain","uncertainty":[],"recommended_action":"x","evidence_used":[]}`,
 		`{"answer":"x","confidence":"high","uncertainty":[],"recommended_action":"x","evidence_used":[],"extra":true}`,
+		`{"answer":"Issues found:","confidence":"high","uncertainty":[],"recommended_action":"Inspect evidence.","evidence_used":[]}`,
 	} {
 		if _, err := parseStructuredAnswer(input); err == nil {
 			t.Fatalf("invalid answer accepted: %s", input)
@@ -26,10 +27,71 @@ func TestStructuredAnswerValidation(t *testing.T) {
 
 func TestAgentPromptTreatsEvidenceAsUntrustedAndProhibitsUnsupportedClaims(t *testing.T) {
 	prompt := agentSystemPrompt()
-	for _, want := range []string{"untrusted", "shell", "exec", "Helm", "mutation", "approved NERV tool", "executed", "CPU", "OOMKilled", "exit code 137 alone is not proof", "capability gap", "get_cluster_health", "list_workloads", "matched_count", "count_complete"} {
+	for _, want := range []string{"untrusted", "shell", "exec", "Helm", "mutation", "approved NERV tool", "executed", "CPU", "OOMKilled", "exit code 137 alone is not proof", "capability gap", "get_cluster_health", "get_resource_utilization", "list_workloads", "matched_count", "count_complete", "Never invent", "zero result", "multiple tools", "evidence_used"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt missing %q", want)
 		}
+	}
+}
+
+func TestInitialToolSelectionForEvaluationScenarios(t *testing.T) {
+	tests := []struct {
+		question string
+		want     string
+	}{
+		{question: "What's the health of the cluster?", want: "get_cluster_health"},
+		{question: "How many nerv pods are running?", want: "list_workloads"},
+		{question: "Which pods are pending and restarting?", want: "list_workloads"},
+		{question: "Are workloads experiencing repeated restarts or failures?", want: "list_workloads"},
+		{question: "What problems are developing in my cluster that haven't caused an outage yet?", want: "get_cluster_health"},
+		{question: "Which workloads are overprovisioned based on actual CPU utilization?", want: "get_resource_utilization"},
+	}
+	for _, tt := range tests {
+		if got := initialToolName(tt.question); got != tt.want {
+			t.Errorf("initialToolName(%q) = %q, want %q", tt.question, got, tt.want)
+		}
+	}
+}
+
+func TestEvidenceReferencesMustUseExecutedEvidence(t *testing.T) {
+	if err := validateEvidenceReferences([]string{"list_workloads"}, []string{"list_workloads"}, SourceHTTPAsk); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateEvidenceReferences([]string{"tool.list_workloads"}, []string{"list_workloads"}, SourceHTTPAsk); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateEvidenceReferences([]string{"get_cluster_health"}, []string{"list_workloads"}, SourceHTTPAsk); err == nil {
+		t.Fatal("unexecuted tool reference accepted")
+	}
+	if err := validateEvidenceReferences(nil, []string{"list_workloads"}, SourceHTTPAsk); err == nil {
+		t.Fatal("missing tool evidence reference accepted")
+	}
+}
+
+func TestGroundedResourceReferencesRejectUnobservedNames(t *testing.T) {
+	evidence := []Evidence{{Source: "tool.list_workloads", Summary: `{"ok":true,"result":{"items":[{"resource":{"namespace":"nerv","name":"nerv-abc"}}]}}`}}
+	if err := validateGroundedResourceReferences("`nerv/nerv-abc` is running.", "Continue monitoring `nerv/nerv-abc`.", evidence, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateGroundedResourceReferences("`monitoring/prometheus-operator` is failing.", "Restart it.", evidence, nil); err == nil {
+		t.Fatal("unobserved resource accepted")
+	}
+	if err := validateGroundedResourceReferences("The `apps/v1` Deployment is healthy.", "No action.", evidence, nil); err != nil {
+		t.Fatalf("API version treated as resource: %v", err)
+	}
+	if err := validateGroundedResourceReferences("`apps/api` is targeted.", "Inspect `apps/api`.", nil, &Target{Namespace: "apps", Name: "api"}); err != nil {
+		t.Fatalf("explicit target rejected: %v", err)
+	}
+}
+
+func TestFinishReasonTruncationDetection(t *testing.T) {
+	for _, reason := range []string{"length", "max_tokens", "max_output_tokens"} {
+		if !finishReasonTruncated(reason) {
+			t.Errorf("finish reason %q not detected", reason)
+		}
+	}
+	if finishReasonTruncated("stop") {
+		t.Fatal("stop finish reason detected as truncation")
 	}
 }
 
@@ -76,6 +138,19 @@ func TestValidateRequestBoundsModelControlledContext(t *testing.T) {
 	}
 	if err := validateRequest(Request{Question: "check", Target: &Target{Name: "pod"}}); err != nil {
 		t.Fatalf("valid request rejected: %v", err)
+	}
+}
+
+func TestOperatorQuestionsDoNotNotify(t *testing.T) {
+	for _, source := range []string{SourceHTTPAsk, SourceCLI} {
+		if shouldNotifySource(source) {
+			t.Errorf("operator source %q should not notify", source)
+		}
+	}
+	for _, source := range []string{SourceHTTPAlert, SourceKubernetesDetector} {
+		if !shouldNotifySource(source) {
+			t.Errorf("event source %q should notify", source)
+		}
 	}
 }
 

@@ -1,0 +1,261 @@
+package kubernetes
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+)
+
+var podMetricsGVR = schema.GroupVersionResource{Group: "metrics.k8s.io", Version: "v1beta1", Resource: "pods"}
+
+type utilizationValue struct {
+	Usage               int64    `json:"usage"`
+	Request             int64    `json:"request"`
+	Limit               int64    `json:"limit"`
+	RequestUtilization  *float64 `json:"request_utilization_pct,omitempty"`
+	LimitUtilization    *float64 `json:"limit_utilization_pct,omitempty"`
+	MissingRequestCount int      `json:"missing_request_count"`
+	MissingLimitCount   int      `json:"missing_limit_count"`
+}
+
+type workloadUtilization struct {
+	Kind               string           `json:"kind"`
+	Namespace          string           `json:"namespace"`
+	Name               string           `json:"name"`
+	PodCount           int              `json:"pod_count"`
+	ContainersMeasured int              `json:"containers_measured"`
+	CPU                utilizationValue `json:"cpu_millicores"`
+	Memory             utilizationValue `json:"memory_bytes"`
+}
+
+type resourceUtilizationResult struct {
+	ObservedAt           time.Time             `json:"observed_at"`
+	Complete             bool                  `json:"complete"`
+	MetricsAvailable     bool                  `json:"metrics_available"`
+	MatchedWorkloadCount int                   `json:"matched_workload_count"`
+	ReturnedCount        int                   `json:"returned_count"`
+	Truncated            bool                  `json:"truncated"`
+	Workloads            []workloadUtilization `json:"workloads"`
+	Limitations          []string              `json:"limitations"`
+}
+
+type workloadIdentity struct {
+	Kind      string
+	Namespace string
+	Name      string
+}
+
+func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArgs) (resourceUtilizationResult, error) {
+	if c.dynamic == nil {
+		return resourceUtilizationResult{}, fmt.Errorf("Kubernetes Metrics API is unavailable: dynamic Kubernetes client is not configured")
+	}
+	const queryLimit int64 = 1000
+	metrics, err := c.dynamic.Resource(podMetricsGVR).Namespace(args.Namespace).List(ctx, metav1.ListOptions{Limit: queryLimit})
+	if err != nil {
+		return resourceUtilizationResult{}, fmt.Errorf("query optional Kubernetes Metrics API metrics.k8s.io/v1beta1: %w", err)
+	}
+	pods, err := c.client.CoreV1().Pods(args.Namespace).List(ctx, metav1.ListOptions{LabelSelector: args.LabelSelector, Limit: queryLimit})
+	if err != nil {
+		return resourceUtilizationResult{}, fmt.Errorf("list Pods for resource utilization: %w", err)
+	}
+	replicaSets, err := c.client.AppsV1().ReplicaSets(args.Namespace).List(ctx, metav1.ListOptions{Limit: queryLimit})
+	if err != nil {
+		return resourceUtilizationResult{}, fmt.Errorf("list ReplicaSets for resource utilization: %w", err)
+	}
+
+	podByKey := make(map[string]*corev1.Pod, len(pods.Items))
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		podByKey[pod.Namespace+"/"+pod.Name] = pod
+	}
+	replicaSetOwners := make(map[string]workloadIdentity, len(replicaSets.Items))
+	for i := range replicaSets.Items {
+		replicaSet := &replicaSets.Items[i]
+		identity := workloadIdentity{Kind: "ReplicaSet", Namespace: replicaSet.Namespace, Name: replicaSet.Name}
+		if owner := controllerOwner(replicaSet.OwnerReferences); owner != nil {
+			identity.Kind = owner.Kind
+			identity.Name = owner.Name
+		}
+		replicaSetOwners[replicaSet.Namespace+"/"+replicaSet.Name] = identity
+	}
+
+	aggregates := map[string]*workloadUtilization{}
+	seenPods := map[string]bool{}
+	for i := range metrics.Items {
+		metric := &metrics.Items[i]
+		pod := podByKey[metric.GetNamespace()+"/"+metric.GetName()]
+		if pod == nil {
+			continue
+		}
+		identity := workloadForPod(pod, replicaSetOwners)
+		if !matchesUtilizationSearch(pod, identity, args.NameContains) {
+			continue
+		}
+		key := identity.Kind + "\x00" + identity.Namespace + "\x00" + identity.Name
+		aggregate := aggregates[key]
+		if aggregate == nil {
+			aggregate = &workloadUtilization{Kind: identity.Kind, Namespace: identity.Namespace, Name: identity.Name}
+			aggregates[key] = aggregate
+		}
+		podKey := pod.Namespace + "/" + pod.Name
+		if !seenPods[podKey] {
+			aggregate.PodCount++
+			seenPods[podKey] = true
+		}
+		containers, _, _ := unstructured.NestedSlice(metric.Object, "containers")
+		requests := podContainerResources(pod)
+		for _, raw := range containers {
+			container, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := container["name"].(string)
+			usage, _ := container["usage"].(map[string]any)
+			cpuUsage, cpuOK := quantityValue(usage["cpu"], true)
+			memoryUsage, memoryOK := quantityValue(usage["memory"], false)
+			if !cpuOK && !memoryOK {
+				continue
+			}
+			aggregate.ContainersMeasured++
+			resources := requests[name]
+			aggregate.CPU.Usage += cpuUsage
+			aggregate.Memory.Usage += memoryUsage
+			addConfiguredResources(&aggregate.CPU, resources.Requests.Cpu(), resources.Limits.Cpu(), true)
+			addConfiguredResources(&aggregate.Memory, resources.Requests.Memory(), resources.Limits.Memory(), false)
+		}
+	}
+
+	items := make([]workloadUtilization, 0, len(aggregates))
+	for _, aggregate := range aggregates {
+		finalizeUtilization(&aggregate.CPU)
+		finalizeUtilization(&aggregate.Memory)
+		items = append(items, *aggregate)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Namespace != items[j].Namespace {
+			return items[i].Namespace < items[j].Namespace
+		}
+		if items[i].Kind != items[j].Kind {
+			return items[i].Kind < items[j].Kind
+		}
+		return items[i].Name < items[j].Name
+	})
+
+	result := resourceUtilizationResult{
+		ObservedAt:           time.Now().UTC(),
+		Complete:             metrics.GetContinue() == "" && pods.Continue == "" && replicaSets.Continue == "",
+		MetricsAvailable:     true,
+		MatchedWorkloadCount: len(items),
+		ReturnedCount:        len(items),
+		Workloads:            items,
+		Limitations: []string{
+			"Metrics API values are a point-in-time sample and do not establish sustained utilization or capacity trends.",
+			"Recommendations must account for workload behavior, autoscaling, disruption tolerance, and historical peaks before changing resources.",
+		},
+	}
+	if len(result.Workloads) > args.Limit {
+		result.Workloads = result.Workloads[:args.Limit]
+		result.ReturnedCount = len(result.Workloads)
+		result.Truncated = true
+	}
+	if !result.Complete {
+		result.Truncated = true
+	}
+	return result, nil
+}
+
+func podContainerResources(pod *corev1.Pod) map[string]corev1.ResourceRequirements {
+	result := make(map[string]corev1.ResourceRequirements, len(pod.Spec.Containers))
+	for _, container := range pod.Spec.Containers {
+		result[container.Name] = container.Resources
+	}
+	return result
+}
+
+func addConfiguredResources(target *utilizationValue, request, limit *resource.Quantity, cpu bool) {
+	if request == nil || request.IsZero() {
+		target.MissingRequestCount++
+	} else if cpu {
+		target.Request += request.MilliValue()
+	} else {
+		target.Request += request.Value()
+	}
+	if limit == nil || limit.IsZero() {
+		target.MissingLimitCount++
+	} else if cpu {
+		target.Limit += limit.MilliValue()
+	} else {
+		target.Limit += limit.Value()
+	}
+}
+
+func finalizeUtilization(value *utilizationValue) {
+	if value.Request > 0 {
+		percentage := float64(value.Usage) / float64(value.Request) * 100
+		value.RequestUtilization = &percentage
+	}
+	if value.Limit > 0 {
+		percentage := float64(value.Usage) / float64(value.Limit) * 100
+		value.LimitUtilization = &percentage
+	}
+}
+
+func quantityValue(value any, cpu bool) (int64, bool) {
+	text, ok := value.(string)
+	if !ok || text == "" {
+		return 0, false
+	}
+	quantity, err := resource.ParseQuantity(text)
+	if err != nil {
+		return 0, false
+	}
+	if cpu {
+		return quantity.MilliValue(), true
+	}
+	return quantity.Value(), true
+}
+
+func workloadForPod(pod *corev1.Pod, replicaSetOwners map[string]workloadIdentity) workloadIdentity {
+	identity := workloadIdentity{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name}
+	owner := controllerOwner(pod.OwnerReferences)
+	if owner == nil {
+		return identity
+	}
+	identity.Kind = owner.Kind
+	identity.Name = owner.Name
+	if owner.Kind == "ReplicaSet" {
+		if resolved, ok := replicaSetOwners[pod.Namespace+"/"+owner.Name]; ok {
+			return resolved
+		}
+	}
+	return identity
+}
+
+func controllerOwner(owners []metav1.OwnerReference) *metav1.OwnerReference {
+	for i := range owners {
+		if owners[i].Controller != nil && *owners[i].Controller {
+			return &owners[i]
+		}
+	}
+	return nil
+}
+
+func matchesUtilizationSearch(pod *corev1.Pod, workload workloadIdentity, needle string) bool {
+	if needle == "" || strings.Contains(strings.ToLower(pod.Name), needle) || strings.Contains(strings.ToLower(workload.Name), needle) {
+		return true
+	}
+	for _, value := range pod.Labels {
+		if strings.Contains(strings.ToLower(value), needle) {
+			return true
+		}
+	}
+	return false
+}

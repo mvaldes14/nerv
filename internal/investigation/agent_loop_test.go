@@ -320,6 +320,101 @@ func TestAgentLoopRejectsToolCallsDuringSynthesisRound(t *testing.T) {
 	}
 }
 
+func TestAgentLoopForcesEvaluationToolOnFirstRound(t *testing.T) {
+	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
+	modelStep := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
+		if round == 1 {
+			choice, ok := request.ToolChoice.(map[string]any)
+			if !ok {
+				t.Fatalf("tool choice = %#v, want forced function", request.ToolChoice)
+			}
+			function, _ := choice["function"].(map[string]any)
+			if function["name"] != "list_workloads" {
+				t.Fatalf("forced tool = %#v", choice)
+			}
+			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "pods", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{}`}}}}, FinishReason: "tool_calls", Usage: TokenUsage{TotalTokens: 10}}, nil
+		}
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Two NERV Pods are running.","confidence":"high","uncertainty":[],"recommended_action":"Continue monitoring.","evidence_used":["list_workloads"]}`}, FinishReason: "stop", Usage: TokenUsage{TotalTokens: 10}}, nil
+	}
+	toolStep := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"matched_count":2,"count_complete":true}}`}), nil
+	}
+	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "How many nerv pods are running?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "count nerv pods"}, testAgentState(defaultTestBudget()), modelStep, toolStep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if generation.Answer != "Two NERV Pods are running." {
+		t.Fatalf("unexpected generation: %#v", generation)
+	}
+}
+
+func TestAgentLoopRetriesUngroundedEvidenceReferences(t *testing.T) {
+	service := &Service{agentProvider: "test", agentModel: "model"}
+	rounds := 0
+	modelStep := func(_ context.Context, _ int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
+		rounds++
+		if rounds == 1 {
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"A fake Pod failed.","confidence":"high","uncertainty":[],"recommended_action":"Restart it.","evidence_used":["get_cluster_health"]}`}, FinishReason: "stop", Usage: TokenUsage{TotalTokens: 10}}, nil
+		}
+		if !strings.Contains(request.Messages[len(request.Messages)-1].Content, "unavailable evidence") {
+			t.Fatalf("grounding rejection missing: %#v", request.Messages)
+		}
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"No cluster evidence was collected.","confidence":"unknown","uncertainty":["Current state was not observed."],"recommended_action":"Run an approved Kubernetes tool.","evidence_used":[]}`}, FinishReason: "stop", Usage: TokenUsage{TotalTokens: 10}}, nil
+	}
+	state := testAgentState(defaultTestBudget())
+	state.Definitions = nil
+	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "test"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "test"}, state, modelStep, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rounds != 2 || generation.Confidence != "unknown" || generation.Budget.ValidationFailures != 1 {
+		t.Fatalf("rounds=%d generation=%#v", rounds, generation)
+	}
+}
+
+func TestAgentLoopRetriesTruncatedModelResponse(t *testing.T) {
+	service := &Service{agentProvider: "test", agentModel: "model"}
+	rounds := 0
+	modelStep := func(_ context.Context, _ int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
+		rounds++
+		if rounds == 1 {
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Developing issues:`}, FinishReason: "length", Usage: TokenUsage{TotalTokens: 10}}, nil
+		}
+		if !strings.Contains(request.Messages[len(request.Messages)-1].Content, "truncated") {
+			t.Fatalf("truncation retry instruction missing: %#v", request.Messages)
+		}
+		if request.MaxOutputTokens != 4096 {
+			t.Fatalf("retry output limit = %d", request.MaxOutputTokens)
+		}
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"No current risks were established.","confidence":"unknown","uncertainty":["No tools were executed."],"recommended_action":"Collect cluster health evidence.","evidence_used":[]}`}, FinishReason: "stop", Usage: TokenUsage{TotalTokens: 10}}, nil
+	}
+	state := testAgentState(defaultTestBudget())
+	state.Definitions = nil
+	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "test"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "test"}, state, modelStep, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rounds != 2 || generation.Budget.ModelFinishReason != "stop" || generation.Budget.OutputTruncations != 1 {
+		t.Fatalf("rounds=%d generation=%#v", rounds, generation)
+	}
+}
+
+func TestAgentLoopStopsWhenFinalRoundIsTruncated(t *testing.T) {
+	service := &Service{agentProvider: "test", agentModel: "model"}
+	budget := defaultTestBudget()
+	budget.MaxRounds = 1
+	modelStep := func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error) {
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Issues:`}, FinishReason: "length", Usage: TokenUsage{TotalTokens: 10}}, nil
+	}
+	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "test"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "test"}, testAgentState(budget), modelStep, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if generation.Budget.StopReason != "model_output_limit" || generation.Budget.ModelFinishReason != "length" || generation.Budget.OutputTruncations != 1 {
+		t.Fatalf("unexpected generation: %#v", generation)
+	}
+}
+
 func TestAgentLoopStopsAtBudgets(t *testing.T) {
 	tests := []struct {
 		name       string

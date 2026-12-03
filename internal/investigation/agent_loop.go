@@ -82,9 +82,9 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		cost, accounting := calculateCost(limits, budget.InputTokens, budget.OutputTokens)
 		budget.CostUSD, budget.CostAccounting = cost, accounting
 		return Generation{
-			Answer:            fmt.Sprintf("Investigation stopped because agent budget was exhausted (%s). Evidence collected before the stop remains available below.", reason),
+			Answer:            fmt.Sprintf("Investigation stopped before a complete finding was produced (%s). Evidence collected before the stop remains available below.", reason),
 			Confidence:        "unknown",
-			Uncertainty:       []string{"Agent did not reach a complete structured finding before budget exhaustion."},
+			Uncertainty:       []string{"Agent did not reach a complete grounded structured finding before execution stopped."},
 			RecommendedAction: "Review executed evidence and narrow the question or increase the relevant bounded budget after operator approval.",
 			ToolsUsed:         toolsUsed,
 			Evidence:          evidence,
@@ -121,17 +121,27 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		tools := definitions
 		toolChoice := any("auto")
 		toolsAvailable := round < limits.MaxRounds && budget.ToolCallsUsed < limits.MaxToolCalls
+		if toolsAvailable && round == 1 {
+			if requiredTool := initialToolName(req.Question); requiredTool != "" && allowedTools[requiredTool] {
+				toolChoice = forcedToolChoice(requiredTool)
+			}
+		}
+		outputLimit := 2048
+		if budget.OutputTruncations > 0 {
+			outputLimit = 4096
+		}
 		if !toolsAvailable {
 			tools = nil
 			toolChoice = "none"
-			messages = append(messages, AgentMessage{Role: "user", Content: "Tool execution is finished. Return the required structured finding now using only collected evidence. State capability gaps and uncertainty explicitly; do not request more tools."})
+			outputLimit = 4096
+			messages = append(messages, AgentMessage{Role: "user", Content: "Tool execution is finished. Return the required complete structured finding now using only collected evidence. Cite only successful tools or trigger evidence, state capability gaps and uncertainty explicitly, and do not request more tools."})
 		}
 		response, err := modelStep(agentCtx, round, callTimeout, AgentRequest{
 			Messages:        messages,
 			Tools:           tools,
 			ToolChoice:      toolChoice,
 			ResponseFormat:  finalResponseFormat(),
-			MaxOutputTokens: min(maxOutputTokens, 2048),
+			MaxOutputTokens: min(maxOutputTokens, outputLimit),
 		})
 		if err != nil {
 			return Generation{}, err
@@ -142,6 +152,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		lastInputTokens = response.Usage.InputTokens
 		budget.ModelAttempts += max(response.Attempts, 1)
 		budget.FallbackUsed = budget.FallbackUsed || response.FallbackUsed
+		budget.ModelFinishReason = response.FinishReason
 		lastProvider, lastModel = response.Provider, response.Model
 		used := response.Usage.TotalTokens
 		if used <= 0 {
@@ -158,10 +169,24 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		if limits.MaxCostUSD > 0 && budget.CostUSD != nil && *budget.CostUSD > limits.MaxCostUSD {
 			return stop("cost_limit"), nil
 		}
+		if finishReasonTruncated(response.FinishReason) {
+			budget.OutputTruncations++
+			if round == limits.MaxRounds {
+				return stop("model_output_limit"), nil
+			}
+			messages = append(messages, AgentMessage{Role: "user", Content: "Previous model response was truncated by its output limit and cannot be used. Retry with a concise, complete structured finding. Do not omit conclusions after an introductory heading."})
+			continue
+		}
 		messages = append(messages, response.Message)
 
 		if len(response.Message.ToolCalls) == 0 {
 			answer, parseErr := parseStructuredAnswer(response.Message.Content)
+			if parseErr == nil {
+				parseErr = validateEvidenceReferences(answer.EvidenceUsed, toolsUsed, trigger.Source)
+			}
+			if parseErr == nil {
+				parseErr = validateGroundedResourceReferences(answer.Answer, answer.RecommendedAction, evidence, req.Target)
+			}
 			if parseErr == nil {
 				cost, accounting := calculateCost(limits, budget.InputTokens, budget.OutputTokens)
 				budget.CostUSD, budget.CostAccounting = cost, accounting
@@ -177,7 +202,8 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 					Budget:            budget,
 				}, nil
 			}
-			messages = append(messages, AgentMessage{Role: "user", Content: "Previous response failed required structured JSON validation. Return only a valid structured finding or request approved tools."})
+			budget.ValidationFailures++
+			messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("Previous response failed final-answer validation: %v. Return only a complete grounded structured finding or request approved tools.", parseErr)})
 			continue
 		}
 

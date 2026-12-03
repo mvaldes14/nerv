@@ -11,6 +11,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -23,8 +24,8 @@ import (
 
 func TestAgentToolDefinitionsAreStrict(t *testing.T) {
 	tools := NewWithClient(fake.NewClientset()).Definitions()
-	if len(tools) != 12 {
-		t.Fatalf("definitions = %d, want 12", len(tools))
+	if len(tools) != 13 {
+		t.Fatalf("definitions = %d, want 13", len(tools))
 	}
 	for _, tool := range tools {
 		if !tool.Function.Strict {
@@ -53,7 +54,7 @@ func TestAgentClusterHealthSummarizesCurrentAPIState(t *testing.T) {
 	if result.Error != "" {
 		t.Fatal(result.Error)
 	}
-	for _, want := range []string{`"api_server_reachable":true`, `"nodes":{"total":2,"ready":1,"not_ready":1`, `"pods":{"total":2,"ready":1,"not_ready":1,"pending":1,"running":1`, `"deployments":{"total":1,"healthy":0,"degraded":1}`, `"reason":"FailedScheduling"`, `Live CPU and memory usage are not available.`} {
+	for _, want := range []string{`"api_server_reachable":true`, `"nodes":{"total":2,"ready":1,"not_ready":1`, `"pods":{"total":2,"ready":1,"not_ready":1,"pending":1,"running":1`, `"deployments":{"total":1,"healthy":0,"degraded":1}`, `"reason":"FailedScheduling"`, `use get_resource_utilization`} {
 		if !strings.Contains(result.Content, want) {
 			t.Fatalf("cluster health missing %s: %s", want, result.Content)
 		}
@@ -123,6 +124,131 @@ func TestAgentListWorkloadsPreservesCountWithinOutputLimit(t *testing.T) {
 	}
 	if len(countOnly.Content) >= len(result.Content) {
 		t.Fatalf("count-only output was not smaller: count=%d list=%d", len(countOnly.Content), len(result.Content))
+	}
+}
+
+func TestAgentListWorkloadsMatchesProductLabelsAcrossNamespaces(t *testing.T) {
+	client := NewWithClient(fake.NewClientset(
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "operator-7f9", Namespace: "ops", Labels: map[string]string{"app.kubernetes.io/name": "nerv"}}, Status: corev1.PodStatus{Phase: corev1.PodRunning}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "apps", Labels: map[string]string{"app": "other"}}, Status: corev1.PodStatus{Phase: corev1.PodRunning}},
+	))
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "label-search", Function: investigation.ToolCallFunction{Name: "list_workloads", Arguments: `{"namespace":"","kind":"pod","label_selector":"","name_contains":"nerv","pod_status":"all","min_restarts":0,"restart_window_seconds":0,"include_items":false,"limit":20,"max_bytes":4096}`}})
+	if result.Error != "" {
+		t.Fatal(result.Error)
+	}
+	var output struct {
+		OK     bool               `json:"ok"`
+		Result workloadListResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(result.Content), &output); err != nil {
+		t.Fatal(err)
+	}
+	if output.Result.MatchedCount != 1 || !output.Result.CountComplete || output.Result.ObservedAt.IsZero() {
+		t.Fatalf("unexpected product discovery result: %#v", output.Result)
+	}
+}
+
+func TestAgentListWorkloadsFiltersPendingOrRestartingPods(t *testing.T) {
+	client := NewWithClient(fake.NewClientset(
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: "apps"}, Status: corev1.PodStatus{Phase: corev1.PodPending}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "restarting", Namespace: "apps"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "app", RestartCount: 4, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}, LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "Error", FinishedAt: metav1.NewTime(time.Now().Add(-time.Minute))}}}}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "healthy", Namespace: "apps"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "stale-restarts", Namespace: "apps"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}, ContainerStatuses: []corev1.ContainerStatus{{Name: "app", RestartCount: 100, LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "Error", FinishedAt: metav1.NewTime(time.Now().Add(-24 * time.Hour))}}}}}},
+	))
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "problem-pods", Function: investigation.ToolCallFunction{Name: "list_workloads", Arguments: `{"namespace":"","kind":"pod","label_selector":"","name_contains":"","pod_status":"pending_or_restarting","min_restarts":3,"restart_window_seconds":600,"include_items":true,"limit":20,"max_bytes":4096}`}})
+	if result.Error != "" {
+		t.Fatal(result.Error)
+	}
+	for _, want := range []string{`"matched_count":2`, `"name":"pending"`, `"name":"restarting"`, `"restarts":4`, `"currently_restarting":true`, `"reason":"CrashLoopBackOff"`} {
+		if !strings.Contains(result.Content, want) {
+			t.Errorf("result missing %s: %s", want, result.Content)
+		}
+	}
+	for _, unwanted := range []string{`"name":"healthy"`, `"name":"stale-restarts"`} {
+		if strings.Contains(result.Content, unwanted) {
+			t.Fatalf("problem Pod filter included %s: %s", unwanted, result.Content)
+		}
+	}
+}
+
+func TestAgentWarningEventsSupportClusterWideDiscovery(t *testing.T) {
+	client := NewWithClient(fake.NewClientset(
+		&corev1.Event{ObjectMeta: metav1.ObjectMeta{Name: "one", Namespace: "apps"}, Type: corev1.EventTypeWarning, Reason: "FailedScheduling", InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "pending"}},
+		&corev1.Event{ObjectMeta: metav1.ObjectMeta{Name: "two", Namespace: "monitoring"}, Type: corev1.EventTypeWarning, Reason: "BackOff", InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "collector"}},
+	))
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "warnings", Function: investigation.ToolCallFunction{Name: "list_warning_events", Arguments: `{"namespace":"","limit":20,"max_bytes":4096}`}})
+	if result.Error != "" {
+		t.Fatal(result.Error)
+	}
+	for _, want := range []string{`"namespace":"apps"`, `"namespace":"monitoring"`} {
+		if !strings.Contains(result.Content, want) {
+			t.Errorf("cluster-wide warnings missing %s: %s", want, result.Content)
+		}
+	}
+}
+
+func TestAgentResourceUtilizationAggregatesMetricsByWorkload(t *testing.T) {
+	controller := true
+	requests := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m"), corev1.ResourceMemory: resource.MustParse("256Mi")}
+	limits := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("512Mi")}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "api-abc", Namespace: "apps", Labels: map[string]string{"app.kubernetes.io/name": "checkout"}, OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "api-rs", Controller: &controller}}},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Resources: corev1.ResourceRequirements{Requests: requests, Limits: limits}}}},
+	}
+	replicaSet := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "api-rs", Namespace: "apps", OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "checkout", Controller: &controller}}}}
+	metric := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "metrics.k8s.io/v1beta1", "kind": "PodMetrics",
+		"metadata":  map[string]any{"name": "api-abc", "namespace": "apps"},
+		"timestamp": time.Now().UTC().Format(time.RFC3339), "window": "30s",
+		"containers": []any{map[string]any{"name": "app", "usage": map[string]any{"cpu": "100m", "memory": "128Mi"}}},
+	}}
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{podMetricsGVR: "PodMetricsList"})
+	if err := dynamicClient.Tracker().Create(podMetricsGVR, metric, "apps"); err != nil {
+		t.Fatal(err)
+	}
+	client := NewWithClients(fake.NewClientset(pod, replicaSet), dynamicClient)
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "utilization", Function: investigation.ToolCallFunction{Name: "get_resource_utilization", Arguments: `{"namespace":"","label_selector":"","name_contains":"checkout","limit":20,"max_bytes":8192}`}})
+	if result.Error != "" {
+		t.Fatal(result.Error)
+	}
+	for _, want := range []string{`"metrics_available":true`, `"kind":"Deployment"`, `"namespace":"apps"`, `"name":"checkout"`, `"usage":100`, `"request":500`, `"request_utilization_pct":20`, `"usage":134217728`, `"request_utilization_pct":50`} {
+		if !strings.Contains(result.Content, want) {
+			t.Errorf("utilization result missing %s: %s", want, result.Content)
+		}
+	}
+}
+
+func TestAgentResourceUtilizationReportsUnavailableMetricsAPI(t *testing.T) {
+	client := NewWithClient(fake.NewClientset())
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "utilization", Function: investigation.ToolCallFunction{Name: "get_resource_utilization", Arguments: `{"namespace":"","label_selector":"","name_contains":"","limit":20,"max_bytes":4096}`}})
+	if result.Error == "" || !strings.Contains(result.Error, "Metrics API is unavailable") {
+		t.Fatalf("unexpected result: %#v", result)
+	}
+}
+
+func TestAgentResourceUtilizationReportsMissingRequests(t *testing.T) {
+	metric := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "metrics.k8s.io/v1beta1", "kind": "PodMetrics",
+		"metadata":   map[string]any{"name": "worker", "namespace": "apps"},
+		"containers": []any{map[string]any{"name": "app", "usage": map[string]any{"cpu": "20m", "memory": "64Mi"}}},
+	}}
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{podMetricsGVR: "PodMetricsList"})
+	if err := dynamicClient.Tracker().Create(podMetricsGVR, metric, "apps"); err != nil {
+		t.Fatal(err)
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}}}
+	client := NewWithClients(fake.NewClientset(pod), dynamicClient)
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "utilization", Function: investigation.ToolCallFunction{Name: "get_resource_utilization", Arguments: `{"namespace":"apps","label_selector":"","name_contains":"","limit":20,"max_bytes":8192}`}})
+	if result.Error != "" {
+		t.Fatal(result.Error)
+	}
+	for _, want := range []string{`"missing_request_count":1`, `"missing_limit_count":1`} {
+		if !strings.Contains(result.Content, want) {
+			t.Errorf("missing resource metadata absent %s: %s", want, result.Content)
+		}
+	}
+	if strings.Contains(result.Content, `request_utilization_pct`) {
+		t.Fatalf("utilization percentage invented without requests: %s", result.Content)
 	}
 }
 
