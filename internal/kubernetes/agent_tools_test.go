@@ -24,6 +24,14 @@ import (
 	"github.com/mvaldes14/nerv/internal/investigation"
 )
 
+func TestNormalizeOptionalNamespace(t *testing.T) {
+	for input, want := range map[string]string{"": "", "all": "", "ALL": "", " all ": "", "apps": "apps", " apps ": "apps"} {
+		if got := normalizeOptionalNamespace(input); got != want {
+			t.Errorf("normalizeOptionalNamespace(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
 func TestAgentToolDefinitionsAreStrict(t *testing.T) {
 	tools := NewWithClient(fake.NewClientset()).Definitions()
 	if len(tools) != 13 {
@@ -189,7 +197,7 @@ func TestAgentWarningEventsSupportClusterWideDiscovery(t *testing.T) {
 	}
 }
 
-func TestAgentResourceUtilizationAggregatesMetricsByWorkload(t *testing.T) {
+func TestAgentResourceUtilizationAggregatesMetricsByWorkloadForAllNamespaceSentinel(t *testing.T) {
 	controller := true
 	requests := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m"), corev1.ResourceMemory: resource.MustParse("256Mi")}
 	limits := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("512Mi")}
@@ -209,7 +217,7 @@ func TestAgentResourceUtilizationAggregatesMetricsByWorkload(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := NewWithClients(fake.NewClientset(pod, replicaSet), dynamicClient)
-	result := client.Execute(context.Background(), investigation.ToolCall{ID: "utilization", Function: investigation.ToolCallFunction{Name: "get_resource_utilization", Arguments: `{"namespace":"","label_selector":"","name_contains":"checkout","limit":20,"max_bytes":8192}`}})
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "utilization", Function: investigation.ToolCallFunction{Name: "get_resource_utilization", Arguments: `{"namespace":"all","label_selector":"","name_contains":"checkout","limit":20,"max_bytes":8192}`}})
 	if result.Error != "" {
 		t.Fatal(result.Error)
 	}

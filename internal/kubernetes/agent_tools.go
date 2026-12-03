@@ -187,6 +187,7 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		if err := c.validateMaxBytes(args.MaxBytes); err != nil {
 			return "", err
 		}
+		args.Namespace = normalizeOptionalNamespace(args.Namespace)
 		if args.Namespace != "" {
 			if err := validateNamespace(args.Namespace); err != nil {
 				return "", err
@@ -215,6 +216,7 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		if err := c.validateMaxBytes(args.MaxBytes); err != nil {
 			return "", err
 		}
+		args.Namespace = normalizeOptionalNamespace(args.Namespace)
 		if args.Namespace != "" {
 			if err := validateNamespace(args.Namespace); err != nil {
 				return "", err
@@ -349,6 +351,7 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		if err := c.validateMaxBytes(args.MaxBytes); err != nil {
 			return "", err
 		}
+		args.Namespace = normalizeOptionalNamespace(args.Namespace)
 		if args.Namespace != "" {
 			if err := validateNamespace(args.Namespace); err != nil {
 				return "", err
@@ -398,6 +401,7 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		if err := c.validateMaxBytes(args.MaxBytes); err != nil {
 			return "", err
 		}
+		args.Namespace = normalizeOptionalNamespace(args.Namespace)
 		if args.Namespace != "" {
 			if err := validateNamespace(args.Namespace); err != nil {
 				return "", err
@@ -473,6 +477,14 @@ func (c *Client) validateMaxBytes(value int) error {
 		return fmt.Errorf("max_bytes must be between 256 and %d", c.maxToolBytes)
 	}
 	return nil
+}
+
+func normalizeOptionalNamespace(value string) string {
+	value = strings.TrimSpace(value)
+	if strings.EqualFold(value, "all") {
+		return ""
+	}
+	return value
 }
 
 func validateNamespace(value string) error {
