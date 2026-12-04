@@ -127,7 +127,7 @@ func TestFilterOptionsIncludeKnownValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(options.Sources) != 4 || options.Sources[0] != SourceHTTPAsk || len(options.Statuses) != 3 {
+	if len(options.Sources) != 4 || options.Sources[0] != SourceHTTPAsk || len(options.Statuses) != 4 || options.Statuses[2] != "inconclusive" {
 		t.Fatalf("options = %+v", options)
 	}
 }

@@ -3,6 +3,7 @@ package investigation
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/dbos-inc/dbos-transact-golang/dbos"
@@ -17,6 +18,7 @@ type agentLoopStart struct {
 
 type agentModelStep func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error)
 type agentToolStep func(context.Context, int, time.Duration, ToolCall) (<-chan dbos.StepOutcome[ToolResult], error)
+type agentReviewStep func(context.Context, int, QualityCandidate) (QualityReview, error)
 
 func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, client AgentLLM, req Request, decision Decision, trigger Evidence) (Generation, error) {
 	configuredDefinitions := []ToolDefinition(nil)
@@ -43,10 +45,24 @@ func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, c
 			return s.tools.Execute(toolCtx, call), nil
 		}, dbos.WithStepName(fmt.Sprintf("execute-tool-%02d", ordinal)))
 	}
-	return s.runAgentLoopWithSteps(workflowSpan, req, decision, trigger, state, modelStep, toolStep)
+	var reviewStep agentReviewStep
+	if s.qualityReviewer != nil {
+		reviewStep = func(parent context.Context, round int, candidate QualityCandidate) (QualityReview, error) {
+			return dbos.RunAsStep(ctx, func(stepCtx context.Context) (QualityReview, error) {
+				reviewCtx := telemetry.WithSpan(stepCtx, parent)
+				if deadline, ok := parent.Deadline(); ok {
+					var cancel context.CancelFunc
+					reviewCtx, cancel = context.WithDeadline(reviewCtx, deadline)
+					defer cancel()
+				}
+				return s.qualityReviewer.Review(reviewCtx, candidate)
+			}, dbos.WithStepName(fmt.Sprintf("quality-gate-round-%02d", round)), dbos.WithStepMaxRetries(2))
+		}
+	}
+	return s.runAgentLoopWithSteps(workflowSpan, req, decision, trigger, state, modelStep, toolStep, reviewStep)
 }
 
-func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Request, decision Decision, trigger Evidence, state agentLoopStart, modelStep agentModelStep, toolStep agentToolStep) (generation Generation, loopErr error) {
+func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Request, decision Decision, trigger Evidence, state agentLoopStart, modelStep agentModelStep, toolStep agentToolStep, reviewSteps ...agentReviewStep) (generation Generation, loopErr error) {
 	startedAt, limits, definitions := state.StartedAt, state.Budget, state.Definitions
 	agentCtx, agentSpan := telemetry.StartAgent(workflowSpan, s.agentProvider, s.agentModel, limits.MaxRounds, limits.MaxToolCalls, limits.MaxTokens)
 	messages := []AgentMessage{
@@ -74,6 +90,11 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 	}
 	seenCallIDs := map[string]bool{}
 	seenCalls := map[string]bool{}
+	var reviewStep agentReviewStep
+	if len(reviewSteps) > 0 {
+		reviewStep = reviewSteps[0]
+	}
+	requireExecutedEvidence := len(definitions) > 0 && decision.Action != "suppress"
 	lastProvider, lastModel := s.agentProvider, s.agentModel
 	lastInputTokens := 0
 
@@ -188,23 +209,58 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				parseErr = validateGroundedResourceReferences(answer.Answer, answer.RecommendedAction, evidence, req.Target)
 			}
 			if parseErr == nil {
-				cost, accounting := calculateCost(limits, budget.InputTokens, budget.OutputTokens)
-				budget.CostUSD, budget.CostAccounting = cost, accounting
-				return Generation{
-					Answer:            answer.Answer,
-					Confidence:        answer.Confidence,
-					Uncertainty:       answer.Uncertainty,
-					RecommendedAction: answer.RecommendedAction,
-					ToolsUsed:         toolsUsed,
-					Evidence:          evidence,
-					Provider:          lastProvider,
-					Model:             lastModel,
-					Budget:            budget,
-				}, nil
+				parseErr = validateCandidateQuality(answer, toolsUsed, requireExecutedEvidence)
 			}
-			budget.ValidationFailures++
-			messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("Previous response failed final-answer validation: %v. Return only a complete grounded structured finding or request approved tools.", parseErr)})
-			continue
+			if parseErr != nil {
+				budget.ValidationFailures++
+				messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("Previous response failed final-answer validation: %v. Return only a complete grounded structured finding or request approved tools.", parseErr)})
+				continue
+			}
+			if reviewStep != nil {
+				remaining := limits.Timeout - time.Since(startedAt)
+				if remaining <= 0 {
+					return stop("time_limit"), nil
+				}
+				reviewCtx, cancel := context.WithTimeout(agentCtx, remaining)
+				reviewEvidence := append([]Evidence{trigger}, evidence...)
+				review, reviewErr := reviewStep(reviewCtx, round, QualityCandidate{
+					Question: req.Question, Source: req.Source, Action: decision.Action,
+					Answer: answer.Answer, Confidence: answer.Confidence, Uncertainty: answer.Uncertainty,
+					RecommendedAction: answer.RecommendedAction, EvidenceUsed: answer.EvidenceUsed, ToolsUsed: toolsUsed, Evidence: reviewEvidence,
+				})
+				cancel()
+				if reviewErr != nil {
+					return Generation{}, reviewErr
+				}
+				budget.QualityReviews++
+				budget.QualityProvider = review.Provider
+				budget.QualityRequestID = review.RequestID
+				if !review.Accepted {
+					budget.QualityRejections++
+					feedback := strings.TrimSpace(review.Feedback)
+					if feedback == "" {
+						feedback = "Decision Gateway judged the finding unsatisfactory. Gather stronger evidence or produce a more conclusive grounded answer."
+					}
+					if round == limits.MaxRounds {
+						return stop("quality_gate_rejected"), nil
+					}
+					messages = append(messages, AgentMessage{Role: "user", Content: "Decision Gateway rejected the candidate finding: " + feedback})
+					continue
+				}
+			}
+			cost, accounting := calculateCost(limits, budget.InputTokens, budget.OutputTokens)
+			budget.CostUSD, budget.CostAccounting = cost, accounting
+			return Generation{
+				Answer:            answer.Answer,
+				Confidence:        answer.Confidence,
+				Uncertainty:       answer.Uncertainty,
+				RecommendedAction: answer.RecommendedAction,
+				ToolsUsed:         toolsUsed,
+				Evidence:          evidence,
+				Provider:          lastProvider,
+				Model:             lastModel,
+				Budget:            budget,
+			}, nil
 		}
 
 		if budget.TotalTokens >= limits.MaxTokens {

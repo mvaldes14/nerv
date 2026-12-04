@@ -122,6 +122,14 @@ For remote sources, NERV maps disposition and urgency to a workflow action:
 
 A genuine `suppress` result persists a policy outcome rather than model output. The answer includes the policy reason and available provider/request metadata, while `finding.decision` remains the structured source of those fields. Suppression never fabricates an existing incident ID or link.
 
+## Investigation quality gate
+
+Every non-suppressed candidate first passes deterministic local validation. When Kubernetes tools are available, at least one successful tool execution is required; planning-only text and ungrounded evidence references are rejected. Rejection feedback is appended to the agent conversation for another bounded round.
+
+When `NERV_QUALITY_DECISION_NAME` is configured, each locally valid candidate is also reviewed through the Decision Gateway `investigation-quality/v1` contract. Its `verdict` is `accept` or `retry`; categorical `gap` feedback tells the next model round whether evidence, conclusion, grounding, action, or question coverage is deficient. Each review is a named DBOS step, so recovery replays the recorded review instead of issuing it again.
+
+Quality retries consume the existing round, token, cost, and wall-clock budgets. Exhaustion persists the best bounded stop result with incident status `inconclusive`, not `completed`. The reference Decision Gateway definition is `deploy/decision-gateway/investigation-quality.yaml`.
+
 ## Persistence
 
 DBOS creates its system tables in the `dbos` schema. NERV creates product tables in the `nerv` schema:

@@ -131,7 +131,7 @@ Returns known and persisted values for `sources`, `statuses`, `namespaces`, and 
 
 ### `GET /investigations`
 
-Returns incidents newest first. `limit` defaults to 50 and is capped at 100. `offset` is capped at 10000. Optional exact-match filters are `source`, `status`, `namespace`, and `workload` (target name).
+Returns incidents newest first. `limit` defaults to 50 and is capped at 100. `offset` is capped at 10000. Optional exact-match filters are `source`, `status`, `namespace`, and `workload` (target name). Statuses include `running`, `completed`, `inconclusive`, and `failed`; `inconclusive` means bounded execution ended without an accepted grounded finding.
 
 ```bash
 curl -sS 'http://127.0.0.1:8080/investigations?limit=25&status=completed&namespace=apps' \
@@ -204,7 +204,7 @@ curl -sS http://127.0.0.1:8080/investigations/<incident-id> \
 }
 ```
 
-Evidence/tool output is returned separately from finding and is explicitly executed evidence, not suggested follow-up. `confidence`, `uncertainty`, `recommended_action`, `tools_used`, and `budget` expose structured result and accounting. `budget.model_finish_reason` records the provider's final completion reason, `budget.output_truncations` and `budget.validation_failures` expose rejected responses, and `budget.stop_reason` is present when the loop ends on a limit or rejects truncated model output. Cost accounting is `unknown_disabled` unless both configured prices are available. Decision metadata remains backward-compatible under `finding.decision`: `action`, `reason`, `review_required`, `provider`, and `request_id` are present when available.
+Evidence/tool output is returned separately from finding and is explicitly executed evidence, not suggested follow-up. `confidence`, `uncertainty`, `recommended_action`, `tools_used`, and `budget` expose structured result and accounting. `budget.model_finish_reason` records the provider's final completion reason; validation, truncation, and Decision Gateway review counters expose rejected responses; and `budget.stop_reason` is present when the loop ends on a limit or repeated quality rejection. Quality review also records provider and request ID. Cost accounting is `unknown_disabled` unless both configured prices are available. Decision metadata remains backward-compatible under `finding.decision`: `action`, `reason`, `review_required`, `provider`, and `request_id` are present when available.
 
 For `suppress`, NERV does not call Agentgateway. It persists a human-readable policy outcome with the reason and available provider/request metadata, and the UI labels it **Policy outcome** rather than model-generated output. A remote `duplicate` classification does not prove that another incident exists. Only PostgreSQL/DBOS correlation can reuse an incident, and NERV never fabricates an incident link from decision metadata.
 
