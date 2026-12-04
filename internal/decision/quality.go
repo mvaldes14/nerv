@@ -70,8 +70,16 @@ func (c *QualityClient) Review(ctx context.Context, candidate investigation.Qual
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return investigation.QualityReview{}, fmt.Errorf("decode Decision Gateway quality review response: %w", err)
 	}
-	verdict := result.Results["verdict"].Choice
-	gap := result.Results["gap"].Choice
+	verdictResult, ok := result.Results["verdict"]
+	if !ok {
+		return investigation.QualityReview{}, fmt.Errorf("Decision Gateway quality review response missing verdict")
+	}
+	gapResult, ok := result.Results["gap"]
+	if !ok {
+		return investigation.QualityReview{}, fmt.Errorf("Decision Gateway quality review response missing gap")
+	}
+	verdict := verdictResult.Choice
+	gap := gapResult.Choice
 	if verdict != "accept" && verdict != "retry" {
 		return investigation.QualityReview{}, fmt.Errorf("Decision Gateway quality review returned unsupported verdict %q", verdict)
 	}

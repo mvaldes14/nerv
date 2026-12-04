@@ -39,14 +39,28 @@ func TestQualityReviewMapsRetryAndFeedback(t *testing.T) {
 	}
 }
 
-func TestQualityReviewRejectsUnknownVerdict(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"results":{"verdict":{"choice":"maybe"},"gap":{"choice":"none"}}}`))
-	}))
-	defer server.Close()
+func TestQualityReviewRejectsMalformedResults(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{name: "missing verdict", body: `{"results":{"gap":{"choice":"none"}}}`, want: "missing verdict"},
+		{name: "missing gap", body: `{"results":{"verdict":{"choice":"accept"}}}`, want: "missing gap"},
+		{name: "unknown verdict", body: `{"results":{"verdict":{"choice":"maybe"},"gap":{"choice":"none"}}}`, want: "unsupported verdict"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer server.Close()
 
-	client := NewQualityClient(server.URL, "", "investigation-quality", "v1", time.Second)
-	if _, err := client.Review(context.Background(), investigation.QualityCandidate{Answer: "answer"}); err == nil {
-		t.Fatal("unknown verdict accepted")
+			client := NewQualityClient(server.URL, "", "investigation-quality", "v1", time.Second)
+			_, err := client.Review(context.Background(), investigation.QualityCandidate{Answer: "answer"})
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want %q", err, tt.want)
+			}
+		})
 	}
 }
