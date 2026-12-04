@@ -53,6 +53,20 @@ func TestInitialToolSelectionForEvaluationScenarios(t *testing.T) {
 	}
 }
 
+func TestCandidateQualityRejectsPlanningAndMissingTools(t *testing.T) {
+	planning := structuredAnswer{Answer: "I need to investigate the pod. Let me check its logs.", RecommendedAction: "Inspect logs."}
+	if err := validateCandidateQuality(planning, []string{"list_workloads"}, true); err == nil {
+		t.Fatal("planning answer accepted")
+	}
+	finding := structuredAnswer{Answer: "No current finding was established.", RecommendedAction: "Collect evidence."}
+	if err := validateCandidateQuality(finding, nil, true); err == nil {
+		t.Fatal("zero-tool candidate accepted")
+	}
+	if err := validateCandidateQuality(finding, nil, false); err != nil {
+		t.Fatalf("capability-gap candidate rejected: %v", err)
+	}
+}
+
 func TestEvidenceReferencesMustUseExecutedEvidence(t *testing.T) {
 	if err := validateEvidenceReferences([]string{"list_workloads"}, []string{"list_workloads"}, SourceHTTPAsk); err != nil {
 		t.Fatal(err)

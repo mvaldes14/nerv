@@ -424,6 +424,10 @@
       fact('Model finish reason', finding?.budget?.model_finish_reason || 'Not reported'),
       fact('Output truncations', finding?.budget?.output_truncations ?? 0),
       fact('Validation failures', finding?.budget?.validation_failures ?? 0),
+      fact('Quality reviews', finding?.budget?.quality_reviews ?? 0),
+      fact('Quality rejections', finding?.budget?.quality_rejections ?? 0),
+      fact('Quality provider', finding?.budget?.quality_provider || 'Not configured'),
+      fact('Quality request ID', finding?.budget?.quality_request_id || 'Not provided'),
       fact('Execution stop reason', finding?.budget?.stop_reason || 'Completed within budget')
     );
     decision.append(grid);

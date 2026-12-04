@@ -113,6 +113,10 @@ type BudgetMetadata struct {
 	ModelFinishReason  string   `json:"model_finish_reason,omitempty"`
 	OutputTruncations  int      `json:"output_truncations,omitempty"`
 	ValidationFailures int      `json:"validation_failures,omitempty"`
+	QualityReviews     int      `json:"quality_reviews,omitempty"`
+	QualityRejections  int      `json:"quality_rejections,omitempty"`
+	QualityProvider    string   `json:"quality_provider,omitempty"`
+	QualityRequestID   string   `json:"quality_request_id,omitempty"`
 	StopReason         string   `json:"stop_reason,omitempty"`
 }
 
@@ -233,6 +237,19 @@ func hasIncompleteEnding(value string) bool {
 		return false
 	}
 	return strings.ContainsRune(":,;–—-", runes[len(runes)-1])
+}
+
+func validateCandidateQuality(answer structuredAnswer, toolsUsed []string, requireExecutedEvidence bool) error {
+	if requireExecutedEvidence && len(toolsUsed) == 0 {
+		return fmt.Errorf("at least one successful investigation tool is required")
+	}
+	value := strings.ToLower(strings.TrimSpace(answer.Answer))
+	for _, phrase := range []string{"i need to investigate", "let me check", "let me investigate", "i will investigate", "first, i need to", "i need to identify"} {
+		if strings.Contains(value, phrase) {
+			return fmt.Errorf("answer is planning future investigation instead of reporting a finding")
+		}
+	}
+	return nil
 }
 
 func validateEvidenceReferences(references, toolsUsed []string, triggerSource string) error {

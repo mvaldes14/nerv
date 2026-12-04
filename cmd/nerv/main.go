@@ -119,6 +119,10 @@ func buildService(ctx context.Context, cfg config.Config, logger *slog.Logger) (
 		remoteDecisionEngine = decision.NewClient(cfg.DecisionGatewayURL, cfg.DecisionGatewayToken, cfg.DecisionName, cfg.DecisionVersion, cfg.HTTPTimeout)
 	}
 	decisionEngine := decision.NewRouter(remoteDecisionEngine)
+	var qualityReviewer investigation.QualityReviewer
+	if cfg.QualityDecisionName != "" {
+		qualityReviewer = decision.NewQualityClient(cfg.DecisionGatewayURL, cfg.DecisionGatewayToken, cfg.QualityDecisionName, cfg.QualityDecisionVersion, cfg.HTTPTimeout)
+	}
 
 	var notifier investigation.Notifier
 	if cfg.GotifyURL != "" || cfg.GotifyToken != "" {
@@ -144,6 +148,7 @@ func buildService(ctx context.Context, cfg config.Config, logger *slog.Logger) (
 			OutputPricePerM:  cfg.AgentOutputPricePerMTokens,
 		},
 		Decision:         decisionEngine,
+		QualityReviewer:  qualityReviewer,
 		Store:            postgres,
 		Notifier:         notifier,
 		AgentProvider:    cfg.LLMProvider,

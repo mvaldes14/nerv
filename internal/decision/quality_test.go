@@ -1,0 +1,66 @@
+package decision
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mvaldes14/nerv/internal/investigation"
+)
+
+func TestQualityReviewMapsRetryAndFeedback(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/decisions/investigation-quality/versions/v1:execute" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		var candidate investigation.QualityCandidate
+		if err := json.NewDecoder(r.Body).Decode(&candidate); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		if candidate.Answer != "Maybe healthy." || len(candidate.ToolsUsed) != 1 {
+			t.Errorf("unexpected candidate: %#v", candidate)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":{"verdict":{"choice":"retry"},"gap":{"choice":"insufficient_evidence"}},"provider":"laya","request_id":"quality-1"}`))
+	}))
+	defer server.Close()
+
+	client := NewQualityClient(server.URL, "", "investigation-quality", "v1", time.Second)
+	review, err := client.Review(context.Background(), investigation.QualityCandidate{Answer: "Maybe healthy.", ToolsUsed: []string{"list_workloads"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if review.Accepted || review.Provider != "laya" || review.RequestID != "quality-1" || !strings.Contains(review.Feedback, "sufficiently support") {
+		t.Fatalf("unexpected review: %#v", review)
+	}
+}
+
+func TestQualityReviewRejectsMalformedResults(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{name: "missing verdict", body: `{"results":{"gap":{"choice":"none"}}}`, want: "missing verdict"},
+		{name: "missing gap", body: `{"results":{"verdict":{"choice":"accept"}}}`, want: "missing gap"},
+		{name: "unknown verdict", body: `{"results":{"verdict":{"choice":"maybe"},"gap":{"choice":"none"}}}`, want: "unsupported verdict"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer server.Close()
+
+			client := NewQualityClient(server.URL, "", "investigation-quality", "v1", time.Second)
+			_, err := client.Review(context.Background(), investigation.QualityCandidate{Answer: "answer"})
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}

@@ -17,7 +17,9 @@ NERV reads configuration from YAML plus environment variables. Set `NERV_CONFIG_
 | `NERV_DECISION_GATEWAY_URL` | empty | Decision Gateway base URL; empty uses local investigate policy |
 | `NERV_DECISION_GATEWAY_TOKEN` | empty | Optional Decision Gateway caller token |
 | `NERV_DECISION_NAME` | `alert-disposition` | Decision contract name |
-| `NERV_DECISION_VERSION` | `v1` | Decision contract version |
+| `NERV_DECISION_VERSION` | `v1` | Alert-disposition decision contract version |
+| `NERV_QUALITY_DECISION_NAME` | empty | Optional investigation quality contract; set to `investigation-quality` to enable Decision Gateway review of each locally valid candidate |
+| `NERV_QUALITY_DECISION_VERSION` | `v1` | Investigation quality contract version |
 | `NERV_GOTIFY_URL` | empty | Gotify base URL; empty disables delivery |
 | `NERV_GOTIFY_TOKEN` | empty | Gotify application token |
 | `NERV_UI_URL` | empty | Public operator-console URL added as a Markdown link and Gotify notification click target |
@@ -32,7 +34,7 @@ NERV reads configuration from YAML plus environment variables. Set `NERV_CONFIG_
 | `NERV_GITHUB_APP_PRIVATE_KEY` | empty | RSA private key PEM; secret value supplied through Vault/ESO |
 | `NERV_GITHUB_BASE_BRANCH` | `main` | Base branch used for remediation pull requests |
 | `NERV_GITHUB_API_URL` | `https://api.github.com` | GitHub REST API endpoint |
-| `NERV_AGENT_MAX_ROUNDS` | `4` | Maximum model rounds per investigation |
+| `NERV_AGENT_MAX_ROUNDS` | `4` | Maximum model rounds per investigation, including retries after local or Decision Gateway quality rejection |
 | `NERV_AGENT_MAX_TOOL_CALLS` | `6` | Maximum requested tool calls; rejected calls consume budget |
 | `NERV_AGENT_TIMEOUT` | `75s` | Total agent-loop wall-clock budget |
 | `NERV_AGENT_MAX_TOKENS` | `12000` | Aggregate known input and output token budget across rounds/fallback |

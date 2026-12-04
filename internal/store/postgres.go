@@ -675,7 +675,7 @@ func (p *Postgres) SetStatus(ctx context.Context, incidentID, status string) err
 		return fmt.Errorf("incident %q not found", incidentID)
 	}
 	switch status {
-	case "completed":
+	case "completed", "inconclusive", "failed":
 		_, err = p.pool.Exec(ctx, `
 UPDATE nerv.incident_correlations
 SET active = false,
@@ -683,17 +683,7 @@ SET active = false,
     updated_at = now()
 WHERE incident_id = $1`, incidentID)
 		if err != nil {
-			return fmt.Errorf("complete incident correlation: %w", err)
-		}
-	case "failed":
-		_, err = p.pool.Exec(ctx, `
-UPDATE nerv.incident_correlations
-SET active = false,
-    cooldown_until = now() + cooldown_seconds * interval '1 second',
-    updated_at = now()
-WHERE incident_id = $1`, incidentID)
-		if err != nil {
-			return fmt.Errorf("fail incident correlation: %w", err)
+			return fmt.Errorf("settle incident correlation: %w", err)
 		}
 	}
 	return nil
