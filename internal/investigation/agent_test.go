@@ -45,6 +45,7 @@ func TestInitialToolSelectionForEvaluationScenarios(t *testing.T) {
 		{question: "Are workloads experiencing repeated restarts or failures?", want: "list_workloads"},
 		{question: "What problems are developing in my cluster that haven't caused an outage yet?", want: "get_cluster_health"},
 		{question: "Which workloads are overprovisioned based on actual CPU utilization?", want: "get_resource_utilization"},
+		{question: "Whats the pod that is using the most resources?", want: "get_resource_utilization"},
 	}
 	for _, tt := range tests {
 		if got := initialToolName(tt.question); got != tt.want {

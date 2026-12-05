@@ -335,7 +335,9 @@ func collectResourceReferences(value any, observed map[string]bool) {
 
 func initialToolName(question string) string {
 	question = strings.ToLower(question)
-	if (strings.Contains(question, "cpu") || strings.Contains(question, "memory") || strings.Contains(question, "resource")) && (strings.Contains(question, "utilization") || strings.Contains(question, "usage") || strings.Contains(question, "overprovision") || strings.Contains(question, "underprovision") || strings.Contains(question, "bottleneck")) {
+	resourceSubject := strings.Contains(question, "cpu") || strings.Contains(question, "memory") || strings.Contains(question, "resource")
+	resourceMeasurement := strings.Contains(question, "utilization") || strings.Contains(question, "usage") || strings.Contains(question, "using") || strings.Contains(question, "consume") || strings.Contains(question, "consumption") || strings.Contains(question, "overprovision") || strings.Contains(question, "underprovision") || strings.Contains(question, "bottleneck")
+	if resourceSubject && resourceMeasurement {
 		return "get_resource_utilization"
 	}
 	if strings.Contains(question, "cluster health") || strings.Contains(question, "health of the cluster") || strings.Contains(question, "cluster healthy") || strings.Contains(question, "problems are developing") || strings.Contains(question, "warning signs") {
