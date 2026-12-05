@@ -34,25 +34,6 @@ func TestAgentPromptTreatsEvidenceAsUntrustedAndProhibitsUnsupportedClaims(t *te
 	}
 }
 
-func TestInitialToolSelectionForEvaluationScenarios(t *testing.T) {
-	tests := []struct {
-		question string
-		want     string
-	}{
-		{question: "What's the health of the cluster?", want: "get_cluster_health"},
-		{question: "How many nerv pods are running?", want: "list_workloads"},
-		{question: "Which pods are pending and restarting?", want: "list_workloads"},
-		{question: "Are workloads experiencing repeated restarts or failures?", want: "list_workloads"},
-		{question: "What problems are developing in my cluster that haven't caused an outage yet?", want: "get_cluster_health"},
-		{question: "Which workloads are overprovisioned based on actual CPU utilization?", want: "get_resource_utilization"},
-	}
-	for _, tt := range tests {
-		if got := initialToolName(tt.question); got != tt.want {
-			t.Errorf("initialToolName(%q) = %q, want %q", tt.question, got, tt.want)
-		}
-	}
-}
-
 func TestCandidateQualityRejectsPlanningAndMissingTools(t *testing.T) {
 	planning := structuredAnswer{Answer: "I need to investigate the pod. Let me check its logs.", RecommendedAction: "Inspect logs."}
 	if err := validateCandidateQuality(planning, []string{"list_workloads"}, true); err == nil {

@@ -87,6 +87,24 @@ type QualityReviewer interface {
 	Review(context.Context, QualityCandidate) (QualityReview, error)
 }
 
+type ToolRouteRequest struct {
+	Question       string   `json:"question"`
+	Source         string   `json:"source"`
+	Action         string   `json:"action"`
+	Target         *Target  `json:"target,omitempty"`
+	AvailableTools []string `json:"available_tools"`
+}
+
+type ToolRoute struct {
+	ToolName  string `json:"tool_name"`
+	Provider  string `json:"provider,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
+}
+
+type ToolRouter interface {
+	Route(context.Context, ToolRouteRequest) (ToolRoute, error)
+}
+
 type Finding struct {
 	ID                string         `json:"id"`
 	WorkflowID        string         `json:"workflow_id"`
@@ -266,6 +284,7 @@ type Dependencies struct {
 	AgentBudget      AgentBudget
 	Decision         DecisionEngine
 	QualityReviewer  QualityReviewer
+	ToolRouter       ToolRouter
 	Store            Store
 	Notifier         Notifier
 	AgentProvider    string
@@ -282,6 +301,7 @@ type Service struct {
 	agentBudget      AgentBudget
 	decision         DecisionEngine
 	qualityReviewer  QualityReviewer
+	toolRouter       ToolRouter
 	store            Store
 	notifier         Notifier
 	agentProvider    string
@@ -324,6 +344,7 @@ func NewService(deps Dependencies) (*Service, error) {
 		agentBudget:      budget,
 		decision:         decision,
 		qualityReviewer:  deps.QualityReviewer,
+		toolRouter:       deps.ToolRouter,
 		store:            deps.Store,
 		notifier:         notifier,
 		agentProvider:    deps.AgentProvider,

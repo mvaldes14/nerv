@@ -27,12 +27,12 @@ NERV is a Go service that runs inside Kubernetes. It uses DBOS for durable execu
 4. Persist normalized trigger evidence and route the decision by explicit intake source. Operator questions (`http.ask` and `cli`) receive a local `investigate` decision; alerts and autonomous Kubernetes failures use configured Decision Gateway.
 5. Skip Agentgateway when decision is `suppress` and build policy outcome containing decision reason, provider, and request ID when available.
 6. Otherwise start bounded agent loop with question, trigger evidence, optional target, strict read-only tool definitions, and structured finding schema.
-7. Run each model round as deterministic DBOS step. Conservative intent routing forces cluster-health and Pod-discovery questions through their relevant native tool on the first round; other questions retain automatic tool choice.
-8. Validate every tool call. Unknown, malformed, unsafe, duplicate, and over-budget calls return bounded error results and never reach Kubernetes.
+7. When configured, call Decision Gateway `investigation-tool-route/v1` as a durable step with the question, target, and currently available tool names. Its selected tool is forced for round one; `auto` retains normal model tool choice. No semantic keyword routing lives in Go.
+8. Run each model round as deterministic DBOS step and validate every tool call. Unknown, malformed, unsafe, duplicate, and over-budget calls return bounded error results and never reach Kubernetes.
 9. Run independent tool calls as named DBOS steps with concurrency cap, append results as untrusted tool messages, and persist tool evidence.
 10. Validate final findings against successful evidence references and observed quoted `namespace/name` identities. Reject incomplete fields and provider output-limit finishes, then retry within budget.
 11. Stop deterministically on grounded structured finding or round, tool, token, time, model-output, or known-cost budget boundary.
-12. Persist finding, conditionally notify event-driven sources through Gotify, and mark incident complete.
+12. Persist finding, conditionally notify event-driven sources through Gotify, and mark incident complete or inconclusive.
 
 Completed model and tool steps replay from DBOS state after recovery instead of repeating external calls.
 
@@ -121,6 +121,10 @@ For remote sources, NERV maps disposition and urgency to a workflow action:
 | `actionable` | `none` | `suppress` |
 
 A genuine `suppress` result persists a policy outcome rather than model output. The answer includes the policy reason and available provider/request metadata, while `finding.decision` remains the structured source of those fields. Suppression never fabricates an existing incident ID or link.
+
+## Semantic tool routing
+
+When `NERV_TOOL_ROUTE_DECISION_NAME` is configured, NERV sends generic investigation context and current approved tool names to Decision Gateway before the agent loop. The `investigation-tool-route/v1` decision selects one exact first tool or `auto`. NERV verifies that any selected tool is present in the runtime definitions before forcing it, and the route call is checkpointed as `tool-route-decision`. Adding or changing intent language updates the Decision Gateway definition rather than Go keyword lists. The reference definition is `deploy/decision-gateway/investigation-tool-route.yaml`.
 
 ## Investigation quality gate
 
