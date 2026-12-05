@@ -121,8 +121,10 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 	var toolsUsed []string
 	seenTools := map[string]bool{}
 	allowedTools := make(map[string]bool, len(definitions))
+	capabilities := make([]ToolCapability, 0, len(definitions))
 	for _, definition := range definitions {
 		allowedTools[definition.Function.Name] = true
+		capabilities = append(capabilities, ToolCapability{Name: definition.Function.Name, Description: definition.Function.Description})
 	}
 	seenCallIDs := map[string]bool{}
 	seenCalls := map[string]bool{}
@@ -133,9 +135,19 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 	requireExecutedEvidence := len(definitions) > 0 && decision.Action != "suppress"
 	lastProvider, lastModel := s.agentProvider, s.agentModel
 	lastInputTokens := 0
+	lastRejectedCandidate := ""
+	lastRejectedToolCount := -1
+	needsEvidence := false
 
 	stop := func(reason string) Generation {
 		budget.StopReason = reason
+		budget.Outcome = "inconclusive"
+		switch reason {
+		case "model_error", "quality_review_error", "tool_error":
+			budget.Outcome = "execution_failed"
+		case "time_limit", "token_limit", "cost_limit", "round_limit":
+			budget.Outcome = "budget_exhausted"
+		}
 		cost, accounting := calculateCost(limits, budget.InputTokens, budget.OutputTokens)
 		budget.CostUSD, budget.CostAccounting = cost, accounting
 		return Generation{
@@ -178,6 +190,12 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		tools := definitions
 		toolChoice := any("auto")
 		toolsAvailable := round < limits.MaxRounds && budget.ToolCallsUsed < limits.MaxToolCalls
+		if needsEvidence && !toolsAvailable {
+			return stop("evidence_required"), nil
+		}
+		if needsEvidence {
+			toolChoice = "required"
+		}
 		if toolsAvailable && round == 1 && state.InitialTool != "" && allowedTools[state.InitialTool] {
 			toolChoice = forcedToolChoice(state.InitialTool)
 		}
@@ -199,7 +217,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			MaxOutputTokens: min(maxOutputTokens, outputLimit),
 		})
 		if err != nil {
-			return Generation{}, err
+			return stop("model_error"), nil
 		}
 		budget.RoundsUsed = round
 		budget.InputTokens += response.Usage.InputTokens
@@ -235,6 +253,14 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		messages = append(messages, response.Message)
 
 		if len(response.Message.ToolCalls) == 0 {
+			// A rephrased answer cannot satisfy an explicit evidence request.
+			if needsEvidence {
+				return stop("no_progress"), nil
+			}
+			candidateText := strings.TrimSpace(response.Message.Content)
+			if candidateText == lastRejectedCandidate && budget.ToolCallsUsed == lastRejectedToolCount {
+				return stop("no_progress"), nil
+			}
 			answer, parseErr := parseStructuredAnswer(response.Message.Content)
 			if parseErr == nil {
 				parseErr = validateEvidenceReferences(answer.EvidenceUsed, toolsUsed, trigger.Source)
@@ -247,6 +273,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			}
 			if parseErr != nil {
 				budget.ValidationFailures++
+				lastRejectedCandidate, lastRejectedToolCount = candidateText, budget.ToolCallsUsed
 				messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("Previous response failed final-answer validation: %v. Return only a complete grounded structured finding or request approved tools.", parseErr)})
 				continue
 			}
@@ -261,16 +288,25 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 					Question: req.Question, Source: req.Source, Action: decision.Action,
 					Answer: answer.Answer, Confidence: answer.Confidence, Uncertainty: answer.Uncertainty,
 					RecommendedAction: answer.RecommendedAction, EvidenceUsed: answer.EvidenceUsed, ToolsUsed: toolsUsed, Evidence: reviewEvidence,
+					AvailableTools: capabilities,
 				})
 				cancel()
 				if reviewErr != nil {
-					return Generation{}, reviewErr
+					return stop("quality_review_error"), nil
+				}
+				if time.Since(startedAt) >= limits.Timeout {
+					return stop("time_limit"), nil
 				}
 				budget.QualityReviews++
 				budget.QualityProvider = review.Provider
 				budget.QualityRequestID = review.RequestID
 				if !review.Accepted {
 					budget.QualityRejections++
+					lastRejectedCandidate, lastRejectedToolCount = candidateText, budget.ToolCallsUsed
+					switch review.Gap {
+					case "insufficient_evidence", "unanswered_question":
+						needsEvidence = true
+					}
 					feedback := strings.TrimSpace(review.Feedback)
 					if feedback == "" {
 						feedback = "Decision Gateway judged the finding unsatisfactory. Gather stronger evidence or produce a more conclusive grounded answer."
@@ -284,6 +320,11 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			}
 			cost, accounting := calculateCost(limits, budget.InputTokens, budget.OutputTokens)
 			budget.CostUSD, budget.CostAccounting = cost, accounting
+			budget.Outcome = "answered"
+			if len(toolsUsed) == 0 {
+				budget.Outcome = "capability_unavailable"
+				budget.StopReason = "no_executed_evidence"
+			}
 			return Generation{
 				Answer:            answer.Answer,
 				Confidence:        answer.Confidence,
@@ -349,7 +390,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				}
 				ch, runErr := toolStep(agentCtx, ordinal, toolTimeout, toolCall)
 				if runErr != nil {
-					return Generation{}, runErr
+					return stop("tool_error"), nil
 				}
 				batch = append(batch, pending{call: call, ch: ch})
 			}
@@ -361,7 +402,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				} else {
 					outcome := <-item.ch
 					if outcome.Err != nil {
-						return Generation{}, outcome.Err
+						return stop("tool_error"), nil
 					}
 					result = outcome.Result
 				}
@@ -378,9 +419,12 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 					evidenceBytes += usedBytes
 					evidence = append(evidence, Evidence{Source: "tool." + result.Name, Summary: evidenceContent})
 				}
-				if result.Error == "" && !seenTools[result.Name] {
-					seenTools[result.Name] = true
-					toolsUsed = append(toolsUsed, result.Name)
+				if result.Error == "" && usedBytes > 0 && evidenceContent == result.Content {
+					needsEvidence = false
+					if !seenTools[result.Name] {
+						seenTools[result.Name] = true
+						toolsUsed = append(toolsUsed, result.Name)
+					}
 				}
 			}
 		}

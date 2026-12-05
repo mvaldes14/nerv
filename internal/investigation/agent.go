@@ -97,6 +97,7 @@ type AgentBudget struct {
 }
 
 type BudgetMetadata struct {
+	Outcome            string   `json:"outcome,omitempty"`
 	MaxRounds          int      `json:"max_rounds"`
 	RoundsUsed         int      `json:"rounds_used"`
 	MaxToolCalls       int      `json:"max_tool_calls"`
@@ -264,8 +265,18 @@ func validateEvidenceReferences(references, toolsUsed []string, triggerSource st
 	if triggerSource != "" {
 		allowed[triggerSource] = true
 	}
-	if len(toolsUsed) > 0 && len(references) == 0 {
-		return fmt.Errorf("evidence_used must cite at least one successful tool")
+	if len(toolsUsed) > 0 {
+		citesTool := false
+		for _, reference := range references {
+			for _, tool := range toolsUsed {
+				if reference == tool || reference == "tool."+tool {
+					citesTool = true
+				}
+			}
+		}
+		if !citesTool {
+			return fmt.Errorf("evidence_used must cite at least one successful tool")
+		}
 	}
 	for _, reference := range references {
 		if !allowed[strings.TrimSpace(reference)] {

@@ -49,6 +49,9 @@ func TestCandidateQualityRejectsPlanningAndMissingTools(t *testing.T) {
 }
 
 func TestEvidenceReferencesMustUseExecutedEvidence(t *testing.T) {
+	if err := validateEvidenceReferences([]string{SourceHTTPAsk}, []string{"list_workloads"}, SourceHTTPAsk); err == nil {
+		t.Fatal("trigger-only citation accepted despite executed tools")
+	}
 	if err := validateEvidenceReferences([]string{"list_workloads"}, []string{"list_workloads"}, SourceHTTPAsk); err != nil {
 		t.Fatal(err)
 	}

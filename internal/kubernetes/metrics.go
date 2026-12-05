@@ -36,7 +36,19 @@ type workloadUtilization struct {
 	Memory             utilizationValue `json:"memory_bytes"`
 }
 
+// PodUsageLeaders ranks observed Pods separately for CPU and memory; there is
+// no meaningful single combined "most resources" score.
+type podUsageLeaders struct {
+	CPU          *workloadUtilization `json:"cpu,omitempty"`
+	Memory       *workloadUtilization `json:"memory,omitempty"`
+	Complete     bool                 `json:"complete"`
+	MeasuredPods int                  `json:"measured_pods"`
+	CPUTies      int                  `json:"cpu_ties"`
+	MemoryTies   int                  `json:"memory_ties"`
+}
+
 type resourceUtilizationResult struct {
+	PodLeaders                    podUsageLeaders       `json:"pod_leaders"`
 	ObservedAt                    time.Time             `json:"observed_at"`
 	Complete                      bool                  `json:"complete"`
 	MetricsAvailable              bool                  `json:"metrics_available"`
@@ -104,6 +116,7 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 	}
 
 	aggregates := map[string]*workloadUtilization{}
+	podAggregates := map[string]*workloadUtilization{}
 	seenPods := map[string]bool{}
 	correlatedPods := map[string]bool{}
 	unmatchedMetricPodCount := 0
@@ -161,6 +174,16 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 				aggregate.PodCount++
 				seenPods[podKey] = true
 			}
+			podAggregate := podAggregates[podKey]
+			if podAggregate == nil {
+				podAggregate = &workloadUtilization{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name, PodCount: 1}
+				podAggregates[podKey] = podAggregate
+			}
+			podAggregate.ContainersMeasured++
+			podAggregate.CPU.Usage += cpuUsage
+			podAggregate.Memory.Usage += memoryUsage
+			addConfiguredResources(&podAggregate.CPU, resources.Requests.Cpu(), resources.Limits.Cpu(), true)
+			addConfiguredResources(&podAggregate.Memory, resources.Requests.Memory(), resources.Limits.Memory(), false)
 			aggregate.ContainersMeasured++
 			aggregate.CPU.Usage += cpuUsage
 			aggregate.Memory.Usage += memoryUsage
@@ -205,6 +228,14 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 			"Recommendations must account for workload behavior, autoscaling, disruption tolerance, and historical peaks before changing resources.",
 		},
 	}
+	result.PodLeaders = rankPodUsage(podAggregates)
+	result.PodLeaders.Complete = result.Complete && len(selectedPods) > 0 && len(podAggregates) == len(selectedPods) && invalidUsageCount == 0 && unmatchedMetricContainerCount == 0
+	for key := range selectedPods {
+		if measured := podAggregates[key]; measured == nil || measured.ContainersMeasured != len(podByKey[key].Spec.Containers) {
+			result.PodLeaders.Complete = false
+		}
+	}
+	result.Limitations = append(result.Limitations, "Pod leaders rank observed samples separately by CPU and memory. Complete=false means unobserved or partial Pods may exceed these leaders. Ties select the lexicographically first namespace/name.")
 	if len(items) == 0 {
 		result.State = "empty"
 		switch {
@@ -227,6 +258,31 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 		result.Truncated = true
 	}
 	return result, nil
+}
+
+func rankPodUsage(pods map[string]*workloadUtilization) podUsageLeaders {
+	leaders := podUsageLeaders{MeasuredPods: len(pods)}
+	keys := make([]string, 0, len(pods))
+	for key := range pods {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		pod := pods[key]
+		finalizeUtilization(&pod.CPU)
+		finalizeUtilization(&pod.Memory)
+		if leaders.CPU == nil || pod.CPU.Usage > leaders.CPU.CPU.Usage {
+			leaders.CPU, leaders.CPUTies = pod, 1
+		} else if pod.CPU.Usage == leaders.CPU.CPU.Usage {
+			leaders.CPUTies++
+		}
+		if leaders.Memory == nil || pod.Memory.Usage > leaders.Memory.Memory.Usage {
+			leaders.Memory, leaders.MemoryTies = pod, 1
+		} else if pod.Memory.Usage == leaders.Memory.Memory.Usage {
+			leaders.MemoryTies++
+		}
+	}
+	return leaders
 }
 
 func podContainerResources(pod *corev1.Pod) map[string]corev1.ResourceRequirements {

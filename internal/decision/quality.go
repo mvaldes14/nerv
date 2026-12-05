@@ -44,7 +44,29 @@ func (c *QualityClient) Review(ctx context.Context, candidate investigation.Qual
 	if c.baseURL == "" || c.name == "" || c.version == "" {
 		return investigation.QualityReview{}, fmt.Errorf("Decision Gateway URL, quality decision name, and version are required")
 	}
-	body, err := json.Marshal(candidate)
+	// v1 rejects extra properties; v2 requires capabilities even when empty.
+	payload := struct {
+		investigation.QualityCandidate
+		AvailableTools *[]investigation.ToolCapability `json:"available_tools,omitempty"`
+	}{QualityCandidate: candidate}
+	if c.version != "v1" {
+		capabilities := append([]investigation.ToolCapability{}, candidate.AvailableTools...)
+		payload.AvailableTools = &capabilities
+	}
+	if candidate.Uncertainty == nil {
+		candidate.Uncertainty = []string{}
+	}
+	if candidate.EvidenceUsed == nil {
+		candidate.EvidenceUsed = []string{}
+	}
+	if candidate.ToolsUsed == nil {
+		candidate.ToolsUsed = []string{}
+	}
+	if candidate.Evidence == nil {
+		candidate.Evidence = []investigation.Evidence{}
+	}
+	payload.QualityCandidate = candidate
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return investigation.QualityReview{}, fmt.Errorf("encode quality review request: %w", err)
 	}
@@ -83,11 +105,17 @@ func (c *QualityClient) Review(ctx context.Context, candidate investigation.Qual
 	if verdict != "accept" && verdict != "retry" {
 		return investigation.QualityReview{}, fmt.Errorf("Decision Gateway quality review returned unsupported verdict %q", verdict)
 	}
+	switch gap {
+	case "none", "insufficient_evidence", "no_conclusion", "unsupported_claim", "weak_action", "unanswered_question":
+	default:
+		return investigation.QualityReview{}, fmt.Errorf("Decision Gateway quality review returned unsupported gap %q", gap)
+	}
 	// Gateway definition requires gap=none for accept. Enforce locally too;
 	// malformed semantic output must not bypass the quality gate.
 	accepted := verdict == "accept" && gap == "none"
 	return investigation.QualityReview{
 		Accepted:  accepted,
+		Gap:       gap,
 		Feedback:  qualityFeedback(gap),
 		Provider:  result.Provider,
 		RequestID: result.RequestID,

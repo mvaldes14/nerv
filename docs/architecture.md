@@ -134,6 +134,16 @@ When `NERV_QUALITY_DECISION_NAME` is configured, each locally valid candidate is
 
 Quality retries consume the existing round, token, cost, and wall-clock budgets. Exhaustion persists the best bounded stop result with incident status `inconclusive`, not `completed`. The reference Decision Gateway definition is `deploy/decision-gateway/investigation-quality.yaml`.
 
+### Reliability boundaries
+
+Quality contract v2 (`deploy/decision-gateway/investigation-quality-v2.yaml`) adds the available tool names and descriptions to review input. Its rubric requires relevant evidence at the requested scope, not merely any successful tool. Deploy the v2 definition before setting `NERV_QUALITY_DECISION_VERSION=v2`; v1 requests omit the new field for compatibility. Empty review lists serialize as arrays, never null.
+
+Exact repeated rejected candidates without another tool attempt stop as `no_progress`. For `insufficient_evidence` and `unanswered_question` review gaps, the next round requires a tool call; a paraphrased answer cannot bypass this requirement. Only a successful retained tool result clears it. This is categorical progress enforcement, not general semantic similarity detection. Model, review, and tool-step errors preserve already collected evidence and token accounting in an inconclusive finding. `budget.outcome` distinguishes answered, capability unavailable (no executed evidence), budget exhausted, execution failed, and other inconclusive results. Tool output discarded or changed by aggregate evidence bounding is not credited as successful grounding. Findings must cite an actually successful tool, not just the trigger.
+
+Metrics output includes workload aggregates plus individual `pod_leaders` for CPU and memory, computed before workload count/byte limits. Leaders sum all measured regular containers per Pod. Coverage is explicit: missing or partial Pod metrics and paginated API lists make `pod_leaders.complete=false`. Ties report counts and select the lexicographically first namespace/name. Rankings describe observed samples, not historical peaks or a combined CPU/memory score.
+
+Remaining limitations: semantic judges can still misclassify relevant evidence; planning-text checks remain heuristic; rephrased synthesis-only gaps are bounded by existing budgets. Automated failure-path tests do not replace repeated live model evaluation.
+
 ## Persistence
 
 DBOS creates its system tables in the `dbos` schema. NERV creates product tables in the `nerv` schema:

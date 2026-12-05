@@ -63,20 +63,27 @@ type Generation struct {
 	Budget            BudgetMetadata `json:"budget"`
 }
 
+type ToolCapability struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
 type QualityCandidate struct {
-	Question          string     `json:"question"`
-	Source            string     `json:"source"`
-	Action            string     `json:"action"`
-	Answer            string     `json:"answer"`
-	Confidence        string     `json:"confidence"`
-	Uncertainty       []string   `json:"uncertainty"`
-	RecommendedAction string     `json:"recommended_action"`
-	EvidenceUsed      []string   `json:"evidence_used"`
-	ToolsUsed         []string   `json:"tools_used"`
-	Evidence          []Evidence `json:"evidence"`
+	AvailableTools    []ToolCapability `json:"available_tools,omitempty"`
+	Question          string           `json:"question"`
+	Source            string           `json:"source"`
+	Action            string           `json:"action"`
+	Answer            string           `json:"answer"`
+	Confidence        string           `json:"confidence"`
+	Uncertainty       []string         `json:"uncertainty"`
+	RecommendedAction string           `json:"recommended_action"`
+	EvidenceUsed      []string         `json:"evidence_used"`
+	ToolsUsed         []string         `json:"tools_used"`
+	Evidence          []Evidence       `json:"evidence"`
 }
 
 type QualityReview struct {
+	Gap       string `json:"gap,omitempty"`
 	Accepted  bool   `json:"accepted"`
 	Feedback  string `json:"feedback,omitempty"`
 	Provider  string `json:"provider,omitempty"`

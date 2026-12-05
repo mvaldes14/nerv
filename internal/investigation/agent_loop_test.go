@@ -182,7 +182,7 @@ func TestAgentLoopRejectsUnapprovedToolBeforeExecutor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if generation.Budget.ToolCallsUsed != 1 || len(generation.ToolsUsed) != 0 || generation.Budget.StopReason != "round_limit" {
+	if generation.Budget.ToolCallsUsed != 1 || len(generation.ToolsUsed) != 0 || generation.Budget.StopReason != "no_progress" {
 		t.Fatalf("unexpected generation: %#v", generation)
 	}
 }
