@@ -27,12 +27,12 @@ NERV is a Go service that runs inside Kubernetes. It uses DBOS for durable execu
 4. Persist normalized trigger evidence and route the decision by explicit intake source. Operator questions (`http.ask` and `cli`) receive a local `investigate` decision; alerts and autonomous Kubernetes failures use configured Decision Gateway.
 5. Skip Agentgateway when decision is `suppress` and build policy outcome containing decision reason, provider, and request ID when available.
 6. Otherwise start bounded agent loop with question, trigger evidence, optional target, strict read-only tool definitions, and structured finding schema.
-7. Run each model round as deterministic DBOS step. Conservative intent routing forces cluster-health and Pod-discovery questions through their relevant native tool on the first round; other questions retain automatic tool choice.
-8. Validate every tool call. Unknown, malformed, unsafe, duplicate, and over-budget calls return bounded error results and never reach Kubernetes.
+7. When configured, call Decision Gateway `investigation-tool-route/v1` as a durable step with the question, target, and currently available tool names. Its selected tool is forced for round one; `auto` retains normal model tool choice. No semantic keyword routing lives in Go.
+8. Run each model round as deterministic DBOS step and validate every tool call. Unknown, malformed, unsafe, duplicate, and over-budget calls return bounded error results and never reach Kubernetes.
 9. Run independent tool calls as named DBOS steps with concurrency cap, append results as untrusted tool messages, and persist tool evidence.
 10. Validate final findings against successful evidence references and observed quoted `namespace/name` identities. Reject incomplete fields and provider output-limit finishes, then retry within budget.
 11. Stop deterministically on grounded structured finding or round, tool, token, time, model-output, or known-cost budget boundary.
-12. Persist finding, conditionally notify event-driven sources through Gotify, and mark incident complete.
+12. Persist finding, conditionally notify event-driven sources through Gotify, and mark incident complete or inconclusive.
 
 Completed model and tool steps replay from DBOS state after recovery instead of repeating external calls.
 
@@ -121,6 +121,28 @@ For remote sources, NERV maps disposition and urgency to a workflow action:
 | `actionable` | `none` | `suppress` |
 
 A genuine `suppress` result persists a policy outcome rather than model output. The answer includes the policy reason and available provider/request metadata, while `finding.decision` remains the structured source of those fields. Suppression never fabricates an existing incident ID or link.
+
+## Semantic tool routing
+
+When `NERV_TOOL_ROUTE_DECISION_NAME` is configured, NERV sends generic investigation context and current approved tool names to Decision Gateway before the agent loop. The `investigation-tool-route/v1` decision selects one exact first tool or `auto`. NERV verifies that any selected tool is present in the runtime definitions before forcing it, and the route call is checkpointed as `tool-route-decision`. Adding or changing intent language updates the Decision Gateway definition rather than Go keyword lists. The reference definition is `deploy/decision-gateway/investigation-tool-route.yaml`.
+
+## Investigation quality gate
+
+Every non-suppressed candidate first passes deterministic local validation. When Kubernetes tools are available, at least one successful tool execution is required; planning-only text and ungrounded evidence references are rejected. Rejection feedback is appended to the agent conversation for another bounded round.
+
+When `NERV_QUALITY_DECISION_NAME` is configured, each locally valid candidate is also reviewed through the Decision Gateway `investigation-quality/v1` contract. Its `verdict` is `accept` or `retry`; categorical `gap` feedback tells the next model round whether evidence, conclusion, grounding, action, or question coverage is deficient. Each review is a named DBOS step, so recovery replays the recorded review instead of issuing it again.
+
+Quality retries consume the existing round, token, cost, and wall-clock budgets. Exhaustion persists the best bounded stop result with incident status `inconclusive`, not `completed`. The reference Decision Gateway definition is `deploy/decision-gateway/investigation-quality.yaml`.
+
+### Reliability boundaries
+
+Quality contract v2 (`deploy/decision-gateway/investigation-quality-v2.yaml`) adds the available tool names and descriptions to review input. Its rubric requires relevant evidence at the requested scope, not merely any successful tool. Deploy the v2 definition before setting `NERV_QUALITY_DECISION_VERSION=v2`; v1 requests omit the new field for compatibility. Empty review lists serialize as arrays, never null.
+
+Exact repeated rejected candidates without another tool attempt stop as `no_progress`. For `insufficient_evidence` and `unanswered_question` review gaps, the next round requires a tool call; a paraphrased answer cannot bypass this requirement. Only a successful retained tool result clears it. This is categorical progress enforcement, not general semantic similarity detection. Model, review, and tool-step errors preserve already collected evidence and token accounting in an inconclusive finding. `budget.outcome` distinguishes answered, capability unavailable (no executed evidence), budget exhausted, execution failed, and other inconclusive results. Tool output discarded or changed by aggregate evidence bounding is not credited as successful grounding. Findings must cite an actually successful tool, not just the trigger.
+
+Metrics output includes workload aggregates plus individual `pod_leaders` for CPU and memory, computed before workload count/byte limits. Leaders sum all measured regular containers per Pod. Coverage is explicit: missing or partial Pod metrics and paginated API lists make `pod_leaders.complete=false`. Ties report counts and select the lexicographically first namespace/name. Rankings describe observed samples, not historical peaks or a combined CPU/memory score.
+
+Remaining limitations: semantic judges can still misclassify relevant evidence; planning-text checks remain heuristic; rephrased synthesis-only gaps are bounded by existing budgets. Automated failure-path tests do not replace repeated live model evaluation.
 
 ## Persistence
 

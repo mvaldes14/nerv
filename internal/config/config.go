@@ -29,6 +29,10 @@ type Config struct {
 	DecisionGatewayToken           string
 	DecisionName                   string
 	DecisionVersion                string
+	QualityDecisionName            string
+	QualityDecisionVersion         string
+	ToolRouteDecisionName          string
+	ToolRouteDecisionVersion       string
 	GotifyURL                      string
 	GotifyToken                    string
 	UIURL                          string
@@ -98,6 +102,10 @@ func Load() (Config, error) {
 		DecisionGatewayToken:           os.Getenv("NERV_DECISION_GATEWAY_TOKEN"),
 		DecisionName:                   envOr("NERV_DECISION_NAME", "alert-disposition"),
 		DecisionVersion:                envOr("NERV_DECISION_VERSION", "v1"),
+		QualityDecisionName:            strings.TrimSpace(os.Getenv("NERV_QUALITY_DECISION_NAME")),
+		QualityDecisionVersion:         envOr("NERV_QUALITY_DECISION_VERSION", "v1"),
+		ToolRouteDecisionName:          strings.TrimSpace(os.Getenv("NERV_TOOL_ROUTE_DECISION_NAME")),
+		ToolRouteDecisionVersion:       envOr("NERV_TOOL_ROUTE_DECISION_VERSION", "v1"),
 		GotifyURL:                      os.Getenv("NERV_GOTIFY_URL"),
 		GotifyToken:                    os.Getenv("NERV_GOTIFY_TOKEN"),
 		UIURL:                          strings.TrimSpace(os.Getenv("NERV_UI_URL")),
@@ -219,6 +227,18 @@ func Load() (Config, error) {
 }
 
 func (c Config) Validate() error {
+	if c.QualityDecisionName != "" && c.DecisionGatewayURL == "" {
+		return fmt.Errorf("NERV_QUALITY_DECISION_NAME requires NERV_DECISION_GATEWAY_URL")
+	}
+	if c.QualityDecisionName != "" && strings.TrimSpace(c.QualityDecisionVersion) == "" {
+		return fmt.Errorf("NERV_QUALITY_DECISION_VERSION is required when quality review is enabled")
+	}
+	if c.ToolRouteDecisionName != "" && c.DecisionGatewayURL == "" {
+		return fmt.Errorf("NERV_TOOL_ROUTE_DECISION_NAME requires NERV_DECISION_GATEWAY_URL")
+	}
+	if c.ToolRouteDecisionName != "" && strings.TrimSpace(c.ToolRouteDecisionVersion) == "" {
+		return fmt.Errorf("NERV_TOOL_ROUTE_DECISION_VERSION is required when tool routing is enabled")
+	}
 	if c.UIURL != "" {
 		parsed, err := url.Parse(c.UIURL)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {

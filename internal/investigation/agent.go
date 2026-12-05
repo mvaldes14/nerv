@@ -97,6 +97,7 @@ type AgentBudget struct {
 }
 
 type BudgetMetadata struct {
+	Outcome            string   `json:"outcome,omitempty"`
 	MaxRounds          int      `json:"max_rounds"`
 	RoundsUsed         int      `json:"rounds_used"`
 	MaxToolCalls       int      `json:"max_tool_calls"`
@@ -113,6 +114,13 @@ type BudgetMetadata struct {
 	ModelFinishReason  string   `json:"model_finish_reason,omitempty"`
 	OutputTruncations  int      `json:"output_truncations,omitempty"`
 	ValidationFailures int      `json:"validation_failures,omitempty"`
+	QualityReviews     int      `json:"quality_reviews,omitempty"`
+	QualityRejections  int      `json:"quality_rejections,omitempty"`
+	QualityProvider    string   `json:"quality_provider,omitempty"`
+	QualityRequestID   string   `json:"quality_request_id,omitempty"`
+	InitialTool        string   `json:"initial_tool,omitempty"`
+	ToolRouteProvider  string   `json:"tool_route_provider,omitempty"`
+	ToolRouteRequestID string   `json:"tool_route_request_id,omitempty"`
 	StopReason         string   `json:"stop_reason,omitempty"`
 }
 
@@ -235,6 +243,19 @@ func hasIncompleteEnding(value string) bool {
 	return strings.ContainsRune(":,;–—-", runes[len(runes)-1])
 }
 
+func validateCandidateQuality(answer structuredAnswer, toolsUsed []string, requireExecutedEvidence bool) error {
+	if requireExecutedEvidence && len(toolsUsed) == 0 {
+		return fmt.Errorf("at least one successful investigation tool is required")
+	}
+	value := strings.ToLower(strings.TrimSpace(answer.Answer))
+	for _, phrase := range []string{"i need to investigate", "let me check", "let me investigate", "i will investigate", "first, i need to", "i need to identify"} {
+		if strings.Contains(value, phrase) {
+			return fmt.Errorf("answer is planning future investigation instead of reporting a finding")
+		}
+	}
+	return nil
+}
+
 func validateEvidenceReferences(references, toolsUsed []string, triggerSource string) error {
 	allowed := make(map[string]bool, len(toolsUsed)+1)
 	for _, tool := range toolsUsed {
@@ -244,8 +265,18 @@ func validateEvidenceReferences(references, toolsUsed []string, triggerSource st
 	if triggerSource != "" {
 		allowed[triggerSource] = true
 	}
-	if len(toolsUsed) > 0 && len(references) == 0 {
-		return fmt.Errorf("evidence_used must cite at least one successful tool")
+	if len(toolsUsed) > 0 {
+		citesTool := false
+		for _, reference := range references {
+			for _, tool := range toolsUsed {
+				if reference == tool || reference == "tool."+tool {
+					citesTool = true
+				}
+			}
+		}
+		if !citesTool {
+			return fmt.Errorf("evidence_used must cite at least one successful tool")
+		}
 	}
 	for _, reference := range references {
 		if !allowed[strings.TrimSpace(reference)] {
@@ -314,20 +345,6 @@ func collectResourceReferences(value any, observed map[string]bool) {
 			}
 		}
 	}
-}
-
-func initialToolName(question string) string {
-	question = strings.ToLower(question)
-	if (strings.Contains(question, "cpu") || strings.Contains(question, "memory") || strings.Contains(question, "resource")) && (strings.Contains(question, "utilization") || strings.Contains(question, "usage") || strings.Contains(question, "overprovision") || strings.Contains(question, "underprovision") || strings.Contains(question, "bottleneck")) {
-		return "get_resource_utilization"
-	}
-	if strings.Contains(question, "cluster health") || strings.Contains(question, "health of the cluster") || strings.Contains(question, "cluster healthy") || strings.Contains(question, "problems are developing") || strings.Contains(question, "warning signs") {
-		return "get_cluster_health"
-	}
-	if (strings.Contains(question, "pod") || strings.Contains(question, "workload")) && (strings.Contains(question, "how many") || strings.Contains(question, "pending") || strings.Contains(question, "restart") || strings.Contains(question, "not ready") || strings.Contains(question, "not-ready") || strings.Contains(question, "failed")) {
-		return "list_workloads"
-	}
-	return ""
 }
 
 func forcedToolChoice(name string) any {

@@ -122,7 +122,9 @@ func TestAgentLoopIncludesExplicitTargetInPrompt(t *testing.T) {
 		}
 		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"target received","confidence":"unknown","uncertainty":[],"recommended_action":"inspect target","evidence_used":[]}`}, Usage: TokenUsage{TotalTokens: 1}}, nil
 	}
-	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "check vault", Target: &Target{Kind: "Pod", Namespace: "security", Name: "vault-0", Container: "vault"}}, Decision{Action: "investigate"}, Evidence{Summary: "check vault"}, testAgentState(defaultTestBudget()), modelStep, nil)
+	state := testAgentState(defaultTestBudget())
+	state.Definitions = nil
+	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "check vault", Target: &Target{Kind: "Pod", Namespace: "security", Name: "vault-0", Container: "vault"}}, Decision{Action: "investigate"}, Evidence{Summary: "check vault"}, state, modelStep, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +169,7 @@ func TestAgentLoopRejectsUnapprovedToolBeforeExecutor(t *testing.T) {
 		if round == 1 {
 			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "unsafe", Type: "function", Function: ToolCallFunction{Name: "exec", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 1}}, nil
 		}
-		if !strings.Contains(request.Messages[len(request.Messages)-1].Content, "unapproved tool rejected") {
+		if round == 2 && !strings.Contains(request.Messages[len(request.Messages)-1].Content, "unapproved tool rejected") {
 			t.Fatalf("unsafe rejection missing: %#v", request.Messages)
 		}
 		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"rejected","confidence":"high","uncertainty":[],"recommended_action":"none","evidence_used":[]}`}, Usage: TokenUsage{TotalTokens: 1}}, nil
@@ -180,7 +182,7 @@ func TestAgentLoopRejectsUnapprovedToolBeforeExecutor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if generation.Budget.ToolCallsUsed != 1 || len(generation.ToolsUsed) != 0 {
+	if generation.Budget.ToolCallsUsed != 1 || len(generation.ToolsUsed) != 0 || generation.Budget.StopReason != "no_progress" {
 		t.Fatalf("unexpected generation: %#v", generation)
 	}
 }
@@ -294,7 +296,7 @@ func TestAgentLoopReservesLastRoundForSynthesis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if generation.Answer != "No tools were run." || generation.Budget.StopReason != "" {
+	if generation.Budget.StopReason != "round_limit" || generation.Budget.ValidationFailures != 1 {
 		t.Fatalf("unexpected generation: %#v", generation)
 	}
 }
@@ -339,7 +341,9 @@ func TestAgentLoopForcesEvaluationToolOnFirstRound(t *testing.T) {
 	toolStep := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
 		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"matched_count":2,"count_complete":true}}`}), nil
 	}
-	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "How many nerv pods are running?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "count nerv pods"}, testAgentState(defaultTestBudget()), modelStep, toolStep)
+	state := testAgentState(defaultTestBudget())
+	state.InitialTool = "list_workloads"
+	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "How many nerv pods are running?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "count nerv pods"}, state, modelStep, toolStep)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,6 +373,46 @@ func TestAgentLoopRetriesUngroundedEvidenceReferences(t *testing.T) {
 	}
 	if rounds != 2 || generation.Confidence != "unknown" || generation.Budget.ValidationFailures != 1 {
 		t.Fatalf("rounds=%d generation=%#v", rounds, generation)
+	}
+}
+
+func TestAgentLoopRetriesDecisionGatewayRejectedFinding(t *testing.T) {
+	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
+	modelCalls := 0
+	modelStep := func(_ context.Context, _ int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
+		modelCalls++
+		switch modelCalls {
+		case 1:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "pods", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		case 2:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Pod state was checked.","confidence":"medium","uncertainty":[],"recommended_action":"Monitor it.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		default:
+			if !strings.Contains(request.Messages[len(request.Messages)-1].Content, "does not directly answer") {
+				t.Fatalf("quality feedback missing: %#v", request.Messages)
+			}
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The inspected Pod is Running and Ready.","confidence":"high","uncertainty":[],"recommended_action":"No immediate action; continue monitoring.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		}
+	}
+	toolStep := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":[{"namespace":"apps","name":"n8n-0","phase":"Running","ready":true}]}`}), nil
+	}
+	reviews := 0
+	reviewStep := func(_ context.Context, _ int, _ QualityCandidate) (QualityReview, error) {
+		reviews++
+		if reviews == 1 {
+			return QualityReview{Accepted: false, Feedback: "Candidate does not directly answer the incident question.", Provider: "laya", RequestID: "review-1"}, nil
+		}
+		return QualityReview{Accepted: true, Provider: "laya", RequestID: "review-2"}, nil
+	}
+	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "Is the n8n pod healthy?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAlert, Summary: "pod alert"}, testAgentState(defaultTestBudget()), modelStep, toolStep, reviewStep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if generation.Answer != "The inspected Pod is Running and Ready." || reviews != 2 {
+		t.Fatalf("reviews=%d generation=%#v", reviews, generation)
+	}
+	if generation.Budget.QualityReviews != 2 || generation.Budget.QualityRejections != 1 || generation.Budget.QualityRequestID != "review-2" {
+		t.Fatalf("unexpected quality budget: %#v", generation.Budget)
 	}
 }
 

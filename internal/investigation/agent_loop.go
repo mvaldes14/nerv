@@ -3,6 +3,7 @@ package investigation
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/dbos-inc/dbos-transact-golang/dbos"
@@ -10,21 +11,55 @@ import (
 )
 
 type agentLoopStart struct {
-	StartedAt   time.Time        `json:"started_at"`
-	Budget      AgentBudget      `json:"budget"`
-	Definitions []ToolDefinition `json:"definitions"`
+	StartedAt          time.Time        `json:"started_at"`
+	Budget             AgentBudget      `json:"budget"`
+	Definitions        []ToolDefinition `json:"definitions"`
+	InitialTool        string           `json:"initial_tool,omitempty"`
+	ToolRouteProvider  string           `json:"tool_route_provider,omitempty"`
+	ToolRouteRequestID string           `json:"tool_route_request_id,omitempty"`
 }
 
 type agentModelStep func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error)
 type agentToolStep func(context.Context, int, time.Duration, ToolCall) (<-chan dbos.StepOutcome[ToolResult], error)
+type agentReviewStep func(context.Context, int, QualityCandidate) (QualityReview, error)
 
 func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, client AgentLLM, req Request, decision Decision, trigger Evidence) (Generation, error) {
 	configuredDefinitions := []ToolDefinition(nil)
 	if s.tools != nil {
 		configuredDefinitions = s.tools.Definitions()
 	}
+	initialTool := ""
+	toolRouteProvider := ""
+	toolRouteRequestID := ""
+	if s.toolRouter != nil && len(configuredDefinitions) > 0 {
+		availableTools := make([]string, 0, len(configuredDefinitions))
+		available := make(map[string]bool, len(configuredDefinitions))
+		for _, definition := range configuredDefinitions {
+			availableTools = append(availableTools, definition.Function.Name)
+			available[definition.Function.Name] = true
+		}
+		route, routeErr := dbos.RunAsStep(ctx, func(stepCtx context.Context) (ToolRoute, error) {
+			return s.toolRouter.Route(telemetry.WithSpan(stepCtx, workflowSpan), ToolRouteRequest{
+				Question: req.Question, Source: req.Source, Action: decision.Action, Target: req.Target, AvailableTools: availableTools,
+			})
+		}, dbos.WithStepName("tool-route-decision"), dbos.WithStepMaxRetries(2))
+		if routeErr != nil {
+			return Generation{}, routeErr
+		}
+		toolRouteProvider = route.Provider
+		toolRouteRequestID = route.RequestID
+		if route.ToolName != "" && route.ToolName != "auto" {
+			if !available[route.ToolName] {
+				return Generation{}, fmt.Errorf("Decision Gateway selected unavailable tool %q", route.ToolName)
+			}
+			initialTool = route.ToolName
+		}
+	}
 	state, err := dbos.RunAsStep(ctx, func(context.Context) (agentLoopStart, error) {
-		return agentLoopStart{StartedAt: time.Now().UTC(), Budget: s.agentBudget, Definitions: configuredDefinitions}, nil
+		return agentLoopStart{
+			StartedAt: time.Now().UTC(), Budget: s.agentBudget, Definitions: configuredDefinitions,
+			InitialTool: initialTool, ToolRouteProvider: toolRouteProvider, ToolRouteRequestID: toolRouteRequestID,
+		}, nil
 	}, dbos.WithStepName("agent-budget-start"))
 	if err != nil {
 		return Generation{}, err
@@ -43,10 +78,24 @@ func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, c
 			return s.tools.Execute(toolCtx, call), nil
 		}, dbos.WithStepName(fmt.Sprintf("execute-tool-%02d", ordinal)))
 	}
-	return s.runAgentLoopWithSteps(workflowSpan, req, decision, trigger, state, modelStep, toolStep)
+	var reviewStep agentReviewStep
+	if s.qualityReviewer != nil {
+		reviewStep = func(parent context.Context, round int, candidate QualityCandidate) (QualityReview, error) {
+			return dbos.RunAsStep(ctx, func(stepCtx context.Context) (QualityReview, error) {
+				reviewCtx := telemetry.WithSpan(stepCtx, parent)
+				if deadline, ok := parent.Deadline(); ok {
+					var cancel context.CancelFunc
+					reviewCtx, cancel = context.WithDeadline(reviewCtx, deadline)
+					defer cancel()
+				}
+				return s.qualityReviewer.Review(reviewCtx, candidate)
+			}, dbos.WithStepName(fmt.Sprintf("quality-gate-round-%02d", round)), dbos.WithStepMaxRetries(2))
+		}
+	}
+	return s.runAgentLoopWithSteps(workflowSpan, req, decision, trigger, state, modelStep, toolStep, reviewStep)
 }
 
-func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Request, decision Decision, trigger Evidence, state agentLoopStart, modelStep agentModelStep, toolStep agentToolStep) (generation Generation, loopErr error) {
+func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Request, decision Decision, trigger Evidence, state agentLoopStart, modelStep agentModelStep, toolStep agentToolStep, reviewSteps ...agentReviewStep) (generation Generation, loopErr error) {
 	startedAt, limits, definitions := state.StartedAt, state.Budget, state.Definitions
 	agentCtx, agentSpan := telemetry.StartAgent(workflowSpan, s.agentProvider, s.agentModel, limits.MaxRounds, limits.MaxToolCalls, limits.MaxTokens)
 	messages := []AgentMessage{
@@ -54,11 +103,14 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		{Role: "user", Content: agentUserPrompt(req, decision, trigger)},
 	}
 	budget := BudgetMetadata{
-		MaxRounds:      limits.MaxRounds,
-		MaxToolCalls:   limits.MaxToolCalls,
-		MaxTokens:      limits.MaxTokens,
-		TimeoutMillis:  limits.Timeout.Milliseconds(),
-		CostAccounting: "unknown_disabled",
+		MaxRounds:          limits.MaxRounds,
+		MaxToolCalls:       limits.MaxToolCalls,
+		MaxTokens:          limits.MaxTokens,
+		TimeoutMillis:      limits.Timeout.Milliseconds(),
+		CostAccounting:     "unknown_disabled",
+		InitialTool:        state.InitialTool,
+		ToolRouteProvider:  state.ToolRouteProvider,
+		ToolRouteRequestID: state.ToolRouteRequestID,
 	}
 	defer func() {
 		agentSpan.AgentResult(budget.RoundsUsed, budget.ToolCallsUsed, budget.TotalTokens, budget.StopReason)
@@ -69,16 +121,33 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 	var toolsUsed []string
 	seenTools := map[string]bool{}
 	allowedTools := make(map[string]bool, len(definitions))
+	capabilities := make([]ToolCapability, 0, len(definitions))
 	for _, definition := range definitions {
 		allowedTools[definition.Function.Name] = true
+		capabilities = append(capabilities, ToolCapability{Name: definition.Function.Name, Description: definition.Function.Description})
 	}
 	seenCallIDs := map[string]bool{}
 	seenCalls := map[string]bool{}
+	var reviewStep agentReviewStep
+	if len(reviewSteps) > 0 {
+		reviewStep = reviewSteps[0]
+	}
+	requireExecutedEvidence := len(definitions) > 0 && decision.Action != "suppress"
 	lastProvider, lastModel := s.agentProvider, s.agentModel
 	lastInputTokens := 0
+	lastRejectedCandidate := ""
+	lastRejectedToolCount := -1
+	needsEvidence := false
 
 	stop := func(reason string) Generation {
 		budget.StopReason = reason
+		budget.Outcome = "inconclusive"
+		switch reason {
+		case "model_error", "quality_review_error", "tool_error":
+			budget.Outcome = "execution_failed"
+		case "time_limit", "token_limit", "cost_limit", "round_limit":
+			budget.Outcome = "budget_exhausted"
+		}
 		cost, accounting := calculateCost(limits, budget.InputTokens, budget.OutputTokens)
 		budget.CostUSD, budget.CostAccounting = cost, accounting
 		return Generation{
@@ -121,10 +190,14 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		tools := definitions
 		toolChoice := any("auto")
 		toolsAvailable := round < limits.MaxRounds && budget.ToolCallsUsed < limits.MaxToolCalls
-		if toolsAvailable && round == 1 {
-			if requiredTool := initialToolName(req.Question); requiredTool != "" && allowedTools[requiredTool] {
-				toolChoice = forcedToolChoice(requiredTool)
-			}
+		if needsEvidence && !toolsAvailable {
+			return stop("evidence_required"), nil
+		}
+		if needsEvidence {
+			toolChoice = "required"
+		}
+		if toolsAvailable && round == 1 && state.InitialTool != "" && allowedTools[state.InitialTool] {
+			toolChoice = forcedToolChoice(state.InitialTool)
 		}
 		outputLimit := 2048
 		if budget.OutputTruncations > 0 {
@@ -144,7 +217,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			MaxOutputTokens: min(maxOutputTokens, outputLimit),
 		})
 		if err != nil {
-			return Generation{}, err
+			return stop("model_error"), nil
 		}
 		budget.RoundsUsed = round
 		budget.InputTokens += response.Usage.InputTokens
@@ -180,6 +253,14 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		messages = append(messages, response.Message)
 
 		if len(response.Message.ToolCalls) == 0 {
+			// A rephrased answer cannot satisfy an explicit evidence request.
+			if needsEvidence {
+				return stop("no_progress"), nil
+			}
+			candidateText := strings.TrimSpace(response.Message.Content)
+			if candidateText == lastRejectedCandidate && budget.ToolCallsUsed == lastRejectedToolCount {
+				return stop("no_progress"), nil
+			}
 			answer, parseErr := parseStructuredAnswer(response.Message.Content)
 			if parseErr == nil {
 				parseErr = validateEvidenceReferences(answer.EvidenceUsed, toolsUsed, trigger.Source)
@@ -188,23 +269,73 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				parseErr = validateGroundedResourceReferences(answer.Answer, answer.RecommendedAction, evidence, req.Target)
 			}
 			if parseErr == nil {
-				cost, accounting := calculateCost(limits, budget.InputTokens, budget.OutputTokens)
-				budget.CostUSD, budget.CostAccounting = cost, accounting
-				return Generation{
-					Answer:            answer.Answer,
-					Confidence:        answer.Confidence,
-					Uncertainty:       answer.Uncertainty,
-					RecommendedAction: answer.RecommendedAction,
-					ToolsUsed:         toolsUsed,
-					Evidence:          evidence,
-					Provider:          lastProvider,
-					Model:             lastModel,
-					Budget:            budget,
-				}, nil
+				parseErr = validateCandidateQuality(answer, toolsUsed, requireExecutedEvidence)
 			}
-			budget.ValidationFailures++
-			messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("Previous response failed final-answer validation: %v. Return only a complete grounded structured finding or request approved tools.", parseErr)})
-			continue
+			if parseErr != nil {
+				budget.ValidationFailures++
+				lastRejectedCandidate, lastRejectedToolCount = candidateText, budget.ToolCallsUsed
+				messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("Previous response failed final-answer validation: %v. Return only a complete grounded structured finding or request approved tools.", parseErr)})
+				continue
+			}
+			if reviewStep != nil {
+				remaining := limits.Timeout - time.Since(startedAt)
+				if remaining <= 0 {
+					return stop("time_limit"), nil
+				}
+				reviewCtx, cancel := context.WithTimeout(agentCtx, remaining)
+				reviewEvidence := append([]Evidence{trigger}, evidence...)
+				review, reviewErr := reviewStep(reviewCtx, round, QualityCandidate{
+					Question: req.Question, Source: req.Source, Action: decision.Action,
+					Answer: answer.Answer, Confidence: answer.Confidence, Uncertainty: answer.Uncertainty,
+					RecommendedAction: answer.RecommendedAction, EvidenceUsed: answer.EvidenceUsed, ToolsUsed: toolsUsed, Evidence: reviewEvidence,
+					AvailableTools: capabilities,
+				})
+				cancel()
+				if reviewErr != nil {
+					return stop("quality_review_error"), nil
+				}
+				if time.Since(startedAt) >= limits.Timeout {
+					return stop("time_limit"), nil
+				}
+				budget.QualityReviews++
+				budget.QualityProvider = review.Provider
+				budget.QualityRequestID = review.RequestID
+				if !review.Accepted {
+					budget.QualityRejections++
+					lastRejectedCandidate, lastRejectedToolCount = candidateText, budget.ToolCallsUsed
+					switch review.Gap {
+					case "insufficient_evidence", "unanswered_question":
+						needsEvidence = true
+					}
+					feedback := strings.TrimSpace(review.Feedback)
+					if feedback == "" {
+						feedback = "Decision Gateway judged the finding unsatisfactory. Gather stronger evidence or produce a more conclusive grounded answer."
+					}
+					if round == limits.MaxRounds {
+						return stop("quality_gate_rejected"), nil
+					}
+					messages = append(messages, AgentMessage{Role: "user", Content: "Decision Gateway rejected the candidate finding: " + feedback})
+					continue
+				}
+			}
+			cost, accounting := calculateCost(limits, budget.InputTokens, budget.OutputTokens)
+			budget.CostUSD, budget.CostAccounting = cost, accounting
+			budget.Outcome = "answered"
+			if len(toolsUsed) == 0 {
+				budget.Outcome = "capability_unavailable"
+				budget.StopReason = "no_executed_evidence"
+			}
+			return Generation{
+				Answer:            answer.Answer,
+				Confidence:        answer.Confidence,
+				Uncertainty:       answer.Uncertainty,
+				RecommendedAction: answer.RecommendedAction,
+				ToolsUsed:         toolsUsed,
+				Evidence:          evidence,
+				Provider:          lastProvider,
+				Model:             lastModel,
+				Budget:            budget,
+			}, nil
 		}
 
 		if budget.TotalTokens >= limits.MaxTokens {
@@ -259,7 +390,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				}
 				ch, runErr := toolStep(agentCtx, ordinal, toolTimeout, toolCall)
 				if runErr != nil {
-					return Generation{}, runErr
+					return stop("tool_error"), nil
 				}
 				batch = append(batch, pending{call: call, ch: ch})
 			}
@@ -271,7 +402,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				} else {
 					outcome := <-item.ch
 					if outcome.Err != nil {
-						return Generation{}, outcome.Err
+						return stop("tool_error"), nil
 					}
 					result = outcome.Result
 				}
@@ -288,9 +419,12 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 					evidenceBytes += usedBytes
 					evidence = append(evidence, Evidence{Source: "tool." + result.Name, Summary: evidenceContent})
 				}
-				if result.Error == "" && !seenTools[result.Name] {
-					seenTools[result.Name] = true
-					toolsUsed = append(toolsUsed, result.Name)
+				if result.Error == "" && usedBytes > 0 && evidenceContent == result.Content {
+					needsEvidence = false
+					if !seenTools[result.Name] {
+						seenTools[result.Name] = true
+						toolsUsed = append(toolsUsed, result.Name)
+					}
 				}
 			}
 		}

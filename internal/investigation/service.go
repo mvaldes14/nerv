@@ -63,6 +63,55 @@ type Generation struct {
 	Budget            BudgetMetadata `json:"budget"`
 }
 
+type ToolCapability struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+type QualityCandidate struct {
+	AvailableTools    []ToolCapability `json:"available_tools,omitempty"`
+	Question          string           `json:"question"`
+	Source            string           `json:"source"`
+	Action            string           `json:"action"`
+	Answer            string           `json:"answer"`
+	Confidence        string           `json:"confidence"`
+	Uncertainty       []string         `json:"uncertainty"`
+	RecommendedAction string           `json:"recommended_action"`
+	EvidenceUsed      []string         `json:"evidence_used"`
+	ToolsUsed         []string         `json:"tools_used"`
+	Evidence          []Evidence       `json:"evidence"`
+}
+
+type QualityReview struct {
+	Gap       string `json:"gap,omitempty"`
+	Accepted  bool   `json:"accepted"`
+	Feedback  string `json:"feedback,omitempty"`
+	Provider  string `json:"provider,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
+}
+
+type QualityReviewer interface {
+	Review(context.Context, QualityCandidate) (QualityReview, error)
+}
+
+type ToolRouteRequest struct {
+	Question       string   `json:"question"`
+	Source         string   `json:"source"`
+	Action         string   `json:"action"`
+	Target         *Target  `json:"target,omitempty"`
+	AvailableTools []string `json:"available_tools"`
+}
+
+type ToolRoute struct {
+	ToolName  string `json:"tool_name"`
+	Provider  string `json:"provider,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
+}
+
+type ToolRouter interface {
+	Route(context.Context, ToolRouteRequest) (ToolRoute, error)
+}
+
 type Finding struct {
 	ID                string         `json:"id"`
 	WorkflowID        string         `json:"workflow_id"`
@@ -241,6 +290,8 @@ type Dependencies struct {
 	Tools            ToolExecutor
 	AgentBudget      AgentBudget
 	Decision         DecisionEngine
+	QualityReviewer  QualityReviewer
+	ToolRouter       ToolRouter
 	Store            Store
 	Notifier         Notifier
 	AgentProvider    string
@@ -256,6 +307,8 @@ type Service struct {
 	tools            ToolExecutor
 	agentBudget      AgentBudget
 	decision         DecisionEngine
+	qualityReviewer  QualityReviewer
+	toolRouter       ToolRouter
 	store            Store
 	notifier         Notifier
 	agentProvider    string
@@ -297,6 +350,8 @@ func NewService(deps Dependencies) (*Service, error) {
 		tools:            deps.Tools,
 		agentBudget:      budget,
 		decision:         decision,
+		qualityReviewer:  deps.QualityReviewer,
+		toolRouter:       deps.ToolRouter,
 		store:            deps.Store,
 		notifier:         notifier,
 		agentProvider:    deps.AgentProvider,
@@ -452,7 +507,7 @@ func (s *Service) FilterOptions(ctx context.Context) (IncidentFilterOptions, err
 		return IncidentFilterOptions{}, err
 	}
 	options.Sources = mergeOptions([]string{SourceHTTPAsk, SourceCLI, SourceHTTPAlert, SourceKubernetesDetector}, options.Sources)
-	options.Statuses = mergeOptions([]string{"running", "completed", "failed"}, options.Statuses)
+	options.Statuses = mergeOptions([]string{"running", "completed", "inconclusive", "failed"}, options.Statuses)
 	return options, nil
 }
 
@@ -621,8 +676,12 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 		return Finding{}, err
 	}
 
+	finalStatus := "completed"
+	if generation.Budget.StopReason != "" {
+		finalStatus = "inconclusive"
+	}
 	_, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
-		return "completed", s.store.SetStatus(stepCtx, req.ID, "completed")
+		return finalStatus, s.store.SetStatus(stepCtx, req.ID, finalStatus)
 	}, dbos.WithStepName("complete-incident"), dbos.WithStepMaxRetries(3))
 	if err != nil {
 		return Finding{}, err

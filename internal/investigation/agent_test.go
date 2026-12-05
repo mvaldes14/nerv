@@ -34,26 +34,24 @@ func TestAgentPromptTreatsEvidenceAsUntrustedAndProhibitsUnsupportedClaims(t *te
 	}
 }
 
-func TestInitialToolSelectionForEvaluationScenarios(t *testing.T) {
-	tests := []struct {
-		question string
-		want     string
-	}{
-		{question: "What's the health of the cluster?", want: "get_cluster_health"},
-		{question: "How many nerv pods are running?", want: "list_workloads"},
-		{question: "Which pods are pending and restarting?", want: "list_workloads"},
-		{question: "Are workloads experiencing repeated restarts or failures?", want: "list_workloads"},
-		{question: "What problems are developing in my cluster that haven't caused an outage yet?", want: "get_cluster_health"},
-		{question: "Which workloads are overprovisioned based on actual CPU utilization?", want: "get_resource_utilization"},
+func TestCandidateQualityRejectsPlanningAndMissingTools(t *testing.T) {
+	planning := structuredAnswer{Answer: "I need to investigate the pod. Let me check its logs.", RecommendedAction: "Inspect logs."}
+	if err := validateCandidateQuality(planning, []string{"list_workloads"}, true); err == nil {
+		t.Fatal("planning answer accepted")
 	}
-	for _, tt := range tests {
-		if got := initialToolName(tt.question); got != tt.want {
-			t.Errorf("initialToolName(%q) = %q, want %q", tt.question, got, tt.want)
-		}
+	finding := structuredAnswer{Answer: "No current finding was established.", RecommendedAction: "Collect evidence."}
+	if err := validateCandidateQuality(finding, nil, true); err == nil {
+		t.Fatal("zero-tool candidate accepted")
+	}
+	if err := validateCandidateQuality(finding, nil, false); err != nil {
+		t.Fatalf("capability-gap candidate rejected: %v", err)
 	}
 }
 
 func TestEvidenceReferencesMustUseExecutedEvidence(t *testing.T) {
+	if err := validateEvidenceReferences([]string{SourceHTTPAsk}, []string{"list_workloads"}, SourceHTTPAsk); err == nil {
+		t.Fatal("trigger-only citation accepted despite executed tools")
+	}
 	if err := validateEvidenceReferences([]string{"list_workloads"}, []string{"list_workloads"}, SourceHTTPAsk); err != nil {
 		t.Fatal(err)
 	}
