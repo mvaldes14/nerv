@@ -83,8 +83,11 @@ func (c *QualityClient) Review(ctx context.Context, candidate investigation.Qual
 	if verdict != "accept" && verdict != "retry" {
 		return investigation.QualityReview{}, fmt.Errorf("Decision Gateway quality review returned unsupported verdict %q", verdict)
 	}
+	// Gateway definition requires gap=none for accept. Enforce locally too;
+	// malformed semantic output must not bypass the quality gate.
+	accepted := verdict == "accept" && gap == "none"
 	return investigation.QualityReview{
-		Accepted:  verdict == "accept",
+		Accepted:  accepted,
 		Feedback:  qualityFeedback(gap),
 		Provider:  result.Provider,
 		RequestID: result.RequestID,

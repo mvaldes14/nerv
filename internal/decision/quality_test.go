@@ -12,6 +12,22 @@ import (
 	"github.com/mvaldes14/nerv/internal/investigation"
 )
 
+func TestQualityReviewDoesNotAcceptNonEmptyGap(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"results":{"verdict":{"choice":"accept"},"gap":{"choice":"unanswered_question"}},"provider":"laya"}`))
+	}))
+	defer server.Close()
+
+	client := NewQualityClient(server.URL, "", "investigation-quality", "v1", time.Second)
+	review, err := client.Review(context.Background(), investigation.QualityCandidate{Answer: "answer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if review.Accepted || !strings.Contains(review.Feedback, "directly answer") {
+		t.Fatalf("inconsistent acceptance bypassed gate: %#v", review)
+	}
+}
+
 func TestQualityReviewMapsRetryAndFeedback(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/decisions/investigation-quality/versions/v1:execute" {
