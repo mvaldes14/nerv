@@ -11,9 +11,12 @@ import (
 )
 
 type agentLoopStart struct {
-	StartedAt   time.Time        `json:"started_at"`
-	Budget      AgentBudget      `json:"budget"`
-	Definitions []ToolDefinition `json:"definitions"`
+	StartedAt          time.Time        `json:"started_at"`
+	Budget             AgentBudget      `json:"budget"`
+	Definitions        []ToolDefinition `json:"definitions"`
+	InitialTool        string           `json:"initial_tool,omitempty"`
+	ToolRouteProvider  string           `json:"tool_route_provider,omitempty"`
+	ToolRouteRequestID string           `json:"tool_route_request_id,omitempty"`
 }
 
 type agentModelStep func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error)
@@ -25,8 +28,38 @@ func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, c
 	if s.tools != nil {
 		configuredDefinitions = s.tools.Definitions()
 	}
+	initialTool := ""
+	toolRouteProvider := ""
+	toolRouteRequestID := ""
+	if s.toolRouter != nil && len(configuredDefinitions) > 0 {
+		availableTools := make([]string, 0, len(configuredDefinitions))
+		available := make(map[string]bool, len(configuredDefinitions))
+		for _, definition := range configuredDefinitions {
+			availableTools = append(availableTools, definition.Function.Name)
+			available[definition.Function.Name] = true
+		}
+		route, routeErr := dbos.RunAsStep(ctx, func(stepCtx context.Context) (ToolRoute, error) {
+			return s.toolRouter.Route(telemetry.WithSpan(stepCtx, workflowSpan), ToolRouteRequest{
+				Question: req.Question, Source: req.Source, Action: decision.Action, Target: req.Target, AvailableTools: availableTools,
+			})
+		}, dbos.WithStepName("tool-route-decision"), dbos.WithStepMaxRetries(2))
+		if routeErr != nil {
+			return Generation{}, routeErr
+		}
+		toolRouteProvider = route.Provider
+		toolRouteRequestID = route.RequestID
+		if route.ToolName != "" && route.ToolName != "auto" {
+			if !available[route.ToolName] {
+				return Generation{}, fmt.Errorf("Decision Gateway selected unavailable tool %q", route.ToolName)
+			}
+			initialTool = route.ToolName
+		}
+	}
 	state, err := dbos.RunAsStep(ctx, func(context.Context) (agentLoopStart, error) {
-		return agentLoopStart{StartedAt: time.Now().UTC(), Budget: s.agentBudget, Definitions: configuredDefinitions}, nil
+		return agentLoopStart{
+			StartedAt: time.Now().UTC(), Budget: s.agentBudget, Definitions: configuredDefinitions,
+			InitialTool: initialTool, ToolRouteProvider: toolRouteProvider, ToolRouteRequestID: toolRouteRequestID,
+		}, nil
 	}, dbos.WithStepName("agent-budget-start"))
 	if err != nil {
 		return Generation{}, err
@@ -70,11 +103,14 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		{Role: "user", Content: agentUserPrompt(req, decision, trigger)},
 	}
 	budget := BudgetMetadata{
-		MaxRounds:      limits.MaxRounds,
-		MaxToolCalls:   limits.MaxToolCalls,
-		MaxTokens:      limits.MaxTokens,
-		TimeoutMillis:  limits.Timeout.Milliseconds(),
-		CostAccounting: "unknown_disabled",
+		MaxRounds:          limits.MaxRounds,
+		MaxToolCalls:       limits.MaxToolCalls,
+		MaxTokens:          limits.MaxTokens,
+		TimeoutMillis:      limits.Timeout.Milliseconds(),
+		CostAccounting:     "unknown_disabled",
+		InitialTool:        state.InitialTool,
+		ToolRouteProvider:  state.ToolRouteProvider,
+		ToolRouteRequestID: state.ToolRouteRequestID,
 	}
 	defer func() {
 		agentSpan.AgentResult(budget.RoundsUsed, budget.ToolCallsUsed, budget.TotalTokens, budget.StopReason)
@@ -142,10 +178,8 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		tools := definitions
 		toolChoice := any("auto")
 		toolsAvailable := round < limits.MaxRounds && budget.ToolCallsUsed < limits.MaxToolCalls
-		if toolsAvailable && round == 1 {
-			if requiredTool := initialToolName(req.Question); requiredTool != "" && allowedTools[requiredTool] {
-				toolChoice = forcedToolChoice(requiredTool)
-			}
+		if toolsAvailable && round == 1 && state.InitialTool != "" && allowedTools[state.InitialTool] {
+			toolChoice = forcedToolChoice(state.InitialTool)
 		}
 		outputLimit := 2048
 		if budget.OutputTruncations > 0 {

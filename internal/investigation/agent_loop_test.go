@@ -341,7 +341,9 @@ func TestAgentLoopForcesEvaluationToolOnFirstRound(t *testing.T) {
 	toolStep := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
 		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"matched_count":2,"count_complete":true}}`}), nil
 	}
-	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "How many nerv pods are running?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "count nerv pods"}, testAgentState(defaultTestBudget()), modelStep, toolStep)
+	state := testAgentState(defaultTestBudget())
+	state.InitialTool = "list_workloads"
+	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "How many nerv pods are running?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "count nerv pods"}, state, modelStep, toolStep)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -117,6 +117,9 @@ type BudgetMetadata struct {
 	QualityRejections  int      `json:"quality_rejections,omitempty"`
 	QualityProvider    string   `json:"quality_provider,omitempty"`
 	QualityRequestID   string   `json:"quality_request_id,omitempty"`
+	InitialTool        string   `json:"initial_tool,omitempty"`
+	ToolRouteProvider  string   `json:"tool_route_provider,omitempty"`
+	ToolRouteRequestID string   `json:"tool_route_request_id,omitempty"`
 	StopReason         string   `json:"stop_reason,omitempty"`
 }
 
@@ -331,22 +334,6 @@ func collectResourceReferences(value any, observed map[string]bool) {
 			}
 		}
 	}
-}
-
-func initialToolName(question string) string {
-	question = strings.ToLower(question)
-	resourceSubject := strings.Contains(question, "cpu") || strings.Contains(question, "memory") || strings.Contains(question, "resource")
-	resourceMeasurement := strings.Contains(question, "utilization") || strings.Contains(question, "usage") || strings.Contains(question, "using") || strings.Contains(question, "consume") || strings.Contains(question, "consumption") || strings.Contains(question, "overprovision") || strings.Contains(question, "underprovision") || strings.Contains(question, "bottleneck")
-	if resourceSubject && resourceMeasurement {
-		return "get_resource_utilization"
-	}
-	if strings.Contains(question, "cluster health") || strings.Contains(question, "health of the cluster") || strings.Contains(question, "cluster healthy") || strings.Contains(question, "problems are developing") || strings.Contains(question, "warning signs") {
-		return "get_cluster_health"
-	}
-	if (strings.Contains(question, "pod") || strings.Contains(question, "workload")) && (strings.Contains(question, "how many") || strings.Contains(question, "pending") || strings.Contains(question, "restart") || strings.Contains(question, "not ready") || strings.Contains(question, "not-ready") || strings.Contains(question, "failed")) {
-		return "list_workloads"
-	}
-	return ""
 }
 
 func forcedToolChoice(name string) any {
