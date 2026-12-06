@@ -301,6 +301,7 @@ type Dependencies struct {
 	Decision         DecisionEngine
 	QualityReviewer  QualityReviewer
 	ToolRouter       ToolRouter
+	QueryClassifier  QueryClassifier
 	Store            Store
 	Notifier         Notifier
 	AgentProvider    string
@@ -318,6 +319,7 @@ type Service struct {
 	decision         DecisionEngine
 	qualityReviewer  QualityReviewer
 	toolRouter       ToolRouter
+	queryClassifier  QueryClassifier
 	store            Store
 	notifier         Notifier
 	agentProvider    string
@@ -352,6 +354,12 @@ func NewService(deps Dependencies) (*Service, error) {
 	if admission.MaxConcurrent == 0 {
 		admission = AdmissionPolicy{MaxConcurrent: 2, LeaseTTL: 10 * time.Minute, AskPerMinute: 6, AlertPerMinute: 30, DetectorPerMinute: 30, DailyMaxTokens: 240000}
 	}
+	queryClassifier := deps.QueryClassifier
+	if queryClassifier == nil {
+		if agentLLM, ok := deps.LLM.(AgentLLM); ok {
+			queryClassifier = newLLMQueryClassifier(agentLLM)
+		}
+	}
 	s := &Service{
 		dbos:             deps.DBOS,
 		llm:              deps.LLM,
@@ -361,6 +369,7 @@ func NewService(deps Dependencies) (*Service, error) {
 		decision:         decision,
 		qualityReviewer:  deps.QualityReviewer,
 		toolRouter:       deps.ToolRouter,
+		queryClassifier:  queryClassifier,
 		store:            deps.Store,
 		notifier:         notifier,
 		agentProvider:    deps.AgentProvider,
@@ -603,15 +612,63 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 		return Finding{}, err
 	}
 
-	decision, err := dbos.RunAsStep(ctx, func(stepCtx context.Context) (Decision, error) {
-		return s.decision.Evaluate(stepCtx, req, evidence)
-	}, dbos.WithStepName("decision-gateway"), dbos.WithStepMaxRetries(2))
-	if err != nil {
-		return Finding{}, err
+	classification := QueryClassification{Intent: QueryIntentUnknown}
+	classificationAttempted := s.queryClassifier != nil && (req.Source == SourceHTTPAsk || req.Source == SourceCLI)
+	if classificationAttempted {
+		classification, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (QueryClassification, error) {
+			classified, classifyErr := s.queryClassifier.Classify(telemetry.WithSpan(stepCtx, agentCtx), req)
+			if classifyErr != nil {
+				return QueryClassification{Intent: QueryIntentUnknown, FailureReason: "classifier_error"}, nil
+			}
+			return classified, nil
+		}, dbos.WithStepName("classify-typed-query"), dbos.WithStepMaxRetries(2))
+		if err != nil {
+			return Finding{}, err
+		}
+	}
+	classification, call, classificationOutcome, useTypedQuery := prepareTypedQuery(req, classification, s.tools != nil, s.agentBudget.MaxEvidenceBytes)
+
+	decision := Decision{}
+	var generation Generation
+	executionMode := "agent"
+	if classificationAttempted && !useTypedQuery {
+		executionMode = "agent_fallback"
+	}
+	if useTypedQuery {
+		result, stepErr := dbos.RunAsStep(ctx, func(stepCtx context.Context) (ToolResult, error) {
+			toolCtx, cancel := context.WithTimeout(telemetry.WithSpan(stepCtx, agentCtx), s.agentBudget.ToolTimeout)
+			defer cancel()
+			return s.tools.Execute(toolCtx, call), nil
+		}, dbos.WithStepName("execute-typed-query"), dbos.WithStepMaxRetries(2))
+		if stepErr != nil {
+			return Finding{}, stepErr
+		}
+		generation = renderTypedQuery(classification, result)
+		generation.Budget.MaxTokens = s.agentBudget.MaxTokens
+		generation.Budget.TimeoutMillis = (s.agentBudget.ModelTimeout + s.agentBudget.ToolTimeout).Milliseconds()
+		generation.Budget.CostUSD, generation.Budget.CostAccounting = calculateCost(s.agentBudget, generation.Budget.InputTokens, generation.Budget.OutputTokens)
+		evidence = append(evidence, generation.Evidence...)
+		_, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
+			return "persisted", s.store.SaveEvidence(stepCtx, req.ID, evidence)
+		}, dbos.WithStepName("persist-typed-query-evidence"), dbos.WithStepMaxRetries(3))
+		if err != nil {
+			return Finding{}, err
+		}
+		decision = Decision{Action: "query", Reason: "recognized read-only typed query", Provider: classification.Provider, RequestID: classification.RequestID}
+		executionMode = "typed_query"
+	} else {
+		decision, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (Decision, error) {
+			return s.decision.Evaluate(stepCtx, req, evidence)
+		}, dbos.WithStepName("decision-gateway"), dbos.WithStepMaxRetries(2))
+		if err != nil {
+			return Finding{}, err
+		}
 	}
 
-	var generation Generation
-	if decision.Action == "suppress" {
+	if executionMode == "typed_query" {
+		// Deterministic typed result already rendered above.
+	} else if decision.Action == "suppress" {
+		executionMode = "suppressed"
 		generation = Generation{Answer: suppressionAnswer(decision), Confidence: "unknown", Provider: decision.Provider}
 	} else if agentLLM, ok := s.llm.(AgentLLM); ok {
 		generation, err = s.runAgentLoop(ctx, agentCtx, agentLLM, req, decision, evidence[0])
@@ -635,6 +692,12 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 		}
 	}
 
+	if generation.Budget.ExecutionMode == "" {
+		generation.Budget.ExecutionMode = executionMode
+	}
+	if classificationAttempted {
+		applyClassificationBudget(&generation.Budget, classification, classificationOutcome)
+	}
 	finding, err = dbos.RunAsStep(ctx, func(context.Context) (Finding, error) {
 		confidence := generation.Confidence
 		if confidence == "" {
