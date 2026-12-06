@@ -430,16 +430,80 @@ func classifyEvidenceFailure(err error) EvidenceOutcome {
 		return EvidenceTimeout
 	}
 	message := strings.ToLower(err.Error())
-	if strings.Contains(message, "forbidden") || strings.Contains(message, " 403") {
+	if hasHTTPStatus(message, 403) || strings.Contains(message, "forbidden") {
 		return EvidenceForbidden
 	}
 	if strings.Contains(message, "invalid") || strings.Contains(message, "required") || strings.Contains(message, "unsupported") {
 		return EvidenceInvalidArguments
 	}
-	if strings.Contains(message, "not found") || strings.Contains(message, " 404") || strings.Contains(message, "unavailable") {
+	if hasHTTPStatus(message, 404) || strings.Contains(message, "unavailable") {
 		return EvidenceUnavailable
 	}
 	return EvidenceExecutionError
+}
+
+func hasHTTPStatus(message string, status int) bool {
+	pattern := regexp.MustCompile(fmt.Sprintf(`\b(?:http(?: status)?|status(?: code)?)\s*[:=]?\s*%d\b`, status))
+	return pattern.MatchString(message)
+}
+
+func inferToolOutcome(result ToolResult) EvidenceOutcome {
+	if result.Error != "" {
+		return classifyEvidenceFailure(errors.New(result.Error))
+	}
+	var value any
+	if err := json.Unmarshal([]byte(result.Content), &value); err != nil {
+		return EvidenceExecutionError
+	}
+	if toolOutputFailed(value) {
+		return EvidenceExecutionError
+	}
+	if toolOutputPartial(value) {
+		return EvidencePartial
+	}
+	return EvidenceSuccess
+}
+
+func toolOutputFailed(value any) bool {
+	switch object := value.(type) {
+	case map[string]any:
+		if ok, exists := object["ok"].(bool); exists && !ok {
+			return true
+		}
+		for _, child := range object {
+			if toolOutputFailed(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range object {
+			if toolOutputFailed(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func toolOutputPartial(value any) bool {
+	switch object := value.(type) {
+	case map[string]any:
+		for key, child := range object {
+			if (key == "truncated" && child == true) || (key == "count_complete" && child == false) {
+				return true
+			}
+			if toolOutputPartial(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range object {
+			if toolOutputPartial(child) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func toolCallError(call ToolCall, message string) ToolResult {

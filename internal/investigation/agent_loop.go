@@ -452,14 +452,14 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 					batch = append(batch, pending{call: call, result: &result})
 					continue
 				}
-				if s.tools == nil {
-					result := ToolResult{CallID: call.ID, Name: call.Function.Name, Error: "Kubernetes tools unavailable", Content: `{"error":"Kubernetes tools unavailable"}`}
-					batch = append(batch, pending{call: call, result: &result})
-					continue
-				}
 				if !seenAttempts[call.Function.Name] {
 					seenAttempts[call.Function.Name] = true
 					attemptedTools = append(attemptedTools, call.Function.Name)
+				}
+				if s.tools == nil {
+					result := ToolResult{CallID: call.ID, Name: call.Function.Name, Error: "Kubernetes tools unavailable", Content: `{"ok":false,"error_class":"unavailable"}`, Outcome: EvidenceUnavailable, FailureStage: "execute", ErrorClass: "unavailable"}
+					batch = append(batch, pending{call: call, result: &result})
+					continue
 				}
 				toolCall := call
 				toolTimeout := min(limits.ToolTimeout, limits.Timeout-time.Since(startedAt))
@@ -491,15 +491,15 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				if result.Name == "" {
 					result.Name = item.call.Function.Name
 				}
-				if result.Outcome == "" {
-					if result.Error == "" {
-						result.Outcome = EvidenceSuccess
-					} else {
-						result.Outcome = classifyEvidenceFailure(fmt.Errorf("%s", result.Error))
-					}
+				inferredOutcome := inferToolOutcome(result)
+				if result.Outcome == "" || (result.Outcome == EvidenceSuccess && inferredOutcome != EvidenceSuccess) {
+					result.Outcome = inferredOutcome
 				}
 				remainingEvidence := limits.MaxEvidenceBytes - evidenceBytes
 				evidenceContent, usedBytes := boundedToolContent(result.Content, remainingEvidence)
+				if result.Outcome == EvidenceSuccess && evidenceContent != result.Content {
+					result.Outcome = EvidencePartial
+				}
 				messages = append(messages, AgentMessage{Role: "tool", ToolCallID: result.CallID, Name: result.Name, Content: evidenceContent})
 				if usedBytes > 0 {
 					evidenceBytes += usedBytes

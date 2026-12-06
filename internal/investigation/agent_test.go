@@ -84,10 +84,35 @@ func TestCapabilityGapFindingRequiresUnknownAndNoStateClaims(t *testing.T) {
 }
 
 func TestEvidenceFailureClassification(t *testing.T) {
-	cases := map[string]EvidenceOutcome{"forbidden by API": EvidenceForbidden, "resource not found": EvidenceUnavailable, "invalid namespace": EvidenceInvalidArguments, "upstream unavailable": EvidenceUnavailable, "transport broke": EvidenceExecutionError}
+	cases := map[string]EvidenceOutcome{
+		"forbidden by API":              EvidenceForbidden,
+		"HTTP status 404":               EvidenceUnavailable,
+		"user not found in local cache": EvidenceExecutionError,
+		"invalid namespace":             EvidenceInvalidArguments,
+		"upstream unavailable":          EvidenceUnavailable,
+		"transport broke":               EvidenceExecutionError,
+	}
 	for message, want := range cases {
 		if got := classifyEvidenceFailure(fmt.Errorf("%s", message)); got != want {
 			t.Errorf("classify(%q)=%q, want %q", message, got, want)
+		}
+	}
+}
+
+func TestInferToolOutcomeDetectsPartialAndFailurePayloads(t *testing.T) {
+	cases := []struct {
+		content string
+		want    EvidenceOutcome
+	}{
+		{`{"ok":true,"result":{"items":[],"count_complete":true}}`, EvidenceSuccess},
+		{`{"ok":true,"result":{"items":[{}],"truncated":true}}`, EvidencePartial},
+		{`{"ok":true,"result":{"count_complete":false}}`, EvidencePartial},
+		{`{"ok":false,"error_class":"unavailable"}`, EvidenceExecutionError},
+		{`malformed`, EvidenceExecutionError},
+	}
+	for _, tc := range cases {
+		if got := inferToolOutcome(ToolResult{Content: tc.content}); got != tc.want {
+			t.Errorf("inferToolOutcome(%s)=%q, want %q", tc.content, got, tc.want)
 		}
 	}
 }
