@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -171,16 +172,46 @@ func (c *Client) listWarningEvents(ctx context.Context, namespace string, limit 
 	return events, nil
 }
 
+const (
+	clusterHealthPageSize    int64 = 500
+	clusterHealthScanLimit         = 10000
+	clusterHealthDetailLimit       = 50
+)
+
+type healthSectionCoverage struct {
+	Outcome      string    `json:"outcome"`
+	Complete     bool      `json:"complete"`
+	Scope        string    `json:"scope"`
+	ObservedAt   time.Time `json:"observed_at"`
+	ScannedCount int       `json:"scanned_count"`
+	ErrorClass   string    `json:"error_class,omitempty"`
+	HTTPStatus   int       `json:"http_status,omitempty"`
+}
+
+type healthIssue struct {
+	Kind               string `json:"kind"`
+	Namespace          string `json:"namespace,omitempty"`
+	Name               string `json:"name"`
+	Reason             string `json:"reason"`
+	Message            string `json:"message,omitempty"`
+	Generation         *int64 `json:"generation,omitempty"`
+	ObservedGeneration *int64 `json:"observed_generation,omitempty"`
+	DesiredReplicas    *int32 `json:"desired_replicas,omitempty"`
+	ReadyReplicas      *int32 `json:"ready_replicas,omitempty"`
+	AvailableReplicas  *int32 `json:"available_replicas,omitempty"`
+}
+
 type clusterHealthCount struct {
-	Total     int `json:"total"`
-	Ready     int `json:"ready,omitempty"`
-	NotReady  int `json:"not_ready,omitempty"`
-	Pending   int `json:"pending,omitempty"`
-	Running   int `json:"running,omitempty"`
-	Succeeded int `json:"succeeded,omitempty"`
-	Failed    int `json:"failed,omitempty"`
-	Unknown   int `json:"unknown,omitempty"`
-	Restarts  int `json:"container_restarts,omitempty"`
+	Total       int `json:"total"`
+	Ready       int `json:"ready,omitempty"`
+	NotReady    int `json:"not_ready,omitempty"`
+	Pending     int `json:"pending,omitempty"`
+	Running     int `json:"running,omitempty"`
+	Succeeded   int `json:"succeeded,omitempty"`
+	Failed      int `json:"failed,omitempty"`
+	Terminating int `json:"terminating,omitempty"`
+	Unknown     int `json:"unknown,omitempty"`
+	Restarts    int `json:"container_restarts,omitempty"`
 }
 
 type workloadHealthCount struct {
@@ -189,150 +220,420 @@ type workloadHealthCount struct {
 	Degraded int `json:"degraded"`
 }
 
+type countHealthSection struct {
+	clusterHealthCount
+	Coverage         healthSectionCoverage `json:"coverage"`
+	Unhealthy        []healthIssue         `json:"unhealthy"`
+	UnhealthyCount   int                   `json:"unhealthy_count"`
+	DetailsReturned  int                   `json:"details_returned"`
+	DetailsTruncated bool                  `json:"details_truncated"`
+}
+
+type workloadHealthSection struct {
+	workloadHealthCount
+	Coverage         healthSectionCoverage `json:"coverage"`
+	Unhealthy        []healthIssue         `json:"unhealthy"`
+	UnhealthyCount   int                   `json:"unhealthy_count"`
+	DetailsReturned  int                   `json:"details_returned"`
+	DetailsTruncated bool                  `json:"details_truncated"`
+}
+
+type warningHealthSection struct {
+	Coverage      healthSectionCoverage `json:"coverage"`
+	MatchedCount  int                   `json:"matched_count"`
+	ReturnedCount int                   `json:"returned_count"`
+	Truncated     bool                  `json:"truncated"`
+	Items         []warningEventSummary `json:"items"`
+}
+
 type clusterHealthResult struct {
-	ObservedAt         time.Time                      `json:"observed_at"`
-	Complete           bool                           `json:"complete"`
-	APIServerReachable bool                           `json:"api_server_reachable"`
-	Nodes              clusterHealthCount             `json:"nodes"`
-	Pods               clusterHealthCount             `json:"pods"`
-	Workloads          map[string]workloadHealthCount `json:"workloads"`
-	WarningEvents      []warningEventSummary          `json:"warning_events"`
-	Limitations        []string                       `json:"limitations"`
+	ObservedAt         time.Time             `json:"observed_at"`
+	Complete           bool                  `json:"complete"`
+	APIServerReachable bool                  `json:"api_server_reachable"`
+	Nodes              countHealthSection    `json:"nodes"`
+	Pods               countHealthSection    `json:"pods"`
+	Deployments        workloadHealthSection `json:"deployments"`
+	StatefulSets       workloadHealthSection `json:"statefulsets"`
+	DaemonSets         workloadHealthSection `json:"daemonsets"`
+	WarningEvents      warningHealthSection  `json:"warning_events"`
+	Limitations        []string              `json:"limitations"`
+}
+
+func newHealthCoverage(observedAt time.Time, scope string) healthSectionCoverage {
+	return healthSectionCoverage{Outcome: "success", Complete: true, Scope: scope, ObservedAt: observedAt}
+}
+
+func failHealthCoverage(coverage *healthSectionCoverage, err error) {
+	outcome, _, class, status := classifyKubernetesToolError(err)
+	coverage.Complete = false
+	coverage.ErrorClass = class
+	coverage.HTTPStatus = status
+	if coverage.ScannedCount > 0 {
+		coverage.Outcome = "partial"
+	} else {
+		coverage.Outcome = string(outcome)
+	}
+}
+
+func healthCondition(conditions []corev1.PodCondition, conditionType corev1.PodConditionType) (bool, string, string) {
+	for _, condition := range conditions {
+		if condition.Type != conditionType {
+			continue
+		}
+		return condition.Status == corev1.ConditionTrue, condition.Reason, condition.Message
+	}
+	return false, "ConditionMissing", ""
+}
+
+func nodeReadyCondition(conditions []corev1.NodeCondition) (bool, string, string) {
+	for _, condition := range conditions {
+		if condition.Type != corev1.NodeReady {
+			continue
+		}
+		reason := condition.Reason
+		if reason == "" {
+			reason = "Ready" + string(condition.Status)
+		}
+		return condition.Status == corev1.ConditionTrue, reason, condition.Message
+	}
+	return false, "ReadyConditionMissing", ""
+}
+
+func podHealthReason(pod *corev1.Pod, conditionReason, conditionMessage string) (string, string) {
+	if pod.Status.Reason != "" {
+		return pod.Status.Reason, pod.Status.Message
+	}
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.State.Waiting != nil && status.State.Waiting.Reason != "" {
+			return status.State.Waiting.Reason, status.State.Waiting.Message
+		}
+		if status.State.Terminated != nil && status.State.Terminated.Reason != "" {
+			return status.State.Terminated.Reason, status.State.Terminated.Message
+		}
+	}
+	if conditionReason != "" {
+		return conditionReason, conditionMessage
+	}
+	return string(pod.Status.Phase), conditionMessage
+}
+
+func deploymentHealthReason(item *appsv1.Deployment) (string, string) {
+	if item.Status.ObservedGeneration < item.Generation {
+		return "StaleObservedGeneration", ""
+	}
+	for _, condition := range item.Status.Conditions {
+		if (condition.Type == appsv1.DeploymentReplicaFailure && condition.Status == corev1.ConditionTrue) ||
+			(condition.Type == appsv1.DeploymentAvailable && condition.Status == corev1.ConditionFalse) ||
+			(condition.Type == appsv1.DeploymentProgressing && condition.Status == corev1.ConditionFalse) {
+			return condition.Reason, condition.Message
+		}
+	}
+	return "ReplicasUnavailable", ""
+}
+
+func statefulSetHealthReason(item *appsv1.StatefulSet) (string, string) {
+	if item.Status.ObservedGeneration < item.Generation {
+		return "StaleObservedGeneration", ""
+	}
+	for _, condition := range item.Status.Conditions {
+		if condition.Status == corev1.ConditionFalse {
+			return condition.Reason, condition.Message
+		}
+	}
+	return "ReplicasNotReady", ""
+}
+
+func daemonSetHealthReason(item *appsv1.DaemonSet) (string, string) {
+	if item.Status.ObservedGeneration < item.Generation {
+		return "StaleObservedGeneration", ""
+	}
+	for _, condition := range item.Status.Conditions {
+		if condition.Status == corev1.ConditionFalse {
+			return condition.Reason, condition.Message
+		}
+	}
+	return "PodsNotReady", ""
+}
+
+func appendHealthIssue(items *[]healthIssue, total *int, issue healthIssue) {
+	(*total)++
+	if len(*items) < clusterHealthDetailLimit {
+		*items = append(*items, issue)
+	}
+}
+
+func finalizeCountSection(section *countHealthSection) {
+	section.DetailsReturned = len(section.Unhealthy)
+	section.DetailsTruncated = section.DetailsReturned < section.UnhealthyCount
+}
+
+func finalizeWorkloadSection(section *workloadHealthSection) {
+	section.DetailsReturned = len(section.Unhealthy)
+	section.DetailsTruncated = section.DetailsReturned < section.UnhealthyCount
 }
 
 func (c *Client) getClusterHealth(ctx context.Context, warningLimit int) (clusterHealthResult, error) {
-	const queryLimit int64 = 1000
+	observedAt := time.Now().UTC()
 	result := clusterHealthResult{
-		ObservedAt:         time.Now().UTC(),
-		Complete:           true,
-		APIServerReachable: true,
-		Workloads:          map[string]workloadHealthCount{},
-		WarningEvents:      []warningEventSummary{},
+		ObservedAt:    observedAt,
+		Complete:      true,
+		Nodes:         countHealthSection{Coverage: newHealthCoverage(observedAt, "cluster-wide"), Unhealthy: []healthIssue{}},
+		Pods:          countHealthSection{Coverage: newHealthCoverage(observedAt, "all namespaces"), Unhealthy: []healthIssue{}},
+		Deployments:   workloadHealthSection{Coverage: newHealthCoverage(observedAt, "all namespaces"), Unhealthy: []healthIssue{}},
+		StatefulSets:  workloadHealthSection{Coverage: newHealthCoverage(observedAt, "all namespaces"), Unhealthy: []healthIssue{}},
+		DaemonSets:    workloadHealthSection{Coverage: newHealthCoverage(observedAt, "all namespaces"), Unhealthy: []healthIssue{}},
+		WarningEvents: warningHealthSection{Coverage: newHealthCoverage(observedAt, "all namespaces"), Items: []warningEventSummary{}},
 		Limitations: []string{
-			"CPU and memory usage are not included in this health summary; use get_resource_utilization when the optional Metrics API is available.",
-			"Control-plane component health and cluster capacity are not directly assessed.",
+			"API responses establish Kubernetes object state and API access only; they do not establish control-plane health.",
+			"CPU, memory, utilization, and cluster capacity are not included; use get_resource_utilization for current Pod usage when the optional Metrics API is available.",
 		},
 	}
 
-	nodes, err := c.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{Limit: queryLimit})
-	if err != nil {
-		return clusterHealthResult{}, fmt.Errorf("list Nodes for cluster health: %w", err)
-	}
-	result.Complete = result.Complete && nodes.Continue == ""
-	result.Nodes.Total = len(nodes.Items)
-	for i := range nodes.Items {
-		ready := false
-		for _, condition := range nodes.Items[i].Status.Conditions {
-			if condition.Type == corev1.NodeReady && condition.Status == corev1.ConditionTrue {
-				ready = true
-				break
+	continueToken := ""
+	for result.Nodes.Coverage.ScannedCount < clusterHealthScanLimit {
+		list, err := c.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{Limit: clusterHealthPageSize, Continue: continueToken})
+		if err != nil {
+			failHealthCoverage(&result.Nodes.Coverage, err)
+			break
+		}
+		result.APIServerReachable = true
+		for i := range list.Items {
+			item := &list.Items[i]
+			result.Nodes.Total++
+			result.Nodes.Coverage.ScannedCount++
+			ready, reason, message := nodeReadyCondition(item.Status.Conditions)
+			if ready {
+				result.Nodes.Ready++
+			} else {
+				result.Nodes.NotReady++
+				appendHealthIssue(&result.Nodes.Unhealthy, &result.Nodes.UnhealthyCount, healthIssue{Kind: "Node", Name: item.Name, Reason: reason, Message: message})
 			}
 		}
-		if ready {
-			result.Nodes.Ready++
-		} else {
-			result.Nodes.NotReady++
+		continueToken = list.Continue
+		if continueToken == "" {
+			break
 		}
 	}
-
-	pods, err := c.client.CoreV1().Pods("").List(ctx, metav1.ListOptions{Limit: queryLimit})
-	if err != nil {
-		return clusterHealthResult{}, fmt.Errorf("list Pods for cluster health: %w", err)
+	if continueToken != "" {
+		result.Nodes.Coverage.Complete = false
+		result.Nodes.Coverage.Outcome = "partial"
 	}
-	result.Complete = result.Complete && pods.Continue == ""
-	result.Pods.Total = len(pods.Items)
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		ready := false
-		for _, condition := range pod.Status.Conditions {
-			if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
-				ready = true
-				break
+	finalizeCountSection(&result.Nodes)
+
+	continueToken = ""
+	for result.Pods.Coverage.ScannedCount < clusterHealthScanLimit {
+		list, err := c.client.CoreV1().Pods("").List(ctx, metav1.ListOptions{Limit: clusterHealthPageSize, Continue: continueToken})
+		if err != nil {
+			failHealthCoverage(&result.Pods.Coverage, err)
+			break
+		}
+		result.APIServerReachable = true
+		for i := range list.Items {
+			pod := &list.Items[i]
+			result.Pods.Total++
+			result.Pods.Coverage.ScannedCount++
+			for _, container := range pod.Status.ContainerStatuses {
+				result.Pods.Restarts += int(container.RestartCount)
+			}
+			if pod.DeletionTimestamp != nil {
+				result.Pods.Terminating++
+				continue
+			}
+			if pod.Status.Phase == corev1.PodSucceeded {
+				result.Pods.Succeeded++
+				continue
+			}
+			ready, reason, message := healthCondition(pod.Status.Conditions, corev1.PodReady)
+			if ready {
+				result.Pods.Ready++
+			} else {
+				result.Pods.NotReady++
+			}
+			switch pod.Status.Phase {
+			case corev1.PodPending:
+				result.Pods.Pending++
+			case corev1.PodRunning:
+				result.Pods.Running++
+			case corev1.PodFailed:
+				result.Pods.Failed++
+			default:
+				result.Pods.Unknown++
+			}
+			if !ready || pod.Status.Phase == corev1.PodPending || pod.Status.Phase == corev1.PodFailed {
+				reason, message = podHealthReason(pod, reason, message)
+				appendHealthIssue(&result.Pods.Unhealthy, &result.Pods.UnhealthyCount, healthIssue{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name, Reason: reason, Message: message})
 			}
 		}
-		if ready {
-			result.Pods.Ready++
-		} else {
-			result.Pods.NotReady++
-		}
-		switch pod.Status.Phase {
-		case corev1.PodPending:
-			result.Pods.Pending++
-		case corev1.PodRunning:
-			result.Pods.Running++
-		case corev1.PodSucceeded:
-			result.Pods.Succeeded++
-		case corev1.PodFailed:
-			result.Pods.Failed++
-		default:
-			result.Pods.Unknown++
-		}
-		for _, container := range pod.Status.ContainerStatuses {
-			result.Pods.Restarts += int(container.RestartCount)
+		continueToken = list.Continue
+		if continueToken == "" {
+			break
 		}
 	}
+	if continueToken != "" {
+		result.Pods.Coverage.Complete = false
+		result.Pods.Coverage.Outcome = "partial"
+	}
+	finalizeCountSection(&result.Pods)
 
-	deployments, err := c.client.AppsV1().Deployments("").List(ctx, metav1.ListOptions{Limit: queryLimit})
-	if err != nil {
-		return clusterHealthResult{}, fmt.Errorf("list Deployments for cluster health: %w", err)
-	}
-	result.Complete = result.Complete && deployments.Continue == ""
-	deploymentHealth := workloadHealthCount{Total: len(deployments.Items)}
-	for i := range deployments.Items {
-		desired := int32(1)
-		if deployments.Items[i].Spec.Replicas != nil {
-			desired = *deployments.Items[i].Spec.Replicas
+	continueToken = ""
+	for result.Deployments.Coverage.ScannedCount < clusterHealthScanLimit {
+		list, err := c.client.AppsV1().Deployments("").List(ctx, metav1.ListOptions{Limit: clusterHealthPageSize, Continue: continueToken})
+		if err != nil {
+			failHealthCoverage(&result.Deployments.Coverage, err)
+			break
 		}
-		if deployments.Items[i].Status.ObservedGeneration >= deployments.Items[i].Generation && deployments.Items[i].Status.AvailableReplicas >= desired {
-			deploymentHealth.Healthy++
-		} else {
-			deploymentHealth.Degraded++
+		result.APIServerReachable = true
+		for i := range list.Items {
+			item := &list.Items[i]
+			desired := int32(1)
+			if item.Spec.Replicas != nil {
+				desired = *item.Spec.Replicas
+			}
+			result.Deployments.Total++
+			result.Deployments.Coverage.ScannedCount++
+			healthy := item.Status.ObservedGeneration >= item.Generation && item.Status.ReadyReplicas >= desired && item.Status.AvailableReplicas >= desired
+			if healthy {
+				result.Deployments.Healthy++
+			} else {
+				result.Deployments.Degraded++
+				reason, message := deploymentHealthReason(item)
+				generation, observedGeneration := item.Generation, item.Status.ObservedGeneration
+				readyReplicas, availableReplicas := item.Status.ReadyReplicas, item.Status.AvailableReplicas
+				appendHealthIssue(&result.Deployments.Unhealthy, &result.Deployments.UnhealthyCount, healthIssue{Kind: "Deployment", Namespace: item.Namespace, Name: item.Name, Reason: reason, Message: message, Generation: &generation, ObservedGeneration: &observedGeneration, DesiredReplicas: &desired, ReadyReplicas: &readyReplicas, AvailableReplicas: &availableReplicas})
+			}
+		}
+		continueToken = list.Continue
+		if continueToken == "" {
+			break
 		}
 	}
-	result.Workloads["deployments"] = deploymentHealth
+	if continueToken != "" {
+		result.Deployments.Coverage.Complete = false
+		result.Deployments.Coverage.Outcome = "partial"
+	}
+	finalizeWorkloadSection(&result.Deployments)
 
-	statefulSets, err := c.client.AppsV1().StatefulSets("").List(ctx, metav1.ListOptions{Limit: queryLimit})
-	if err != nil {
-		return clusterHealthResult{}, fmt.Errorf("list StatefulSets for cluster health: %w", err)
-	}
-	result.Complete = result.Complete && statefulSets.Continue == ""
-	statefulSetHealth := workloadHealthCount{Total: len(statefulSets.Items)}
-	for i := range statefulSets.Items {
-		desired := int32(1)
-		if statefulSets.Items[i].Spec.Replicas != nil {
-			desired = *statefulSets.Items[i].Spec.Replicas
+	continueToken = ""
+	for result.StatefulSets.Coverage.ScannedCount < clusterHealthScanLimit {
+		list, err := c.client.AppsV1().StatefulSets("").List(ctx, metav1.ListOptions{Limit: clusterHealthPageSize, Continue: continueToken})
+		if err != nil {
+			failHealthCoverage(&result.StatefulSets.Coverage, err)
+			break
 		}
-		if statefulSets.Items[i].Status.ObservedGeneration >= statefulSets.Items[i].Generation && statefulSets.Items[i].Status.ReadyReplicas >= desired {
-			statefulSetHealth.Healthy++
-		} else {
-			statefulSetHealth.Degraded++
+		result.APIServerReachable = true
+		for i := range list.Items {
+			item := &list.Items[i]
+			desired := int32(1)
+			if item.Spec.Replicas != nil {
+				desired = *item.Spec.Replicas
+			}
+			result.StatefulSets.Total++
+			result.StatefulSets.Coverage.ScannedCount++
+			healthy := item.Status.ObservedGeneration >= item.Generation && item.Status.ReadyReplicas >= desired && item.Status.CurrentReplicas >= desired
+			if healthy {
+				result.StatefulSets.Healthy++
+			} else {
+				result.StatefulSets.Degraded++
+				reason, message := statefulSetHealthReason(item)
+				generation, observedGeneration := item.Generation, item.Status.ObservedGeneration
+				readyReplicas, currentReplicas := item.Status.ReadyReplicas, item.Status.CurrentReplicas
+				appendHealthIssue(&result.StatefulSets.Unhealthy, &result.StatefulSets.UnhealthyCount, healthIssue{Kind: "StatefulSet", Namespace: item.Namespace, Name: item.Name, Reason: reason, Message: message, Generation: &generation, ObservedGeneration: &observedGeneration, DesiredReplicas: &desired, ReadyReplicas: &readyReplicas, AvailableReplicas: &currentReplicas})
+			}
+		}
+		continueToken = list.Continue
+		if continueToken == "" {
+			break
 		}
 	}
-	result.Workloads["statefulsets"] = statefulSetHealth
+	if continueToken != "" {
+		result.StatefulSets.Coverage.Complete = false
+		result.StatefulSets.Coverage.Outcome = "partial"
+	}
+	finalizeWorkloadSection(&result.StatefulSets)
 
-	daemonSets, err := c.client.AppsV1().DaemonSets("").List(ctx, metav1.ListOptions{Limit: queryLimit})
-	if err != nil {
-		return clusterHealthResult{}, fmt.Errorf("list DaemonSets for cluster health: %w", err)
-	}
-	result.Complete = result.Complete && daemonSets.Continue == ""
-	daemonSetHealth := workloadHealthCount{Total: len(daemonSets.Items)}
-	for i := range daemonSets.Items {
-		item := &daemonSets.Items[i]
-		if item.Status.ObservedGeneration >= item.Generation && item.Status.NumberReady >= item.Status.DesiredNumberScheduled {
-			daemonSetHealth.Healthy++
-		} else {
-			daemonSetHealth.Degraded++
+	continueToken = ""
+	for result.DaemonSets.Coverage.ScannedCount < clusterHealthScanLimit {
+		list, err := c.client.AppsV1().DaemonSets("").List(ctx, metav1.ListOptions{Limit: clusterHealthPageSize, Continue: continueToken})
+		if err != nil {
+			failHealthCoverage(&result.DaemonSets.Coverage, err)
+			break
+		}
+		result.APIServerReachable = true
+		for i := range list.Items {
+			item := &list.Items[i]
+			desired := item.Status.DesiredNumberScheduled
+			result.DaemonSets.Total++
+			result.DaemonSets.Coverage.ScannedCount++
+			healthy := item.Status.ObservedGeneration >= item.Generation && item.Status.NumberReady >= desired && item.Status.NumberAvailable >= desired
+			if healthy {
+				result.DaemonSets.Healthy++
+			} else {
+				result.DaemonSets.Degraded++
+				reason, message := daemonSetHealthReason(item)
+				generation, observedGeneration := item.Generation, item.Status.ObservedGeneration
+				readyReplicas, availableReplicas := item.Status.NumberReady, item.Status.NumberAvailable
+				appendHealthIssue(&result.DaemonSets.Unhealthy, &result.DaemonSets.UnhealthyCount, healthIssue{Kind: "DaemonSet", Namespace: item.Namespace, Name: item.Name, Reason: reason, Message: message, Generation: &generation, ObservedGeneration: &observedGeneration, DesiredReplicas: &desired, ReadyReplicas: &readyReplicas, AvailableReplicas: &availableReplicas})
+			}
+		}
+		continueToken = list.Continue
+		if continueToken == "" {
+			break
 		}
 	}
-	result.Workloads["daemonsets"] = daemonSetHealth
+	if continueToken != "" {
+		result.DaemonSets.Coverage.Complete = false
+		result.DaemonSets.Coverage.Outcome = "partial"
+	}
+	finalizeWorkloadSection(&result.DaemonSets)
 
 	if warningLimit > 0 {
-		warnings, err := c.listWarningEvents(ctx, "", warningLimit)
-		if err != nil {
-			return clusterHealthResult{}, fmt.Errorf("list Warning events for cluster health: %w", err)
+		continueToken = ""
+		allWarnings := make([]warningEventSummary, 0, warningLimit)
+		for result.WarningEvents.Coverage.ScannedCount < clusterHealthScanLimit {
+			list, err := c.client.CoreV1().Events("").List(ctx, metav1.ListOptions{FieldSelector: "type=Warning", Limit: clusterHealthPageSize, Continue: continueToken})
+			if err != nil {
+				failHealthCoverage(&result.WarningEvents.Coverage, err)
+				break
+			}
+			result.APIServerReachable = true
+			for i := range list.Items {
+				event := &list.Items[i]
+				result.WarningEvents.Coverage.ScannedCount++
+				if event.Type != corev1.EventTypeWarning {
+					continue
+				}
+				last := event.LastTimestamp.Time
+				if last.IsZero() && !event.EventTime.IsZero() {
+					last = event.EventTime.Time
+				}
+				if last.IsZero() {
+					last = event.CreationTimestamp.Time
+				}
+				allWarnings = append(allWarnings, warningEventSummary{Namespace: event.Namespace, InvolvedKind: event.InvolvedObject.Kind, InvolvedName: event.InvolvedObject.Name, Reason: event.Reason, Message: event.Message, Count: event.Count, FirstTimestamp: event.FirstTimestamp.Time, LastTimestamp: last})
+			}
+			continueToken = list.Continue
+			if continueToken == "" {
+				break
+			}
 		}
-		result.WarningEvents = warnings
+		if continueToken != "" {
+			result.WarningEvents.Coverage.Complete = false
+			result.WarningEvents.Coverage.Outcome = "partial"
+		}
+		sort.Slice(allWarnings, func(i, j int) bool { return allWarnings[i].LastTimestamp.After(allWarnings[j].LastTimestamp) })
+		result.WarningEvents.MatchedCount = len(allWarnings)
+		if len(allWarnings) > warningLimit {
+			result.WarningEvents.Items = allWarnings[:warningLimit]
+			result.WarningEvents.Truncated = true
+		} else {
+			result.WarningEvents.Items = allWarnings
+		}
+		result.WarningEvents.ReturnedCount = len(result.WarningEvents.Items)
+	} else {
+		result.WarningEvents.Coverage.Scope = "disabled by warning_limit=0"
 	}
+
+	result.Complete = result.Nodes.Coverage.Complete && result.Pods.Coverage.Complete && result.Deployments.Coverage.Complete && result.StatefulSets.Coverage.Complete && result.DaemonSets.Coverage.Complete && result.WarningEvents.Coverage.Complete
 	return result, nil
 }
 

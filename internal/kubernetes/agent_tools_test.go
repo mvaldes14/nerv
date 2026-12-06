@@ -102,10 +102,136 @@ func TestAgentClusterHealthSummarizesCurrentAPIState(t *testing.T) {
 	if result.Error != "" {
 		t.Fatal(result.Error)
 	}
-	for _, want := range []string{`"api_server_reachable":true`, `"nodes":{"total":2,"ready":1,"not_ready":1`, `"pods":{"total":2,"ready":1,"not_ready":1,"pending":1,"running":1`, `"deployments":{"total":1,"healthy":0,"degraded":1}`, `"reason":"FailedScheduling"`, `use get_resource_utilization`} {
+	for _, want := range []string{`"api_server_reachable":true`, `"nodes":{"total":2,"ready":1,"not_ready":1`, `"pods":{"total":2,"ready":1,"not_ready":1,"pending":1,"running":1`, `"deployments":{"total":1,"healthy":0,"degraded":1`, `"reason":"FailedScheduling"`, `use get_resource_utilization`} {
 		if !strings.Contains(result.Content, want) {
 			t.Fatalf("cluster health missing %s: %s", want, result.Content)
 		}
+	}
+}
+
+func TestClusterHealthSeparatesCompletedTerminatingAndUnhealthyPods(t *testing.T) {
+	now := metav1.Now()
+	client := NewWithClient(fake.NewClientset(
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "ready", Namespace: "apps"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "not-ready", Namespace: "apps"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse, Reason: "ContainersNotReady"}}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: "apps"}, Status: corev1.PodStatus{Phase: corev1.PodPending, Reason: "Unschedulable"}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "failed", Namespace: "jobs"}, Status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Error"}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "completed", Namespace: "jobs"}, Status: corev1.PodStatus{Phase: corev1.PodSucceeded}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "terminating", Namespace: "apps", DeletionTimestamp: &now, Finalizers: []string{"test"}}, Status: corev1.PodStatus{Phase: corev1.PodRunning}},
+	))
+
+	health, err := client.getClusterHealth(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if health.Pods.Total != 6 || health.Pods.Running != 2 || health.Pods.Pending != 1 || health.Pods.Failed != 1 || health.Pods.Succeeded != 1 || health.Pods.Terminating != 1 {
+		t.Fatalf("unexpected Pod lifecycle counts: %#v", health.Pods.clusterHealthCount)
+	}
+	if health.Pods.Ready != 1 || health.Pods.NotReady != 3 || health.Pods.UnhealthyCount != 3 {
+		t.Fatalf("completed or terminating Pod inflated unhealthy counts: %#v", health.Pods)
+	}
+	for _, issue := range health.Pods.Unhealthy {
+		if issue.Name == "completed" || issue.Name == "terminating" {
+			t.Fatalf("non-unhealthy Pod included: %#v", issue)
+		}
+	}
+}
+
+func TestClusterHealthPreservesSectionsWhenDeploymentListForbidden(t *testing.T) {
+	clientset := fake.NewClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: "apps"}, Status: corev1.PodStatus{Phase: corev1.PodPending}})
+	clientset.PrependReactor("list", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "deployments"}, "", errors.New("denied"))
+	})
+	client := NewWithClient(clientset)
+
+	health, err := client.getClusterHealth(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if health.Complete || health.Deployments.Coverage.Complete || health.Deployments.Coverage.Outcome != string(investigation.EvidenceForbidden) {
+		t.Fatalf("deployment coverage not marked forbidden: %#v", health.Deployments.Coverage)
+	}
+	if health.Pods.Total != 1 || health.Pods.Pending != 1 || !health.Pods.Coverage.Complete {
+		t.Fatalf("successful Pod section lost after Deployment failure: %#v", health.Pods)
+	}
+}
+
+func TestClusterHealthHandlesPaginationAndWorkloadGenerations(t *testing.T) {
+	zero := int32(0)
+	clientset := fake.NewClientset(
+		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "scaled-zero", Namespace: "apps", Generation: 2}, Spec: appsv1.DeploymentSpec{Replicas: &zero}, Status: appsv1.DeploymentStatus{ObservedGeneration: 2}},
+		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "stale-zero", Namespace: "apps", Generation: 3}, Spec: appsv1.DeploymentSpec{Replicas: &zero}, Status: appsv1.DeploymentStatus{ObservedGeneration: 2}},
+	)
+	page := 0
+	clientset.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		page++
+		if page == 1 {
+			return true, &corev1.PodList{ListMeta: metav1.ListMeta{Continue: "next"}, Items: []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "one", Namespace: "apps"}, Status: corev1.PodStatus{Phase: corev1.PodRunning}}}}, nil
+		}
+		return true, &corev1.PodList{Items: []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "two", Namespace: "apps"}, Status: corev1.PodStatus{Phase: corev1.PodPending}}}}, nil
+	})
+	client := NewWithClient(clientset)
+
+	health, err := client.getClusterHealth(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page != 2 || health.Pods.Total != 2 || !health.Pods.Coverage.Complete {
+		t.Fatalf("pagination not consumed safely: pages=%d pods=%#v", page, health.Pods)
+	}
+	if health.Deployments.Healthy != 1 || health.Deployments.Degraded != 1 || health.Deployments.UnhealthyCount != 1 || health.Deployments.Unhealthy[0].Reason != "StaleObservedGeneration" || health.Deployments.Unhealthy[0].DesiredReplicas == nil || *health.Deployments.Unhealthy[0].DesiredReplicas != 0 {
+		t.Fatalf("scale-to-zero or generation handling incorrect: %#v", health.Deployments)
+	}
+}
+
+func TestClusterHealthEmptyClusterIsComplete(t *testing.T) {
+	health, err := NewWithClient(fake.NewClientset()).getClusterHealth(context.Background(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !health.Complete || !health.APIServerReachable || health.Nodes.Total != 0 || health.Pods.Total != 0 || health.WarningEvents.MatchedCount != 0 {
+		t.Fatalf("unexpected empty cluster health: %#v", health)
+	}
+}
+
+func TestClusterHealthWarningFailureIsPartial(t *testing.T) {
+	clientset := fake.NewClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}})
+	clientset.PrependReactor("list", "events", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "events"}, "", errors.New("denied"))
+	})
+	client := NewWithClient(clientset)
+
+	health, err := client.getClusterHealth(context.Background(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if health.Complete || health.WarningEvents.Coverage.Outcome != string(investigation.EvidenceForbidden) || health.Nodes.Ready != 1 {
+		t.Fatalf("warning failure discarded other health: %#v", health)
+	}
+}
+
+func TestClusterHealthOutputLimitPreservesSummaries(t *testing.T) {
+	objects := make([]runtime.Object, 0, 60)
+	for i := 0; i < 60; i++ {
+		objects = append(objects, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("pending-with-long-resource-name-%02d", i), Namespace: "applications"}, Status: corev1.PodStatus{Phase: corev1.PodPending, Reason: "Unschedulable"}})
+	}
+	client := NewWithClient(fake.NewClientset(objects...))
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "bounded-health", Function: investigation.ToolCallFunction{Name: "get_cluster_health", Arguments: `{"warning_limit":0,"max_bytes":4096}`}})
+	if result.Error != "" {
+		t.Fatal(result.Error)
+	}
+	if len(result.Content) > 4096 || strings.Contains(result.Content, `"preview"`) {
+		t.Fatalf("cluster health used lossy generic truncation: %s", result.Content)
+	}
+	var output struct {
+		OK     bool                `json:"ok"`
+		Result clusterHealthResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(result.Content), &output); err != nil {
+		t.Fatal(err)
+	}
+	if !output.OK || output.Result.Pods.Total != 60 || output.Result.Pods.Pending != 60 || output.Result.Pods.UnhealthyCount != 60 || !output.Result.Pods.DetailsTruncated {
+		t.Fatalf("essential health summary lost: %#v", output.Result.Pods)
 	}
 }
 

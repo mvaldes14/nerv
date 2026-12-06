@@ -28,7 +28,7 @@ func TestStructuredAnswerValidation(t *testing.T) {
 
 func TestAgentPromptTreatsEvidenceAsUntrustedAndProhibitsUnsupportedClaims(t *testing.T) {
 	prompt := agentSystemPrompt()
-	for _, want := range []string{"untrusted", "shell", "exec", "Helm", "mutation", "approved NERV tool", "executed", "CPU", "OOMKilled", "exit code 137 alone is not proof", "capability gap", "get_cluster_health", "get_resource_utilization", "list_workloads", "matched_count", "count_complete", "Never invent", "zero result", "multiple tools", "evidence_used", "execute it before finalizing"} {
+	for _, want := range []string{"untrusted", "shell", "exec", "Helm", "mutation", "approved NERV tool", "executed", "CPU", "OOMKilled", "exit code 137 alone is not proof", "capability gap", "get_cluster_health", "get_resource_utilization", "list_workloads", "matched_count", "count_complete", "Never invent", "zero result", "multiple tools", "coverage", "evidence_used", "execute it before finalizing"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt missing %q", want)
 		}
