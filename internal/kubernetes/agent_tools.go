@@ -41,7 +41,7 @@ func (c *Client) Definitions() []investigation.ToolDefinition {
 	maxBytesField := map[string]any{"type": "integer", "minimum": 256, "maximum": maxBytes}
 	utilizationMaxBytesField := map[string]any{"type": "integer", "minimum": 256, "maximum": min(maxBytes, maxResourceUtilizationBytes)}
 	return []investigation.ToolDefinition{
-		{Type: "function", Function: investigation.ToolFunction{Name: "get_cluster_health", Description: "Summarize current cluster-wide Kubernetes health from API state: node readiness, pod phases/readiness/restarts, workload replica readiness, and recent Warning events. Use for general cluster health questions. Does not provide live CPU, memory, control-plane component, or capacity metrics.", Strict: true, Parameters: objectSchema(map[string]any{
+		{Type: "function", Function: investigation.ToolFunction{Name: "get_cluster_health", Description: "Summarize current cluster-wide Kubernetes API state with independent coverage outcomes for nodes, Pods, Deployments, StatefulSets, DaemonSets, and Warning events. Includes complete counts plus bounded named unhealthy details, separates completed and terminating Pods, and preserves successful sections when another section is forbidden or unavailable. Check each section's coverage.complete before treating its counts as complete. Does not provide live CPU, memory, control-plane health, or capacity metrics.", Strict: true, Parameters: objectSchema(map[string]any{
 			"warning_limit": map[string]any{"type": "integer", "minimum": 0, "maximum": 50}, "max_bytes": maxBytesField,
 		}, "warning_limit", "max_bytes")}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_resource_utilization", Description: "Read current Pod CPU and memory usage from the optional Kubernetes Metrics API, join it with Pod requests and limits, aggregate by owning workload, and report individual Pod leaders separately for CPU and memory. Pod leaders are computed before workload output limits; check pod_leaders.complete before claiming a global maximum. Empty namespace searches all namespaces; name_contains matches Pod, workload, and label values. Use for potential overprovisioning, underprovisioning, and current resource bottleneck questions. Results are a point-in-time sample, not historical capacity analysis. If metrics.k8s.io is unavailable, report that capability gap.", Strict: true, Parameters: objectSchema(map[string]any{
@@ -187,7 +187,7 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		if err != nil {
 			return "", err
 		}
-		return encodeToolOutput(value, args.MaxBytes)
+		return encodeClusterHealthOutput(value, args.MaxBytes)
 	case "get_resource_utilization":
 		var args utilizationArgs
 		if err := decodeStrict(raw, &args); err != nil {
@@ -548,6 +548,71 @@ func (c *Client) errorOutput(err error) string {
 	outcome, stage, class, status := classifyKubernetesToolError(err)
 	data, _ := json.Marshal(map[string]any{"ok": false, "outcome": outcome, "failure_stage": stage, "error_class": class, "http_status": status})
 	return boundJSONBytes(data, min(c.maxToolBytes, 4096))
+}
+
+func encodeClusterHealthOutput(value clusterHealthResult, maxBytes int) (string, error) {
+	allNodes := value.Nodes.Unhealthy
+	allPods := value.Pods.Unhealthy
+	allDeployments := value.Deployments.Unhealthy
+	allStatefulSets := value.StatefulSets.Unhealthy
+	allDaemonSets := value.DaemonSets.Unhealthy
+	allWarnings := value.WarningEvents.Items
+	totalDetails := len(allNodes) + len(allPods) + len(allDeployments) + len(allStatefulSets) + len(allDaemonSets) + len(allWarnings)
+
+	candidateFor := func(detailLimit int) clusterHealthResult {
+		candidate := value
+		remaining := detailLimit
+		take := func(length int) int {
+			count := min(remaining, length)
+			remaining -= count
+			return count
+		}
+		n := take(len(allNodes))
+		candidate.Nodes.Unhealthy = allNodes[:n]
+		candidate.Nodes.DetailsReturned = n
+		candidate.Nodes.DetailsTruncated = n < value.Nodes.UnhealthyCount
+		n = take(len(allPods))
+		candidate.Pods.Unhealthy = allPods[:n]
+		candidate.Pods.DetailsReturned = n
+		candidate.Pods.DetailsTruncated = n < value.Pods.UnhealthyCount
+		n = take(len(allDeployments))
+		candidate.Deployments.Unhealthy = allDeployments[:n]
+		candidate.Deployments.DetailsReturned = n
+		candidate.Deployments.DetailsTruncated = n < value.Deployments.UnhealthyCount
+		n = take(len(allStatefulSets))
+		candidate.StatefulSets.Unhealthy = allStatefulSets[:n]
+		candidate.StatefulSets.DetailsReturned = n
+		candidate.StatefulSets.DetailsTruncated = n < value.StatefulSets.UnhealthyCount
+		n = take(len(allDaemonSets))
+		candidate.DaemonSets.Unhealthy = allDaemonSets[:n]
+		candidate.DaemonSets.DetailsReturned = n
+		candidate.DaemonSets.DetailsTruncated = n < value.DaemonSets.UnhealthyCount
+		n = take(len(allWarnings))
+		candidate.WarningEvents.Items = allWarnings[:n]
+		candidate.WarningEvents.ReturnedCount = n
+		candidate.WarningEvents.Truncated = value.WarningEvents.Truncated || n < len(allWarnings)
+		return candidate
+	}
+
+	low, high := 0, totalDetails
+	var best []byte
+	for low <= high {
+		middle := low + (high-low)/2
+		data, err := json.Marshal(map[string]any{"ok": true, "result": candidateFor(middle)})
+		if err != nil {
+			return "", err
+		}
+		if len(data) <= maxBytes {
+			best = data
+			low = middle + 1
+		} else {
+			high = middle - 1
+		}
+	}
+	if len(best) == 0 {
+		return "", fmt.Errorf("max_bytes too small for cluster health metadata")
+	}
+	return string(best), nil
 }
 
 func encodeWorkloadOutput(value workloadListResult, maxBytes int) (string, error) {
