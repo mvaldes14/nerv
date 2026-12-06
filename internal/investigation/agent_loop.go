@@ -2,6 +2,7 @@ package investigation
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -95,6 +96,16 @@ func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, c
 	return s.runAgentLoopWithSteps(workflowSpan, req, decision, trigger, state, modelStep, toolStep, reviewStep)
 }
 
+func estimateRequestTokens(request AgentRequest) int {
+	encoded, err := json.Marshal(request)
+	if err != nil {
+		return int(^uint(0) >> 1)
+	}
+	// JSON byte count is a conservative, provider-independent approximation.
+	// Include per-message framing overhead; actual usage remains authoritative.
+	return (len(encoded)+2)/3 + len(request.Messages)*4 + 32
+}
+
 func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Request, decision Decision, trigger Evidence, state agentLoopStart, modelStep agentModelStep, toolStep agentToolStep, reviewSteps ...agentReviewStep) (generation Generation, loopErr error) {
 	startedAt, limits, definitions := state.StartedAt, state.Budget, state.Definitions
 	agentCtx, agentSpan := telemetry.StartAgent(workflowSpan, s.agentProvider, s.agentModel, limits.MaxRounds, limits.MaxToolCalls, limits.MaxTokens)
@@ -134,7 +145,6 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 	}
 	requireExecutedEvidence := len(definitions) > 0 && decision.Action != "suppress"
 	lastProvider, lastModel := s.agentProvider, s.agentModel
-	lastInputTokens := 0
 	lastRejectedCandidate := ""
 	lastRejectedToolCount := -1
 	needsEvidence := false
@@ -150,11 +160,17 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		}
 		cost, accounting := calculateCost(limits, budget.InputTokens, budget.OutputTokens)
 		budget.CostUSD, budget.CostAccounting = cost, accounting
+		answer := fmt.Sprintf("Investigation stopped before a complete finding was produced (%s). Evidence collected before the stop remains available below.", reason)
+		action := "Review executed evidence and narrow the question or increase the relevant bounded budget after operator approval."
+		if strings.HasPrefix(reason, "token_limit") {
+			answer = fmt.Sprintf("Investigation exhausted token budget (%d/%d tokens) before producing a complete finding. Evidence collected before the stop remains available below.", budget.TotalTokens, limits.MaxTokens)
+			action = "Review retained evidence. Narrow question or increase bounded token budget after operator approval."
+		}
 		return Generation{
-			Answer:            fmt.Sprintf("Investigation stopped before a complete finding was produced (%s). Evidence collected before the stop remains available below.", reason),
+			Answer:            answer,
 			Confidence:        "unknown",
 			Uncertainty:       []string{"Agent did not reach a complete grounded structured finding before execution stopped."},
-			RecommendedAction: "Review executed evidence and narrow the question or increase the relevant bounded budget after operator approval.",
+			RecommendedAction: action,
 			ToolsUsed:         toolsUsed,
 			Evidence:          evidence,
 			Provider:          lastProvider,
@@ -183,10 +199,6 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			return stop("time_limit"), nil
 		}
 		remainingTokens := limits.MaxTokens - budget.TotalTokens
-		maxOutputTokens := remainingTokens - lastInputTokens
-		if maxOutputTokens <= 0 {
-			return stop("token_limit"), nil
-		}
 		tools := definitions
 		toolChoice := any("auto")
 		toolsAvailable := round < limits.MaxRounds && budget.ToolCallsUsed < limits.MaxToolCalls
@@ -209,20 +221,38 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			outputLimit = 4096
 			messages = append(messages, AgentMessage{Role: "user", Content: "Tool execution is finished. Return the required complete structured finding now using only collected evidence. Cite only successful tools or trigger evidence, state capability gaps and uncertainty explicitly, and do not request more tools."})
 		}
-		response, err := modelStep(agentCtx, round, callTimeout, AgentRequest{
-			Messages:        messages,
-			Tools:           tools,
-			ToolChoice:      toolChoice,
-			ResponseFormat:  finalResponseFormat(),
-			MaxOutputTokens: min(maxOutputTokens, outputLimit),
-		})
+		request := AgentRequest{Messages: messages, Tools: tools, ToolChoice: toolChoice, ResponseFormat: finalResponseFormat()}
+		inputEstimate := estimateRequestTokens(request)
+		const synthesisReserve = 1024
+		if toolsAvailable && remainingTokens <= inputEstimate+synthesisReserve {
+			// Stop gathering evidence while enough budget remains for a final finding.
+			if needsEvidence {
+				return stop("token_limit_evidence_required"), nil
+			}
+			toolsAvailable = false
+			tools = nil
+			toolChoice = "none"
+			outputLimit = 4096
+			messages = append(messages, AgentMessage{Role: "user", Content: "Tool execution is finished due to token budget. Return the required complete structured finding now using only collected evidence. Cite only successful tools or trigger evidence, state capability gaps and uncertainty explicitly, and do not request more tools."})
+			request = AgentRequest{Messages: messages, Tools: nil, ToolChoice: "none", ResponseFormat: finalResponseFormat()}
+			inputEstimate = estimateRequestTokens(request)
+		}
+		outputBudget := remainingTokens - inputEstimate
+		if toolsAvailable {
+			outputBudget -= synthesisReserve
+		}
+		maxOutputTokens := min(outputBudget, outputLimit)
+		if maxOutputTokens <= 0 {
+			return stop("token_limit"), nil
+		}
+		request.MaxOutputTokens = maxOutputTokens
+		response, err := modelStep(agentCtx, round, callTimeout, request)
 		if err != nil {
 			return stop("model_error"), nil
 		}
 		budget.RoundsUsed = round
 		budget.InputTokens += response.Usage.InputTokens
 		budget.OutputTokens += response.Usage.OutputTokens
-		lastInputTokens = response.Usage.InputTokens
 		budget.ModelAttempts += max(response.Attempts, 1)
 		budget.FallbackUsed = budget.FallbackUsed || response.FallbackUsed
 		budget.ModelFinishReason = response.FinishReason
