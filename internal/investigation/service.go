@@ -626,7 +626,7 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 			return Finding{}, err
 		}
 	}
-	classification, call, classificationOutcome, useTypedQuery := prepareTypedQuery(req, classification, s.tools != nil, s.agentBudget.MaxEvidenceBytes)
+	classification, _, classificationOutcome, useTypedQuery := prepareTypedQuery(req, classification, s.tools != nil, s.agentBudget.MaxEvidenceBytes)
 
 	decision := Decision{}
 	var generation Generation
@@ -635,15 +635,18 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 		executionMode = "agent_fallback"
 	}
 	if useTypedQuery {
-		result, stepErr := dbos.RunAsStep(ctx, func(stepCtx context.Context) (ToolResult, error) {
+		generation, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (Generation, error) {
 			toolCtx, cancel := context.WithTimeout(telemetry.WithSpan(stepCtx, agentCtx), s.agentBudget.ToolTimeout)
 			defer cancel()
-			return s.tools.Execute(toolCtx, call), nil
+			_, typedGeneration, _, executed := ExecuteTypedQuery(toolCtx, req, classification, s.tools, s.agentBudget.MaxEvidenceBytes)
+			if !executed {
+				return Generation{}, fmt.Errorf("prepared typed query could not be executed")
+			}
+			return typedGeneration, nil
 		}, dbos.WithStepName("execute-typed-query"), dbos.WithStepMaxRetries(2))
-		if stepErr != nil {
-			return Finding{}, stepErr
+		if err != nil {
+			return Finding{}, err
 		}
-		generation = renderTypedQuery(classification, result)
 		generation.Budget.MaxTokens = s.agentBudget.MaxTokens
 		generation.Budget.TimeoutMillis = (s.agentBudget.ModelTimeout + s.agentBudget.ToolTimeout).Milliseconds()
 		generation.Budget.CostUSD, generation.Budget.CostAccounting = calculateCost(s.agentBudget, generation.Budget.InputTokens, generation.Budget.OutputTokens)

@@ -31,6 +31,8 @@ type Scenario struct {
 	Question           string         `json:"question"`
 	Paraphrases        []string       `json:"paraphrases"`
 	Tool               string         `json:"tool"`
+	TypedIntent        string         `json:"typed_intent"`
+	TypedResource      string         `json:"typed_resource"`
 	Unsupported        bool           `json:"unsupported"`
 	Ambiguous          bool           `json:"ambiguous"`
 	MetricsUnavailable bool           `json:"metrics_unavailable"`

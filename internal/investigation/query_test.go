@@ -12,6 +12,21 @@ type recordingQueryLLM struct {
 	response AgentResponse
 }
 
+type recordingTypedQueryTools struct {
+	result ToolResult
+	calls  []ToolCall
+}
+
+func (t *recordingTypedQueryTools) Definitions() []ToolDefinition { return nil }
+func (t *recordingTypedQueryTools) Execute(_ context.Context, call ToolCall) ToolResult {
+	t.calls = append(t.calls, call)
+	result := t.result
+	if result.Name == "" {
+		result.Name = call.Function.Name
+	}
+	return result
+}
+
 func (l *recordingQueryLLM) Complete(_ context.Context, request AgentRequest) (AgentResponse, error) {
 	l.requests = append(l.requests, request)
 	return l.response, nil
@@ -147,6 +162,77 @@ func TestTypedQueryNeverTurnsIncompleteEvidenceIntoZeroOrHealthy(t *testing.T) {
 	forbidden := renderTypedQuery(podClassification, ToolResult{Name: "list_workloads", Content: `{"ok":false}`, Outcome: EvidenceForbidden})
 	if forbidden.Budget.Outcome != "inconclusive" || strings.Contains(forbidden.Answer, "0") || !strings.Contains(forbidden.Answer, "forbidden") {
 		t.Fatalf("forbidden evidence rendered incorrectly: %+v", forbidden)
+	}
+}
+
+func TestPodResourceLeadersExactQuestionUsesTypedSingleToolPath(t *testing.T) {
+	llm := &recordingQueryLLM{response: AgentResponse{
+		Message:  AgentMessage{Content: `{"intent":"pod_resource_leaders","arguments":{"namespace":"","name_contains":"","label_selector":"","pod_state":"","resource":"","workload_kind":"","flux_kind":""},"recognized":true,"ambiguous":false}`},
+		Provider: "agentgateway", Model: "test-model", Usage: TokenUsage{InputTokens: 12, OutputTokens: 8, TotalTokens: 20}, Attempts: 1,
+	}}
+	req := Request{Question: "Whats the pod that is using the most resources?", Source: SourceHTTPAsk}
+	classification, err := newLLMQueryClassifier(llm).Classify(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := &recordingTypedQueryTools{result: ToolResult{Outcome: EvidenceSuccess, Content: `{"ok":true,"result":{"metrics_available":true,"state":"data","truncated":true,"pod_leaders":{"cpu":{"namespace":"apps","name":"atlas-api-0","cpu_millicores":{"usage":250},"memory_bytes":{"usage":134217728}},"memory":{"namespace":"apps","name":"atlas-api-0","cpu_millicores":{"usage":250},"memory_bytes":{"usage":134217728}},"complete":false,"measured_pods":3,"cpu_ties":1,"memory_ties":1},"workloads":[]}}`}}
+	_, generation, outcome, ok := ExecuteTypedQuery(context.Background(), req, classification, tools, 4096)
+	if !ok || outcome != "recognized" {
+		t.Fatalf("typed query not executed: ok=%v outcome=%s", ok, outcome)
+	}
+	if len(llm.requests) != 1 || len(tools.calls) != 1 || tools.calls[0].Function.Name != "get_resource_utilization" {
+		t.Fatalf("calls: classifier=%d tools=%+v", len(llm.requests), tools.calls)
+	}
+	if !strings.Contains(generation.Answer, "Observed CPU leader: 'apps/atlas-api-0' at 250 millicores") || !strings.Contains(generation.Answer, "Observed Memory leader: 'apps/atlas-api-0' at 134217728 bytes (128 MiB)") || !strings.Contains(generation.Answer, "not guaranteed global maxima") {
+		t.Fatalf("unexpected answer: %s", generation.Answer)
+	}
+	if generation.Budget.ClassificationCalls != 1 || generation.Budget.ToolCallsUsed != 1 || generation.Budget.RoundsUsed != 0 || generation.Budget.QualityReviews != 0 || generation.Budget.ExecutionMode != "typed_query" || generation.Budget.QueryIntent != QueryIntentPodResourceLeaders {
+		t.Fatalf("unexpected typed budget: %+v", generation.Budget)
+	}
+}
+
+func TestPodResourceLeaderRenderingCompletePartialEmptyAndUnavailable(t *testing.T) {
+	base := QueryClassification{Intent: QueryIntentPodResourceLeaders, Recognized: true}
+	complete := `{"ok":true,"result":{"metrics_available":true,"state":"data","pod_leaders":{"cpu":{"namespace":"apps","name":"cpu-pod","cpu_millicores":{"usage":900},"memory_bytes":{"usage":1048576}},"memory":{"namespace":"apps","name":"memory-pod","cpu_millicores":{"usage":100},"memory_bytes":{"usage":536870912}},"complete":true,"measured_pods":2,"cpu_ties":1,"memory_ties":1}}}`
+
+	cpuOnly := base
+	cpuOnly.Arguments.Resource = "cpu"
+	generation := renderTypedQuery(cpuOnly, ToolResult{Name: "get_resource_utilization", Content: complete, Outcome: EvidenceSuccess})
+	if generation.Budget.StopReason != "" || !strings.Contains(generation.Answer, "CPU leader: 'apps/cpu-pod' at 900 millicores") || strings.Contains(generation.Answer, "Memory leader") {
+		t.Fatalf("complete CPU rendering failed: %+v", generation)
+	}
+
+	memoryOnly := base
+	memoryOnly.Arguments.Resource = "memory"
+	generation = renderTypedQuery(memoryOnly, ToolResult{Name: "get_resource_utilization", Content: complete, Outcome: EvidenceSuccess})
+	if !strings.Contains(generation.Answer, "Memory leader: 'apps/memory-pod' at 536870912 bytes (512 MiB)") || strings.Contains(generation.Answer, "CPU leader") {
+		t.Fatalf("complete memory rendering failed: %+v", generation)
+	}
+
+	partial := strings.Replace(complete, `"complete":true`, `"complete":false`, 1)
+	generation = renderTypedQuery(base, ToolResult{Name: "get_resource_utilization", Content: partial, Outcome: EvidenceSuccess})
+	if generation.Confidence != "medium" || generation.Budget.Outcome != "answered" || !strings.Contains(generation.Answer, "Observed CPU leader") || !strings.Contains(generation.Answer, "observed leaders, not guaranteed global maxima") {
+		t.Fatalf("partial rendering failed: %+v", generation)
+	}
+
+	empty := `{"ok":true,"result":{"metrics_available":true,"state":"empty","empty_reason":"no_pod_metrics","pod_leaders":{"complete":false,"measured_pods":0}}}`
+	generation = renderTypedQuery(base, ToolResult{Name: "get_resource_utilization", Content: empty, Outcome: EvidenceSuccess})
+	if generation.Budget.StopReason != "typed_query_empty_metrics" || !strings.Contains(generation.Answer, "no Pod usage samples") {
+		t.Fatalf("empty metrics rendering failed: %+v", generation)
+	}
+
+	generation = renderTypedQuery(base, ToolResult{Name: "get_resource_utilization", Content: `{"ok":false,"error_class":"unavailable"}`, Outcome: EvidenceUnavailable})
+	if generation.Budget.StopReason != "typed_query_unavailable" || !strings.Contains(generation.Answer, "Kubernetes Metrics API is unavailable") {
+		t.Fatalf("unavailable metrics rendering failed: %+v", generation)
+	}
+}
+
+func TestPodResourceLeaderWithoutSpecificResourceDoesNotFallBack(t *testing.T) {
+	req := Request{Source: SourceHTTPAsk, Question: "Which pod uses the most resources?"}
+	classification := QueryClassification{Intent: QueryIntentPodResourceLeaders, Recognized: true}
+	normalized, call, outcome, ok := prepareTypedQuery(req, classification, true, 8192)
+	if !ok || outcome != "recognized" || normalized.Arguments.Resource != "" || call.Function.Name != "get_resource_utilization" {
+		t.Fatalf("general resource query fell back: normalized=%+v call=%+v outcome=%s ok=%v", normalized, call, outcome, ok)
 	}
 }
 
