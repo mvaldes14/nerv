@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -24,15 +25,33 @@ type agentModelStep func(context.Context, int, time.Duration, AgentRequest) (Age
 type agentToolStep func(context.Context, int, time.Duration, ToolCall) (<-chan dbos.StepOutcome[ToolResult], error)
 type agentReviewStep func(context.Context, int, QualityCandidate) (QualityReview, error)
 
+var resourceUsageIntent = regexp.MustCompile(`\b(cpu|memory|ram|utili[sz]ation|overprovision[a-z]*|underprovision[a-z]*)\b|\b(resource|resources)\b.*\b(usage|using|consum[a-z]*|most|least|top|highest|largest)\b|\b(most|least|top|highest|largest)\b.*\b(resource|resources)\b`)
+
+func requiredInvestigationTool(question string, definitions []ToolDefinition) string {
+	if !resourceUsageIntent.MatchString(strings.ToLower(question)) {
+		return ""
+	}
+	for _, definition := range definitions {
+		if definition.Function.Name == "get_resource_utilization" {
+			return "get_resource_utilization"
+		}
+	}
+	return ""
+}
+
 func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, client AgentLLM, req Request, decision Decision, trigger Evidence) (Generation, error) {
 	configuredDefinitions := []ToolDefinition(nil)
 	if s.tools != nil {
 		configuredDefinitions = s.tools.Definitions()
 	}
-	initialTool := ""
+	initialTool := requiredInvestigationTool(req.Question, configuredDefinitions)
 	toolRouteProvider := ""
 	toolRouteRequestID := ""
-	if s.toolRouter != nil && len(configuredDefinitions) > 0 {
+	if initialTool != "" {
+		// Resource questions need live Metrics API data; don't let a semantic
+		// router force a workload-inventory tool that cannot answer them.
+		toolRouteProvider = "nerv.local"
+	} else if s.toolRouter != nil && len(configuredDefinitions) > 0 {
 		availableTools := make([]string, 0, len(configuredDefinitions))
 		available := make(map[string]bool, len(configuredDefinitions))
 		for _, definition := range configuredDefinitions {
@@ -152,6 +171,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 	lastRejectedCandidate := ""
 	lastRejectedToolCount := -1
 	needsEvidence := false
+	evidenceTool := requiredInvestigationTool(req.Question, definitions)
 
 	stop := func(reason string) Generation {
 		budget.StopReason = reason
@@ -211,6 +231,9 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		}
 		if needsEvidence {
 			toolChoice = "required"
+			if evidenceTool != "" {
+				toolChoice = forcedToolChoice(evidenceTool)
+			}
 		}
 		if toolsAvailable && round == 1 && state.InitialTool != "" && allowedTools[state.InitialTool] {
 			toolChoice = forcedToolChoice(state.InitialTool)
@@ -375,6 +398,18 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			return stop("token_limit"), nil
 		}
 		calls := response.Message.ToolCalls
+		if needsEvidence && evidenceTool != "" {
+			requiredCalled := false
+			for _, call := range calls {
+				if call.Function.Name == evidenceTool {
+					requiredCalled = true
+					break
+				}
+			}
+			if !requiredCalled {
+				return stop("required_tool_not_called"), nil
+			}
+		}
 		if len(calls) > 0 && !toolsAvailable {
 			return stop("tool_call_after_tools_disabled"), nil
 		}
@@ -452,7 +487,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 					evidenceBytes += usedBytes
 					evidence = append(evidence, Evidence{Source: "tool." + result.Name, Summary: evidenceContent})
 				}
-				if result.Error == "" && usedBytes > 0 && evidenceContent == result.Content {
+				if result.Error == "" && usedBytes > 0 && evidenceContent == result.Content && (!needsEvidence || evidenceTool == "" || result.Name == evidenceTool) {
 					needsEvidence = false
 					if !seenTools[result.Name] {
 						seenTools[result.Name] = true

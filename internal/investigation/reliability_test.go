@@ -10,6 +10,31 @@ import (
 	"github.com/dbos-inc/dbos-transact-golang/dbos"
 )
 
+func TestResourceUsageQuestionSelectsMetricsToolDeterministically(t *testing.T) {
+	definitions := []ToolDefinition{
+		{Function: ToolFunction{Name: "list_workloads"}},
+		{Function: ToolFunction{Name: "get_resource_utilization"}},
+	}
+	for _, question := range []string{
+		"Whats the pod that is using the most resources?",
+		"Which deployment has highest CPU utilization?",
+		"Show memory usage by workload",
+		"Find overprovisioned workloads",
+	} {
+		if got := requiredInvestigationTool(question, definitions); got != "get_resource_utilization" {
+			t.Errorf("requiredInvestigationTool(%q) = %q", question, got)
+		}
+	}
+	for _, question := range []string{"Which Pods are restarting?", "What resource is failing?"} {
+		if got := requiredInvestigationTool(question, definitions); got != "" {
+			t.Errorf("requiredInvestigationTool(%q) = %q, want no forced tool", question, got)
+		}
+	}
+	if got := requiredInvestigationTool("Which pod uses most resources?", definitions[:1]); got != "" {
+		t.Fatalf("selected unavailable metrics tool %q", got)
+	}
+}
+
 func TestResourceQuestionRecoversAfterWrongFirstTool(t *testing.T) {
 	for _, ignoreEvidenceRequest := range []bool{false, true} {
 		t.Run(map[bool]string{false: "recovers", true: "paraphrase_is_not_progress"}[ignoreEvidenceRequest], func(t *testing.T) {
@@ -25,8 +50,10 @@ func TestResourceQuestionRecoversAfterWrongFirstTool(t *testing.T) {
 				case 2:
 					message.Content = partial
 				case 3:
-					if req.ToolChoice != "required" {
-						t.Fatalf("tool choice=%v; need required", req.ToolChoice)
+					choice, ok := req.ToolChoice.(map[string]any)
+					function, functionOK := choice["function"].(map[string]any)
+					if !ok || !functionOK || function["name"] != "get_resource_utilization" {
+						t.Fatalf("tool choice=%v; require get_resource_utilization", req.ToolChoice)
 					}
 					if ignoreEvidenceRequest {
 						message.Content = strings.Replace(partial, "contains", "has", 1)
@@ -69,6 +96,45 @@ func TestResourceQuestionRecoversAfterWrongFirstTool(t *testing.T) {
 }
 
 // Exercise complete loop transitions, not just parser acceptance.
+func TestResourceUsageRetryRejectsUnrelatedTool(t *testing.T) {
+	service := &Service{tools: markerToolExecutor{}}
+	state := testAgentState(defaultTestBudget())
+	state.Definitions = append(state.Definitions, ToolDefinition{Type: "function", Function: ToolFunction{Name: "get_resource_utilization", Description: "Current CPU and memory metrics"}})
+	toolExecutions := 0
+	model := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
+		switch round {
+		case 1:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "list", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		case 2:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Workload count is unknown; usage was not measured.","confidence":"unknown","uncertainty":["No metrics collected"],"recommended_action":"Collect resource utilization.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		case 3:
+			choice, ok := request.ToolChoice.(map[string]any)
+			function, functionOK := choice["function"].(map[string]any)
+			if !ok || !functionOK || function["name"] != "get_resource_utilization" {
+				t.Fatalf("tool choice=%v; require get_resource_utilization", request.ToolChoice)
+			}
+			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "wrong", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		default:
+			t.Fatalf("unexpected model round %d", round)
+			return AgentResponse{}, nil
+		}
+	}
+	tool := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+		toolExecutions++
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"matched_count":0}`}), nil
+	}
+	review := func(_ context.Context, _ int, _ QualityCandidate) (QualityReview, error) {
+		return QualityReview{Accepted: false, Gap: "unanswered_question"}, nil
+	}
+	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "Which pod uses the most resources?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, state, model, tool, review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Budget.StopReason != "required_tool_not_called" || toolExecutions != 1 {
+		t.Fatalf("unrelated retry was not rejected: stop=%q toolExecutions=%d", got.Budget.StopReason, toolExecutions)
+	}
+}
+
 func TestReliabilityFailurePaths(t *testing.T) {
 	for _, tc := range []struct{ name, want string }{
 		{"model failure", "model_error"},
