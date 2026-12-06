@@ -116,6 +116,20 @@ func (s *OperationSpan) AgentResult(rounds, toolCalls, tokens int, stopReason st
 	s.span.SetAttributes(attrs...)
 }
 
+func (s *OperationSpan) ToolFailure(outcome, stage, errorClass string, httpStatus int) {
+	attrs := []attribute.KeyValue{attribute.String("nerv.tool.outcome", outcome)}
+	if stage != "" {
+		attrs = append(attrs, attribute.String("nerv.tool.failure_stage", stage))
+	}
+	if errorClass != "" {
+		attrs = append(attrs, attribute.String("nerv.tool.error_class", errorClass))
+	}
+	if httpStatus > 0 {
+		attrs = append(attrs, attribute.Int("http.response.status_code", httpStatus))
+	}
+	s.span.SetAttributes(attrs...)
+}
+
 func (s *OperationSpan) End(err error, errorType string) {
 	if err != nil {
 		if errorType == "" {

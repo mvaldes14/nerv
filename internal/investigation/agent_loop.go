@@ -134,6 +134,8 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 	var evidence []Evidence
 	evidenceBytes := 0
 	var toolsUsed []string
+	var attemptedTools []string
+	seenAttempts := map[string]bool{}
 	seenTools := map[string]bool{}
 	allowedTools := make(map[string]bool, len(definitions))
 	capabilities := make([]ToolCapability, 0, len(definitions))
@@ -178,6 +180,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			Uncertainty:       []string{"Agent did not reach a complete grounded structured finding before execution stopped."},
 			RecommendedAction: action,
 			ToolsUsed:         toolsUsed,
+			AttemptedTools:    attemptedTools,
 			Evidence:          evidence,
 			Provider:          lastProvider,
 			Model:             lastModel,
@@ -307,7 +310,10 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				parseErr = validateGroundedResourceReferences(answer.Answer, answer.RecommendedAction, evidence, req.Target)
 			}
 			if parseErr == nil {
-				parseErr = validateCandidateQuality(answer, toolsUsed, requireExecutedEvidence)
+				parseErr = validateCandidateQuality(answer, toolsUsed, requireExecutedEvidence && len(attemptedTools) == 0)
+			}
+			if parseErr == nil && len(toolsUsed) == 0 && len(attemptedTools) > 0 {
+				parseErr = validateCapabilityGapFinding(answer)
 			}
 			if parseErr != nil {
 				budget.ValidationFailures++
@@ -386,6 +392,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				Uncertainty:       answer.Uncertainty,
 				RecommendedAction: answer.RecommendedAction,
 				ToolsUsed:         toolsUsed,
+				AttemptedTools:    attemptedTools,
 				Evidence:          evidence,
 				Provider:          lastProvider,
 				Model:             lastModel,
@@ -450,6 +457,10 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 					batch = append(batch, pending{call: call, result: &result})
 					continue
 				}
+				if !seenAttempts[call.Function.Name] {
+					seenAttempts[call.Function.Name] = true
+					attemptedTools = append(attemptedTools, call.Function.Name)
+				}
 				toolCall := call
 				toolTimeout := min(limits.ToolTimeout, limits.Timeout-time.Since(startedAt))
 				if toolTimeout <= 0 {
@@ -469,9 +480,10 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				} else {
 					outcome := <-item.ch
 					if outcome.Err != nil {
-						return stop("tool_error"), nil
+						result = ToolResult{CallID: item.call.ID, Name: item.call.Function.Name, Error: "tool execution failed", Content: `{"ok":false,"error":"tool execution failed"}`, Outcome: classifyEvidenceFailure(outcome.Err), FailureStage: "execution"}
+					} else {
+						result = outcome.Result
 					}
-					result = outcome.Result
 				}
 				if result.CallID == "" {
 					result.CallID = item.call.ID
@@ -479,20 +491,29 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				if result.Name == "" {
 					result.Name = item.call.Function.Name
 				}
+				if result.Outcome == "" {
+					if result.Error == "" {
+						result.Outcome = EvidenceSuccess
+					} else {
+						result.Outcome = classifyEvidenceFailure(fmt.Errorf("%s", result.Error))
+					}
+				}
 				remainingEvidence := limits.MaxEvidenceBytes - evidenceBytes
 				evidenceContent, usedBytes := boundedToolContent(result.Content, remainingEvidence)
 				messages = append(messages, AgentMessage{Role: "tool", ToolCallID: result.CallID, Name: result.Name, Content: evidenceContent})
 				if usedBytes > 0 {
 					evidenceBytes += usedBytes
-					evidence = append(evidence, Evidence{Source: "tool." + result.Name, Summary: evidenceContent})
+					evidence = append(evidence, Evidence{Source: "tool." + result.Name, Summary: evidenceContent, Outcome: result.Outcome, FailureStage: result.FailureStage, ErrorClass: result.ErrorClass, HTTPStatus: result.HTTPStatus})
 				}
-				if result.Error == "" && usedBytes > 0 && evidenceContent == result.Content && (!needsEvidence || requiredEvidenceTool == "" || result.Name == requiredEvidenceTool) {
-					needsEvidence = false
-					requiredEvidenceTool = ""
-					reviewerExhaustedTools = false
+				if result.Outcome == EvidenceSuccess && result.Error == "" && usedBytes > 0 && evidenceContent == result.Content {
 					if !seenTools[result.Name] {
 						seenTools[result.Name] = true
 						toolsUsed = append(toolsUsed, result.Name)
+					}
+					if !needsEvidence || requiredEvidenceTool == "" || result.Name == requiredEvidenceTool {
+						needsEvidence = false
+						requiredEvidenceTool = ""
+						reviewerExhaustedTools = false
 					}
 				}
 			}

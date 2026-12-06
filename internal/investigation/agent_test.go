@@ -1,6 +1,7 @@
 package investigation
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -63,6 +64,31 @@ func TestCandidateQualityRejectsPlanningAndMissingTools(t *testing.T) {
 	}
 	if err := validateCandidateQuality(finding, nil, false); err != nil {
 		t.Fatalf("capability-gap candidate rejected: %v", err)
+	}
+}
+
+func TestCapabilityGapFindingRequiresUnknownAndNoStateClaims(t *testing.T) {
+	valid := structuredAnswer{Answer: "Metrics API is unavailable, so current utilization was not collected.", Confidence: "unknown", Uncertainty: []string{"Workload utilization could not be observed."}, RecommendedAction: "Restore Metrics API access.", EvidenceUsed: []string{SourceHTTPAsk}}
+	if err := validateCapabilityGapFinding(valid); err != nil {
+		t.Fatalf("valid gap rejected: %v", err)
+	}
+	for _, answer := range []structuredAnswer{
+		{Answer: "The cluster is healthy.", Confidence: "unknown"},
+		{Answer: "Metrics unavailable; 12 pods are running.", Confidence: "unknown"},
+		{Answer: "Metrics unavailable.", Confidence: "high"},
+	} {
+		if err := validateCapabilityGapFinding(answer); err == nil {
+			t.Errorf("unsupported capability-gap finding accepted: %+v", answer)
+		}
+	}
+}
+
+func TestEvidenceFailureClassification(t *testing.T) {
+	cases := map[string]EvidenceOutcome{"forbidden by API": EvidenceForbidden, "resource not found": EvidenceUnavailable, "invalid namespace": EvidenceInvalidArguments, "upstream unavailable": EvidenceUnavailable, "transport broke": EvidenceExecutionError}
+	for message, want := range cases {
+		if got := classifyEvidenceFailure(fmt.Errorf("%s", message)); got != want {
+			t.Errorf("classify(%q)=%q, want %q", message, got, want)
+		}
 	}
 }
 
