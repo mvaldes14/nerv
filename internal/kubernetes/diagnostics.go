@@ -28,10 +28,13 @@ var fluxResourceTypes = map[string]fluxResourceType{
 }
 
 type fluxListResult struct {
-	MatchedCount  int   `json:"matched_count"`
-	ReturnedCount int   `json:"returned_count"`
-	Truncated     bool  `json:"truncated"`
-	Items         []any `json:"items"`
+	ObservedAt    time.Time `json:"observed_at"`
+	Scope         string    `json:"scope"`
+	MatchedCount  int       `json:"matched_count"`
+	ReturnedCount int       `json:"returned_count"`
+	Truncated     bool      `json:"truncated"`
+	CountComplete bool      `json:"count_complete"`
+	Items         []any     `json:"items"`
 }
 
 func (c *Client) listFluxResources(ctx context.Context, kind, namespace, status string, limit int) (fluxListResult, error) {
@@ -46,7 +49,15 @@ func (c *Client) listFluxResources(ctx context.Context, kind, namespace, status 
 	if err != nil {
 		return fluxListResult{}, fmt.Errorf("list Flux %s resources: %w", resourceType.Kind, err)
 	}
-	result := fluxListResult{Items: make([]any, 0, min(limit, len(list.Items))), Truncated: list.GetContinue() != ""}
+	scope := "all namespaces"
+	if namespace != "" {
+		scope = "namespace " + namespace
+	}
+	result := fluxListResult{
+		ObservedAt: time.Now().UTC(), Scope: scope,
+		Items:     make([]any, 0, min(limit, len(list.Items))),
+		Truncated: list.GetContinue() != "", CountComplete: list.GetContinue() == "",
+	}
 	for i := range list.Items {
 		summary := summarizeFluxResource(resourceType.Kind, &list.Items[i])
 		ready, _ := summary["ready"].(bool)

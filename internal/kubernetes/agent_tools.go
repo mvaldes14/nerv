@@ -47,8 +47,8 @@ func (c *Client) Definitions() []investigation.ToolDefinition {
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_resource_utilization", Description: "Read current Pod CPU and memory usage from the optional Kubernetes Metrics API, join it with Pod requests and limits, aggregate by owning workload, and report individual Pod leaders separately for CPU and memory. Pod leaders are computed before workload output limits; check pod_leaders.complete before claiming a global maximum. Empty namespace searches all namespaces; name_contains matches Pod, workload, and label values. Use for potential overprovisioning, underprovisioning, and current resource bottleneck questions. Results are a point-in-time sample, not historical capacity analysis. If metrics.k8s.io is unavailable, report that capability gap.", Strict: true, Parameters: objectSchema(map[string]any{
 			"namespace": stringField(253), "label_selector": stringField(1024), "name_contains": stringField(253), "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": utilizationMaxBytesField,
 		}, "namespace", "label_selector", "name_contains", "limit", "max_bytes")}},
-		{Type: "function", Function: investigation.ToolFunction{Name: "list_workloads", Description: "Query bounded Pod, Deployment, StatefulSet, and DaemonSet summaries from current Kubernetes API state. Empty namespace searches all namespaces. name_contains matches resource names and label values for product discovery. For pod counts, set kind=pod and include_items=false; report matched_count only when count_complete is true. For pending, currently restarting, failed, or not-ready Pods, set kind=pod, include_items=true, and pod_status; min_restarts plus restart_window_seconds switches restarting filters to a recent repeated-restart threshold, avoiding stale lifetime counts. Pod items include current container state plus last termination evidence. This tool does not provide CPU or memory usage.", Strict: true, Parameters: objectSchema(map[string]any{
-			"namespace": stringField(253), "kind": map[string]any{"type": "string", "enum": []string{"all", "pod", "deployment", "statefulset", "daemonset"}}, "label_selector": stringField(1024), "name_contains": stringField(253), "pod_status": map[string]any{"type": "string", "enum": []string{"all", "pending", "restarting", "pending_or_restarting", "failed", "not_ready"}}, "min_restarts": map[string]any{"type": "integer", "minimum": 0, "maximum": 1000000}, "restart_window_seconds": map[string]any{"type": "integer", "minimum": 0, "maximum": 86400}, "include_items": map[string]any{"type": "boolean"}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": maxBytesField,
+		{Type: "function", Function: investigation.ToolFunction{Name: "list_workloads", Description: "Query bounded Pod, Deployment, StatefulSet, and DaemonSet summaries from current Kubernetes API state. Empty namespace searches all namespaces. name_contains matches resource names and label values for product discovery. For pod counts, set kind=pod and include_items=false; pod_status can distinguish all, Running-phase, and Ready-condition counts, and matched_count is exact only when count_complete is true. For pending, currently restarting, failed, or not-ready Pods, set kind=pod, include_items=true, and pod_status; min_restarts plus restart_window_seconds switches restarting filters to a recent repeated-restart threshold, avoiding stale lifetime counts. Pod items include current container state plus last termination evidence. This tool does not provide CPU or memory usage.", Strict: true, Parameters: objectSchema(map[string]any{
+			"namespace": stringField(253), "kind": map[string]any{"type": "string", "enum": []string{"all", "pod", "deployment", "statefulset", "daemonset"}}, "label_selector": stringField(1024), "name_contains": stringField(253), "pod_status": map[string]any{"type": "string", "enum": []string{"all", "running", "ready", "pending", "restarting", "pending_or_restarting", "failed", "not_ready"}}, "min_restarts": map[string]any{"type": "integer", "minimum": 0, "maximum": 1000000}, "restart_window_seconds": map[string]any{"type": "integer", "minimum": 0, "maximum": 86400}, "include_items": map[string]any{"type": "boolean"}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": maxBytesField,
 		}, "namespace", "kind", "label_selector", "name_contains", "pod_status", "min_restarts", "restart_window_seconds", "include_items", "limit", "max_bytes")}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "describe_resource", Description: "Read a bounded status summary for an approved Kubernetes resource kind.", Strict: true, Parameters: objectSchema(map[string]any{
 			"kind": map[string]any{"type": "string", "enum": []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "Node"}}, "namespace": stringField(253), "name": stringField(253), "max_bytes": maxBytesField,
@@ -251,7 +251,7 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 			args.PodStatus = "all"
 		}
 		switch args.PodStatus {
-		case "all", "pending", "restarting", "pending_or_restarting", "failed", "not_ready":
+		case "all", "running", "ready", "pending", "restarting", "pending_or_restarting", "failed", "not_ready":
 		default:
 			return "", fmt.Errorf("unsupported pod_status %q", args.PodStatus)
 		}
@@ -875,6 +875,10 @@ func matchesPodStatus(phase string, ready bool, restarts int32, currentlyRestart
 	switch status {
 	case "all", "":
 		return minRestarts == 0 || restarts >= minRestarts
+	case "running":
+		return phase == "Running"
+	case "ready":
+		return ready
 	case "pending":
 		return phase == "Pending"
 	case "restarting":

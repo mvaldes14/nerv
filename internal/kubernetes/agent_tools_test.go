@@ -322,6 +322,36 @@ func TestAgentListWorkloadsMatchesProductLabelsAcrossNamespaces(t *testing.T) {
 	}
 }
 
+func TestAgentListWorkloadsDistinguishesRunningFromReadyPods(t *testing.T) {
+	client := NewWithClient(fake.NewClientset(
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "ready", Namespace: "apps"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "not-ready", Namespace: "apps"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: "apps"}, Status: corev1.PodStatus{Phase: corev1.PodPending}},
+	))
+	for _, test := range []struct {
+		state string
+		count int
+	}{
+		{state: "running", count: 2},
+		{state: "ready", count: 1},
+	} {
+		result := client.Execute(context.Background(), investigation.ToolCall{ID: test.state, Function: investigation.ToolCallFunction{Name: "list_workloads", Arguments: fmt.Sprintf(`{"namespace":"apps","kind":"pod","label_selector":"","name_contains":"","pod_status":%q,"min_restarts":0,"restart_window_seconds":0,"include_items":false,"limit":20,"max_bytes":4096}`, test.state)}})
+		if result.Error != "" {
+			t.Fatal(result.Error)
+		}
+		var output struct {
+			OK     bool               `json:"ok"`
+			Result workloadListResult `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(result.Content), &output); err != nil {
+			t.Fatal(err)
+		}
+		if !output.OK || !output.Result.CountComplete || output.Result.MatchedCount != test.count {
+			t.Fatalf("state=%s result=%#v", test.state, output.Result)
+		}
+	}
+}
+
 func TestAgentListWorkloadsFiltersPendingOrRestartingPods(t *testing.T) {
 	client := NewWithClient(fake.NewClientset(
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: "apps"}, Status: corev1.PodStatus{Phase: corev1.PodPending}},
@@ -536,6 +566,16 @@ func TestAgentFluxDiagnosticsFindNotReadyResources(t *testing.T) {
 	}
 	if !strings.Contains(result.Content, `"name":"broken"`) || !strings.Contains(result.Content, `"reason":"BuildFailed"`) || strings.Contains(result.Content, `"name":"healthy"`) {
 		t.Fatalf("unexpected Flux result: %s", result.Content)
+	}
+	var output struct {
+		OK     bool           `json:"ok"`
+		Result fluxListResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(result.Content), &output); err != nil {
+		t.Fatal(err)
+	}
+	if !output.Result.CountComplete || output.Result.ObservedAt.IsZero() || output.Result.Scope != "namespace flux-system" || output.Result.MatchedCount != 1 {
+		t.Fatalf("Flux count metadata incomplete: %#v", output.Result)
 	}
 }
 
