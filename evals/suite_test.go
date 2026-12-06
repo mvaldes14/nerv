@@ -42,7 +42,8 @@ func TestOfflineScenarioContract(t *testing.T) {
 				return
 			}
 			if result.Error != "" {
-				t.Fatal(result.Error)
+				t.Errorf("unexpected error: %s", result.Error)
+				return
 			}
 			var envelope struct {
 				Result map[string]any `json:"result"`
@@ -58,8 +59,12 @@ func TestOfflineScenarioContract(t *testing.T) {
 			}
 			if tc.Assert.Identity != "" {
 				parts := strings.SplitN(tc.Assert.Identity, "/", 2)
-				if len(parts) != 2 || !strings.Contains(result.Content, `"namespace":"`+parts[0]+`"`) || !strings.Contains(result.Content, `"name":"`+parts[1]+`"`) {
-					t.Errorf("identity %q absent: %s", tc.Assert.Identity, result.Content)
+				if len(parts) != 2 {
+					t.Errorf("invalid identity assertion %q", tc.Assert.Identity)
+					return
+				}
+				if !containsResourceIdentity(envelope.Result, parts[0], parts[1]) {
+					t.Errorf("identity %q absent from structured tool result", tc.Assert.Identity)
 				}
 			}
 			for _, want := range tc.Assert.Contains {
