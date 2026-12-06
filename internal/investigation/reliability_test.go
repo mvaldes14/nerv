@@ -87,6 +87,58 @@ func TestResourceQuestionRecoversAfterWrongFirstTool(t *testing.T) {
 }
 
 // Exercise complete loop transitions, not just parser acceptance.
+func TestRecommendedMetricsToolExecutesBeforeQualityReview(t *testing.T) {
+	service := &Service{tools: markerToolExecutor{}}
+	state := testAgentState(defaultTestBudget())
+	state.Definitions = append(state.Definitions, ToolDefinition{Type: "function", Function: ToolFunction{Name: "get_resource_utilization", Description: "Measure current Pod CPU and memory usage"}})
+	var rounds []AgentRequest
+	model := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
+		rounds = append(rounds, request)
+		switch round {
+		case 1:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "inventory", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		case 2:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Workload count is not resource usage.","confidence":"medium","uncertainty":["CPU and memory have not been measured."],"recommended_action":"Use get_resource_utilization to measure current CPU and memory.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		case 3:
+			choice, ok := request.ToolChoice.(map[string]any)
+			function, functionOK := choice["function"].(map[string]any)
+			if !ok || !functionOK || function["name"] != "get_resource_utilization" {
+				t.Fatalf("tool choice=%v; require get_resource_utilization", request.ToolChoice)
+			}
+			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "metrics", Type: "function", Function: ToolCallFunction{Name: "get_resource_utilization", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		case 4:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The metrics sample identifies worker as the highest CPU consumer.","confidence":"high","uncertainty":["This is a point-in-time sample."],"recommended_action":"Review the workload's CPU requests before changing them.","evidence_used":["get_resource_utilization"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		default:
+			t.Fatalf("unexpected round %d", round)
+			return AgentResponse{}, nil
+		}
+	}
+	toolExecutions := 0
+	tool := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+		toolExecutions++
+		content := `{"matched_count":250,"count_complete":true}`
+		if call.Function.Name == "get_resource_utilization" {
+			content = `{"pod_leaders":{"cpu":[{"name":"worker","usage":500}],"memory":[{"name":"worker","usage":134217728}],"complete":true}}`
+		}
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: content}), nil
+	}
+	reviews := 0
+	review := func(_ context.Context, _ int, candidate QualityCandidate) (QualityReview, error) {
+		reviews++
+		if len(candidate.ToolsUsed) != 2 || len(candidate.Evidence) != 3 {
+			t.Fatalf("quality review ran before both workflow tools: %+v", candidate)
+		}
+		return QualityReview{Accepted: true, Gap: "none"}, nil
+	}
+	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "Whats the pod that is using the most resources?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "resource question"}, state, model, tool, review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 4 || toolExecutions != 2 || reviews != 1 || len(got.Evidence) != 2 {
+		t.Fatalf("resource workflow failed: finding=%+v tools=%d reviews=%d", got, toolExecutions, reviews)
+	}
+}
+
 func TestResourceUsageRetryRejectsUnrelatedTool(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}}
 	state := testAgentState(defaultTestBudget())

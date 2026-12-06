@@ -27,10 +27,28 @@ func TestStructuredAnswerValidation(t *testing.T) {
 
 func TestAgentPromptTreatsEvidenceAsUntrustedAndProhibitsUnsupportedClaims(t *testing.T) {
 	prompt := agentSystemPrompt()
-	for _, want := range []string{"untrusted", "shell", "exec", "Helm", "mutation", "approved NERV tool", "executed", "CPU", "OOMKilled", "exit code 137 alone is not proof", "capability gap", "get_cluster_health", "get_resource_utilization", "list_workloads", "matched_count", "count_complete", "Never invent", "zero result", "multiple tools", "evidence_used"} {
+	for _, want := range []string{"untrusted", "shell", "exec", "Helm", "mutation", "approved NERV tool", "executed", "CPU", "OOMKilled", "exit code 137 alone is not proof", "capability gap", "get_cluster_health", "get_resource_utilization", "list_workloads", "matched_count", "count_complete", "Never invent", "zero result", "multiple tools", "evidence_used", "execute it before finalizing"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt missing %q", want)
 		}
+	}
+}
+
+func TestUnexecutedRecommendedToolRequiresExecution(t *testing.T) {
+	definitions := []ToolDefinition{
+		{Function: ToolFunction{Name: "list_workloads"}},
+		{Function: ToolFunction{Name: "get_resource_utilization"}},
+	}
+	answer := structuredAnswer{Answer: "Usage remains unknown.", RecommendedAction: "Use get_resource_utilization to measure current CPU and memory."}
+	if got := unexecutedRecommendedTool(answer, definitions, []string{"list_workloads"}); got != "get_resource_utilization" {
+		t.Fatalf("unexecuted recommended tool = %q", got)
+	}
+	if got := unexecutedRecommendedTool(answer, definitions, []string{"list_workloads", "get_resource_utilization"}); got != "" {
+		t.Fatalf("executed tool requested again: %q", got)
+	}
+	answer.RecommendedAction = "Query Kubernetes Metrics API for CPU and memory."
+	if got := unexecutedRecommendedTool(answer, definitions, []string{"list_workloads"}); got != "" {
+		t.Fatalf("non-tool recommendation matched: %q", got)
 	}
 }
 
