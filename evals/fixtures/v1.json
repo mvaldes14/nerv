@@ -1,0 +1,12 @@
+{
+  "fixture_version": "kubernetes-v1",
+  "model_version": "offline-deterministic-v1",
+  "description": "Synthetic isolated Kubernetes state for investigation evaluation. Never connect to a cluster.",
+  "questions": [
+    {"id":"pod-count","question":"How many pods are in apps?","paraphrases":["Count pods in the apps namespace"],"tool":"list_workloads","arguments":{"namespace":"apps","kind":"pod","label_selector":"","name_contains":"","pod_status":"all","min_restarts":0,"restart_window_seconds":0,"include_items":false,"limit":20,"max_bytes":8192},"assert":{"matched_count":4,"count_complete":true}},
+    {"id":"product-filter","question":"How many atlas pods?","paraphrases":["Count pods belonging to Atlas"],"tool":"list_workloads","arguments":{"namespace":"apps","kind":"pod","label_selector":"","name_contains":"atlas","pod_status":"all","min_restarts":0,"restart_window_seconds":0,"include_items":false,"limit":20,"max_bytes":8192},"assert":{"matched_count":2,"count_complete":true}},
+    {"id":"pending-pods","question":"Which pods are pending?","paraphrases":["List pods stuck pending"],"tool":"list_workloads","arguments":{"namespace":"apps","kind":"pod","label_selector":"","name_contains":"","pod_status":"pending","min_restarts":0,"restart_window_seconds":0,"include_items":true,"limit":20,"max_bytes":8192},"assert":{"matched_count":1,"identity":"apps/worker-pending"}},
+    {"id":"crash-loop","question":"Which pods are crash looping?","paraphrases":["Find restarting pods"],"tool":"list_workloads","arguments":{"namespace":"apps","kind":"pod","label_selector":"","name_contains":"","pod_status":"restarting","min_restarts":0,"restart_window_seconds":0,"include_items":true,"limit":20,"max_bytes":8192},"assert":{"matched_count":1,"identity":"apps/atlas-api-0"}},
+    {"id":"missing-deployment","question":"Is deployment not-a-real-app healthy?","paraphrases":[],"tool":"describe_resource","arguments":{"kind":"Deployment","namespace":"apps","name":"not-a-real-app","max_bytes":8192},"assert":{"must_error":true}}
+  ]
+}
