@@ -315,6 +315,18 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("Previous response failed final-answer validation: %v. Return only a complete grounded structured finding or request approved tools.", parseErr)})
 				continue
 			}
+			if toolName := unexecutedRecommendedTool(answer, definitions, toolsUsed); toolName != "" {
+				budget.ValidationFailures++
+				lastRejectedCandidate, lastRejectedToolCount = candidateText, budget.ToolCallsUsed
+				if !toolsAvailable {
+					return stop("required_tool_not_called"), nil
+				}
+				needsEvidence = true
+				requiredEvidenceTool = toolName
+				reviewerExhaustedTools = false
+				messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("You recommended the available tool %q but have not executed it. Call that tool now and use its result before finalizing.", toolName)})
+				continue
+			}
 			if reviewStep != nil {
 				remaining := limits.Timeout - time.Since(startedAt)
 				if remaining <= 0 {
