@@ -236,6 +236,55 @@ func TestAgentLoopLaunchesToolsUpToConcurrencyCap(t *testing.T) {
 	}
 }
 
+func TestAgentLoopReservesTokensForSynthesis(t *testing.T) {
+	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
+	state := testAgentState(defaultTestBudget())
+	initial := AgentRequest{Messages: []AgentMessage{{Role: "system", Content: agentSystemPrompt()}, {Role: "user", Content: agentUserPrompt(Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Summary: "inspect"})}}, Tools: state.Definitions, ToolChoice: "auto", ResponseFormat: finalResponseFormat()}
+	state.Budget.MaxTokens = estimateRequestTokens(initial) + synthesisTokenReserve + 5
+	calls := 0
+	modelStep := func(_ context.Context, _ int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
+		calls++
+		if calls == 1 {
+			if len(request.Tools) == 0 || request.MaxOutputTokens <= 0 {
+				t.Fatalf("expected bounded evidence call: %#v", request)
+			}
+			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "one", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 1}}, nil
+		}
+		if len(request.Tools) != 0 || request.ToolChoice != "none" || !strings.Contains(request.Messages[len(request.Messages)-1].Content, "token budget") {
+			t.Fatalf("expected forced final synthesis after reserve reached: %#v", request)
+		}
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Checked one workload.","confidence":"medium","uncertainty":[],"recommended_action":"Continue monitoring.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 1}}, nil
+	}
+	toolStep := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"status":"running"}`}), nil
+	}
+	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Summary: "inspect"}, state, modelStep, toolStep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || generation.Budget.Outcome != "answered" {
+		t.Fatalf("expected completed synthesis within budget, calls=%d result=%#v", calls, generation)
+	}
+}
+
+func TestEstimateRequestTokensMarshalFailureFailsClosed(t *testing.T) {
+	estimate := estimateRequestTokens(AgentRequest{Tools: []ToolDefinition{{Function: ToolFunction{Parameters: map[string]any{"invalid": func() {}}}}}})
+	if estimate < int(^uint(0)>>1)/2 || estimate+synthesisTokenReserve <= estimate {
+		t.Fatalf("marshal failure estimate must fail budget checks without overflow: %d", estimate)
+	}
+}
+
+func TestEstimateRequestTokensIncludesMessagesAndTools(t *testing.T) {
+	base := AgentRequest{Messages: []AgentMessage{{Role: "user", Content: "short"}}}
+	withEvidence := base
+	withEvidence.Messages = []AgentMessage{{Role: "user", Content: strings.Repeat("evidence ", 100)}}
+	withTools := base
+	withTools.Tools = []ToolDefinition{{Type: "function", Function: ToolFunction{Name: "large-tool", Description: strings.Repeat("schema ", 100)}}}
+	if estimateRequestTokens(withEvidence) <= estimateRequestTokens(base) || estimateRequestTokens(withTools) <= estimateRequestTokens(base) {
+		t.Fatal("request estimate must account for evidence and tool schemas")
+	}
+}
+
 func TestAgentLoopSynthesizesAfterToolBudgetExhausted(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
 	budget := defaultTestBudget()
