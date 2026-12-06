@@ -15,6 +15,16 @@ tasks:
     cmds:
       - docker run --rm -v "${PWD}:/src" -w /src golang:1.27-alpine go test ./...
 
+  evals:
+    desc: Run offline investigation evaluation suite in Docker (no model credentials)
+    cmds:
+      - docker run --rm -v "${PWD}:/src" -w /src golang:1.27-alpine go test ./evals/ ./cmd/nerv-eval/...
+
+  evals:live:
+    desc: Run opt-in Agent Gateway evaluations against synthetic Kubernetes fixtures
+    cmds:
+      - docker run --rm -v "${PWD}:/src" -w /src -e NERV_AGENTGATEWAY_URL -e NERV_AGENTGATEWAY_TOKEN -e NERV_LLM_PROVIDER -e NERV_LLM_MODEL -e NERV_LLM_FALLBACK_MODEL -e NERV_EVAL_OUTPUT golang:1.27-alpine go run ./cmd/nerv-eval
+
   vet:
     desc: Run go vet in Docker
     cmds:
