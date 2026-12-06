@@ -12,7 +12,7 @@ import (
 )
 
 func TestQualityContractCompatibility(t *testing.T) {
-	for _, version := range []string{"v1", "v2"} {
+	for _, version := range []string{"v1", "v2", "v3"} {
 		t.Run(version, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var payload map[string]json.RawMessage
@@ -23,7 +23,7 @@ func TestQualityContractCompatibility(t *testing.T) {
 				if hasCapabilities && string(payload["available_tools"]) == "null" {
 					t.Error("null capabilities violate v2 schema")
 				}
-				if hasCapabilities != (version == "v2") {
+				if hasCapabilities != (version != "v1") {
 					t.Errorf("capabilities=%v for %s", hasCapabilities, version)
 				}
 				for _, key := range []string{"uncertainty", "evidence_used", "tools_used", "evidence"} {
@@ -31,7 +31,11 @@ func TestQualityContractCompatibility(t *testing.T) {
 						t.Errorf("%s=%s; need empty array, not null", key, payload[key])
 					}
 				}
-				_, _ = w.Write([]byte(`{"results":{"verdict":{"choice":"accept"},"gap":{"choice":"none"}}}`))
+				body := `{"results":{"verdict":{"choice":"accept"},"gap":{"choice":"none"}}}`
+				if version == "v3" {
+					body = `{"results":{"verdict":{"choice":"accept"},"gap":{"choice":"none"},"required_tool":{"choice":"none"}}}`
+				}
+				_, _ = w.Write([]byte(body))
 			}))
 			defer server.Close()
 			client := NewQualityClient(server.URL, "", "investigation-quality", version, time.Second)

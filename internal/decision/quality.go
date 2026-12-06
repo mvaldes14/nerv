@@ -102,6 +102,14 @@ func (c *QualityClient) Review(ctx context.Context, candidate investigation.Qual
 	}
 	verdict := verdictResult.Choice
 	gap := gapResult.Choice
+	requiredTool := ""
+	toolSelectionProvided := false
+	if toolResult, ok := result.Results["required_tool"]; ok {
+		requiredTool = toolResult.Choice
+		toolSelectionProvided = true
+	} else if c.version == "v3" {
+		return investigation.QualityReview{}, fmt.Errorf("Decision Gateway quality review response missing required_tool")
+	}
 	if verdict != "accept" && verdict != "retry" {
 		return investigation.QualityReview{}, fmt.Errorf("Decision Gateway quality review returned unsupported verdict %q", verdict)
 	}
@@ -113,12 +121,38 @@ func (c *QualityClient) Review(ctx context.Context, candidate investigation.Qual
 	// Gateway definition requires gap=none for accept. Enforce locally too;
 	// malformed semantic output must not bypass the quality gate.
 	accepted := verdict == "accept" && gap == "none"
+	if accepted && requiredTool != "" && requiredTool != "none" {
+		return investigation.QualityReview{}, fmt.Errorf("Decision Gateway accepted candidate while requiring tool %q", requiredTool)
+	}
+	if c.version == "v3" && requiredTool == "" {
+		return investigation.QualityReview{}, fmt.Errorf("Decision Gateway quality review returned empty required_tool")
+	}
+	if requiredTool == "none" {
+		requiredTool = ""
+	}
+	if requiredTool != "" && gap != "insufficient_evidence" && gap != "unanswered_question" {
+		return investigation.QualityReview{}, fmt.Errorf("Decision Gateway selected required_tool for incompatible gap %q", gap)
+	}
+	if requiredTool != "" {
+		available := false
+		for _, tool := range candidate.AvailableTools {
+			if tool.Name == requiredTool {
+				available = true
+				break
+			}
+		}
+		if !available {
+			return investigation.QualityReview{}, fmt.Errorf("Decision Gateway quality review selected unavailable tool %q", requiredTool)
+		}
+	}
 	return investigation.QualityReview{
-		Accepted:  accepted,
-		Gap:       gap,
-		Feedback:  qualityFeedback(gap),
-		Provider:  result.Provider,
-		RequestID: result.RequestID,
+		Accepted:              accepted,
+		RequiredTool:          requiredTool,
+		ToolSelectionProvided: toolSelectionProvided,
+		Gap:                   gap,
+		Feedback:              qualityFeedback(gap),
+		Provider:              result.Provider,
+		RequestID:             result.RequestID,
 	}, nil
 }
 
