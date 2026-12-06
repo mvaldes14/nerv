@@ -4,6 +4,9 @@ bin/
 *.out
 coverage.txt
 
+# Live evaluation artifacts may contain model-generated responses
+evals/results/
+
 # Local config/secrets
 .env
 .env.*

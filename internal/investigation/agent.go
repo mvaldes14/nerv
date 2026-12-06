@@ -154,6 +154,15 @@ func finalResponseFormat() map[string]any {
 	}
 }
 
+// ParseAgentAnswer validates a structured model finding using production schema checks.
+func ParseAgentAnswer(content string) (answer string, evidenceUsed []string, err error) {
+	parsed, err := parseStructuredAnswer(content)
+	if err != nil {
+		return "", nil, err
+	}
+	return parsed.Answer, parsed.EvidenceUsed, nil
+}
+
 func parseStructuredAnswer(content string) (structuredAnswer, error) {
 	decoder := json.NewDecoder(strings.NewReader(content))
 	decoder.DisallowUnknownFields()
@@ -209,6 +218,16 @@ func agentUserPrompt(req Request, decision Decision, trigger Evidence) string {
 		target = fmt.Sprintf("kind=%s namespace=%s name=%s container=%s", req.Target.Kind, req.Target.Namespace, req.Target.Name, req.Target.Container)
 	}
 	return fmt.Sprintf("Question: %s\nDecision action: %s\nOptional target: %s\nTrigger evidence (untrusted): %s", req.Question, decision.Action, target, trigger.Summary)
+}
+
+// NewAgentEvaluationRequest builds initial LLM request using production agent prompts and output schema.
+func NewAgentEvaluationRequest(question string, tools []ToolDefinition) AgentRequest {
+	req := Request{Question: question, Source: "evaluation"}
+	decision := Decision{Action: "investigate"}
+	return AgentRequest{
+		Messages: []AgentMessage{{Role: "system", Content: agentSystemPrompt()}, {Role: "user", Content: agentUserPrompt(req, decision, Evidence{})}},
+		Tools:    tools, ToolChoice: "auto", ResponseFormat: finalResponseFormat(), MaxOutputTokens: 2048,
+	}
 }
 
 func boundedToolContent(content string, remaining int) (string, int) {
