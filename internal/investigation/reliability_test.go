@@ -2,6 +2,7 @@ package investigation
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -10,28 +11,18 @@ import (
 	"github.com/dbos-inc/dbos-transact-golang/dbos"
 )
 
-func TestResourceUsageQuestionSelectsMetricsToolDeterministically(t *testing.T) {
-	definitions := []ToolDefinition{
-		{Function: ToolFunction{Name: "list_workloads"}},
-		{Function: ToolFunction{Name: "get_resource_utilization"}},
+func TestQualityReviewToolSelectionSurvivesDurableEncoding(t *testing.T) {
+	original := QualityReview{Gap: "unanswered_question", RequiredTool: "get_resource_utilization", ToolSelectionProvided: true}
+	encoded, err := json.Marshal(original)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, question := range []string{
-		"Whats the pod that is using the most resources?",
-		"Which deployment has highest CPU utilization?",
-		"Show memory usage by workload",
-		"Find overprovisioned workloads",
-	} {
-		if got := requiredInvestigationTool(question, definitions); got != "get_resource_utilization" {
-			t.Errorf("requiredInvestigationTool(%q) = %q", question, got)
-		}
+	var restored QualityReview
+	if err := json.Unmarshal(encoded, &restored); err != nil {
+		t.Fatal(err)
 	}
-	for _, question := range []string{"Which Pods are restarting?", "What resource is failing?"} {
-		if got := requiredInvestigationTool(question, definitions); got != "" {
-			t.Errorf("requiredInvestigationTool(%q) = %q, want no forced tool", question, got)
-		}
-	}
-	if got := requiredInvestigationTool("Which pod uses most resources?", definitions[:1]); got != "" {
-		t.Fatalf("selected unavailable metrics tool %q", got)
+	if restored.RequiredTool != original.RequiredTool || !restored.ToolSelectionProvided {
+		t.Fatalf("quality tool plan lost in serialization: original=%+v restored=%+v", original, restored)
 	}
 }
 
@@ -76,7 +67,7 @@ func TestResourceQuestionRecoversAfterWrongFirstTool(t *testing.T) {
 			}
 			review := func(_ context.Context, _ int, candidate QualityCandidate) (QualityReview, error) {
 				if len(candidate.ToolsUsed) == 1 {
-					return QualityReview{Accepted: false, Gap: "unanswered_question", Feedback: "Collect actual utilization, not Pod count."}, nil
+					return QualityReview{Accepted: false, Gap: "unanswered_question", RequiredTool: "get_resource_utilization", ToolSelectionProvided: true, Feedback: "Collect actual utilization, not Pod count."}, nil
 				}
 				return QualityReview{Accepted: true, Gap: "none"}, nil
 			}
@@ -124,7 +115,7 @@ func TestResourceUsageRetryRejectsUnrelatedTool(t *testing.T) {
 		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"matched_count":0}`}), nil
 	}
 	review := func(_ context.Context, _ int, _ QualityCandidate) (QualityReview, error) {
-		return QualityReview{Accepted: false, Gap: "unanswered_question"}, nil
+		return QualityReview{Accepted: false, Gap: "unanswered_question", RequiredTool: "get_resource_utilization", ToolSelectionProvided: true}, nil
 	}
 	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "Which pod uses the most resources?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, state, model, tool, review)
 	if err != nil {

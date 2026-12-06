@@ -83,11 +83,13 @@ type QualityCandidate struct {
 }
 
 type QualityReview struct {
-	Gap       string `json:"gap,omitempty"`
-	Accepted  bool   `json:"accepted"`
-	Feedback  string `json:"feedback,omitempty"`
-	Provider  string `json:"provider,omitempty"`
-	RequestID string `json:"request_id,omitempty"`
+	Gap                   string `json:"gap,omitempty"`
+	RequiredTool          string `json:"required_tool,omitempty"`
+	ToolSelectionProvided bool   `json:"tool_selection_provided,omitempty"`
+	Accepted              bool   `json:"accepted"`
+	Feedback              string `json:"feedback,omitempty"`
+	Provider              string `json:"provider,omitempty"`
+	RequestID             string `json:"request_id,omitempty"`
 }
 
 type QualityReviewer interface {

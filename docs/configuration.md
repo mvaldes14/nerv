@@ -19,7 +19,7 @@ NERV reads configuration from YAML plus environment variables. Set `NERV_CONFIG_
 | `NERV_DECISION_NAME` | `alert-disposition` | Decision contract name |
 | `NERV_DECISION_VERSION` | `v1` | Alert-disposition decision contract version |
 | `NERV_QUALITY_DECISION_NAME` | empty | Optional investigation quality contract; set to `investigation-quality` to enable Decision Gateway review of each locally valid candidate |
-| `NERV_QUALITY_DECISION_VERSION` | `v1` | Investigation quality contract version |
+| `NERV_QUALITY_DECISION_VERSION` | `v1` | Investigation quality contract version; v3 lets quality review select exact next tool for evidence-related retries |
 | `NERV_TOOL_ROUTE_DECISION_NAME` | empty | Optional semantic first-tool routing contract; set to `investigation-tool-route` to replace model-only automatic first-tool selection |
 | `NERV_TOOL_ROUTE_DECISION_VERSION` | `v1` | Investigation tool-routing contract version |
 | `NERV_GOTIFY_URL` | empty | Gotify base URL; empty disables delivery |
