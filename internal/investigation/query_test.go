@@ -81,17 +81,31 @@ func TestNormalizeQueryClassificationRejectsAmbiguousAndScopeWidening(t *testing
 func TestPrepareTypedQueryRoutesRecognizedAndFallsBackForUnknown(t *testing.T) {
 	req := Request{Source: SourceHTTPAsk, Question: "How many pods are ready?"}
 	classification := QueryClassification{Intent: QueryIntentPodCount, Recognized: true, Arguments: QueryArguments{PodState: "ready"}}
-	normalized, call, ok := prepareTypedQuery(req, classification, true, 8192)
-	if !ok || normalized.Intent != QueryIntentPodCount || call.Function.Name != "list_workloads" {
-		t.Fatalf("recognized query did not route: normalized=%+v call=%+v ok=%v", normalized, call, ok)
+	normalized, call, outcome, ok := prepareTypedQuery(req, classification, true, 8192)
+	if !ok || outcome != "recognized" || normalized.Intent != QueryIntentPodCount || call.Function.Name != "list_workloads" {
+		t.Fatalf("recognized query did not route: normalized=%+v call=%+v outcome=%s ok=%v", normalized, call, outcome, ok)
 	}
 
 	unknown := QueryClassification{Intent: QueryIntentUnknown, Recognized: false}
-	if _, _, ok := prepareTypedQuery(req, unknown, true, 8192); ok {
-		t.Fatal("unknown query bypassed fallback path")
+	if _, _, outcome, ok := prepareTypedQuery(req, unknown, true, 8192); ok || outcome != "unsupported" {
+		t.Fatalf("unknown query bypassed fallback path: outcome=%s ok=%v", outcome, ok)
 	}
-	if _, _, ok := prepareTypedQuery(req, classification, false, 8192); ok {
-		t.Fatal("query routed without Kubernetes tools")
+	if _, _, outcome, ok := prepareTypedQuery(req, classification, false, 8192); ok || outcome != "tools_unavailable" {
+		t.Fatalf("query routed without Kubernetes tools: outcome=%s ok=%v", outcome, ok)
+	}
+}
+
+func TestApplyClassificationBudgetPreservesFallbackAuditTrail(t *testing.T) {
+	classification := QueryClassification{
+		Intent: QueryIntentUnknown, Provider: "agentgateway", Model: "test-model", RequestID: "request-1", FallbackUsed: true,
+	}
+	budget := BudgetMetadata{ExecutionMode: "agent_fallback"}
+	applyClassificationBudget(&budget, classification, "classifier_error")
+	if budget.ClassificationCalls != 1 || budget.ClassificationOutcome != "classifier_error" || budget.QueryIntent != QueryIntentUnknown || budget.ClassifierProvider != "agentgateway" || budget.ClassifierModel != "test-model" || budget.ClassifierRequestID != "request-1" || !budget.ClassifierFallbackUsed || budget.ExecutionMode != "agent_fallback" {
+		t.Fatalf("classification audit trail missing: %+v", budget)
+	}
+	if budget.FallbackUsed {
+		t.Fatal("classifier provider fallback must not overwrite agent model fallback metadata")
 	}
 }
 

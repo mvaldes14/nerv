@@ -32,17 +32,18 @@ type QueryArguments struct {
 }
 
 type QueryClassification struct {
-	Intent       string         `json:"intent"`
-	Arguments    QueryArguments `json:"arguments"`
-	Recognized   bool           `json:"recognized"`
-	Ambiguous    bool           `json:"ambiguous"`
-	Provider     string         `json:"provider,omitempty"`
-	Model        string         `json:"model,omitempty"`
-	RequestID    string         `json:"request_id,omitempty"`
-	Usage        TokenUsage     `json:"usage,omitempty"`
-	Attempts     int            `json:"attempts,omitempty"`
-	FallbackUsed bool           `json:"fallback_used,omitempty"`
-	FinishReason string         `json:"finish_reason,omitempty"`
+	Intent        string         `json:"intent"`
+	Arguments     QueryArguments `json:"arguments"`
+	Recognized    bool           `json:"recognized"`
+	Ambiguous     bool           `json:"ambiguous"`
+	Provider      string         `json:"provider,omitempty"`
+	Model         string         `json:"model,omitempty"`
+	RequestID     string         `json:"request_id,omitempty"`
+	Usage         TokenUsage     `json:"usage,omitempty"`
+	Attempts      int            `json:"attempts,omitempty"`
+	FallbackUsed  bool           `json:"fallback_used,omitempty"`
+	FinishReason  string         `json:"finish_reason,omitempty"`
+	FailureReason string         `json:"failure_reason,omitempty"`
 }
 
 type QueryClassifier interface {
@@ -210,16 +211,38 @@ func normalizeQueryClassification(req Request, classification QueryClassificatio
 	return classification, nil
 }
 
-func prepareTypedQuery(req Request, classification QueryClassification, toolsAvailable bool, maxBytes int) (QueryClassification, ToolCall, bool) {
+func prepareTypedQuery(req Request, classification QueryClassification, toolsAvailable bool, maxBytes int) (QueryClassification, ToolCall, string, bool) {
 	normalized, err := normalizeQueryClassification(req, classification)
-	if err != nil || !toolsAvailable {
-		return QueryClassification{}, ToolCall{}, false
+	if err != nil {
+		outcome := "invalid"
+		switch {
+		case classification.FailureReason != "":
+			outcome = classification.FailureReason
+		case classification.Ambiguous:
+			outcome = "ambiguous"
+		case !classification.Recognized || classification.Intent == QueryIntentUnknown:
+			outcome = "unsupported"
+		}
+		return classification, ToolCall{}, outcome, false
+	}
+	if !toolsAvailable {
+		return normalized, ToolCall{}, "tools_unavailable", false
 	}
 	call, err := typedQueryToolCall(normalized, maxBytes)
 	if err != nil {
-		return QueryClassification{}, ToolCall{}, false
+		return normalized, ToolCall{}, "invalid", false
 	}
-	return normalized, call, true
+	return normalized, call, "recognized", true
+}
+
+func applyClassificationBudget(budget *BudgetMetadata, classification QueryClassification, outcome string) {
+	budget.ClassificationCalls = 1
+	budget.ClassificationOutcome = outcome
+	budget.QueryIntent = classification.Intent
+	budget.ClassifierProvider = classification.Provider
+	budget.ClassifierModel = classification.Model
+	budget.ClassifierRequestID = classification.RequestID
+	budget.ClassifierFallbackUsed = classification.FallbackUsed
 }
 
 func typedQueryToolCall(classification QueryClassification, maxBytes int) (ToolCall, error) {
@@ -340,25 +363,27 @@ func renderTypedQuery(classification QueryClassification, result ToolResult) Gen
 		outcome = inferToolOutcome(result)
 	}
 	budget := BudgetMetadata{
-		Outcome:             "answered",
-		MaxRounds:           0,
-		MaxToolCalls:        1,
-		ToolCallsUsed:       1,
-		MaxTokens:           classification.Usage.TotalTokens,
-		InputTokens:         classification.Usage.InputTokens,
-		OutputTokens:        classification.Usage.OutputTokens,
-		TotalTokens:         classification.Usage.TotalTokens,
-		CostAccounting:      "unavailable",
-		FallbackUsed:        classification.FallbackUsed,
-		ModelAttempts:       max(classification.Attempts, 1),
-		ModelFinishReason:   classification.FinishReason,
-		ExecutionMode:       "typed_query",
-		QueryIntent:         classification.Intent,
-		QueryTool:           result.Name,
-		ClassificationCalls: 1,
-		ClassifierProvider:  classification.Provider,
-		ClassifierModel:     classification.Model,
-		ClassifierRequestID: classification.RequestID,
+		Outcome:                "answered",
+		MaxRounds:              0,
+		MaxToolCalls:           1,
+		ToolCallsUsed:          1,
+		MaxTokens:              classification.Usage.TotalTokens,
+		InputTokens:            classification.Usage.InputTokens,
+		OutputTokens:           classification.Usage.OutputTokens,
+		TotalTokens:            classification.Usage.TotalTokens,
+		CostAccounting:         "unavailable",
+		FallbackUsed:           classification.FallbackUsed,
+		ModelAttempts:          max(classification.Attempts, 1),
+		ModelFinishReason:      classification.FinishReason,
+		ExecutionMode:          "typed_query",
+		QueryIntent:            classification.Intent,
+		QueryTool:              result.Name,
+		ClassificationCalls:    1,
+		ClassificationOutcome:  "recognized",
+		ClassifierProvider:     classification.Provider,
+		ClassifierModel:        classification.Model,
+		ClassifierRequestID:    classification.RequestID,
+		ClassifierFallbackUsed: classification.FallbackUsed,
 	}
 	evidence := Evidence{Source: "tool." + result.Name, Summary: result.Content, Outcome: outcome, FailureStage: result.FailureStage, ErrorClass: result.ErrorClass, HTTPStatus: result.HTTPStatus}
 	generation := Generation{

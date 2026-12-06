@@ -613,11 +613,12 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 	}
 
 	classification := QueryClassification{Intent: QueryIntentUnknown}
-	if s.queryClassifier != nil && (req.Source == SourceHTTPAsk || req.Source == SourceCLI) {
+	classificationAttempted := s.queryClassifier != nil && (req.Source == SourceHTTPAsk || req.Source == SourceCLI)
+	if classificationAttempted {
 		classification, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (QueryClassification, error) {
 			classified, classifyErr := s.queryClassifier.Classify(telemetry.WithSpan(stepCtx, agentCtx), req)
 			if classifyErr != nil {
-				return QueryClassification{Intent: QueryIntentUnknown}, nil
+				return QueryClassification{Intent: QueryIntentUnknown, FailureReason: "classifier_error"}, nil
 			}
 			return classified, nil
 		}, dbos.WithStepName("classify-typed-query"), dbos.WithStepMaxRetries(2))
@@ -625,11 +626,14 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 			return Finding{}, err
 		}
 	}
-	classification, call, useTypedQuery := prepareTypedQuery(req, classification, s.tools != nil, s.agentBudget.MaxEvidenceBytes)
+	classification, call, classificationOutcome, useTypedQuery := prepareTypedQuery(req, classification, s.tools != nil, s.agentBudget.MaxEvidenceBytes)
 
 	decision := Decision{}
 	var generation Generation
 	executionMode := "agent"
+	if classificationAttempted && !useTypedQuery {
+		executionMode = "agent_fallback"
+	}
 	if useTypedQuery {
 		result, stepErr := dbos.RunAsStep(ctx, func(stepCtx context.Context) (ToolResult, error) {
 			toolCtx, cancel := context.WithTimeout(telemetry.WithSpan(stepCtx, agentCtx), s.agentBudget.ToolTimeout)
@@ -640,6 +644,9 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 			return Finding{}, stepErr
 		}
 		generation = renderTypedQuery(classification, result)
+		generation.Budget.MaxTokens = s.agentBudget.MaxTokens
+		generation.Budget.TimeoutMillis = (s.agentBudget.ModelTimeout + s.agentBudget.ToolTimeout).Milliseconds()
+		generation.Budget.CostUSD, generation.Budget.CostAccounting = calculateCost(s.agentBudget, generation.Budget.InputTokens, generation.Budget.OutputTokens)
 		evidence = append(evidence, generation.Evidence...)
 		_, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
 			return "persisted", s.store.SaveEvidence(stepCtx, req.ID, evidence)
@@ -687,6 +694,9 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 
 	if generation.Budget.ExecutionMode == "" {
 		generation.Budget.ExecutionMode = executionMode
+	}
+	if classificationAttempted {
+		applyClassificationBudget(&generation.Budget, classification, classificationOutcome)
 	}
 	finding, err = dbos.RunAsStep(ctx, func(context.Context) (Finding, error) {
 		confidence := generation.Confidence
