@@ -96,10 +96,14 @@ func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, c
 	return s.runAgentLoopWithSteps(workflowSpan, req, decision, trigger, state, modelStep, toolStep, reviewStep)
 }
 
+const synthesisTokenReserve = 2048
+
 func estimateRequestTokens(request AgentRequest) int {
 	encoded, err := json.Marshal(request)
 	if err != nil {
-		return int(^uint(0) >> 1)
+		// Return a large sentinel that fails budget checks without overflowing
+		// when the synthesis reserve is added or the estimate is subtracted.
+		return int(^uint(0)>>1) / 2
 	}
 	// JSON byte count is a conservative, provider-independent approximation.
 	// Include per-message framing overhead; actual usage remains authoritative.
@@ -223,8 +227,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		}
 		request := AgentRequest{Messages: messages, Tools: tools, ToolChoice: toolChoice, ResponseFormat: finalResponseFormat()}
 		inputEstimate := estimateRequestTokens(request)
-		const synthesisReserve = 1024
-		if toolsAvailable && remainingTokens <= inputEstimate+synthesisReserve {
+		if toolsAvailable && remainingTokens <= inputEstimate+synthesisTokenReserve {
 			// Stop gathering evidence while enough budget remains for a final finding.
 			if needsEvidence {
 				return stop("token_limit_evidence_required"), nil
@@ -239,7 +242,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		}
 		outputBudget := remainingTokens - inputEstimate
 		if toolsAvailable {
-			outputBudget -= synthesisReserve
+			outputBudget -= synthesisTokenReserve
 		}
 		maxOutputTokens := min(outputBudget, outputLimit)
 		if maxOutputTokens <= 0 {

@@ -240,7 +240,7 @@ func TestAgentLoopReservesTokensForSynthesis(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
 	state := testAgentState(defaultTestBudget())
 	initial := AgentRequest{Messages: []AgentMessage{{Role: "system", Content: agentSystemPrompt()}, {Role: "user", Content: agentUserPrompt(Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Summary: "inspect"})}}, Tools: state.Definitions, ToolChoice: "auto", ResponseFormat: finalResponseFormat()}
-	state.Budget.MaxTokens = estimateRequestTokens(initial) + 1024 + 5
+	state.Budget.MaxTokens = estimateRequestTokens(initial) + synthesisTokenReserve + 5
 	calls := 0
 	modelStep := func(_ context.Context, _ int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
 		calls++
@@ -264,6 +264,13 @@ func TestAgentLoopReservesTokensForSynthesis(t *testing.T) {
 	}
 	if calls != 2 || generation.Budget.Outcome != "answered" {
 		t.Fatalf("expected completed synthesis within budget, calls=%d result=%#v", calls, generation)
+	}
+}
+
+func TestEstimateRequestTokensMarshalFailureFailsClosed(t *testing.T) {
+	estimate := estimateRequestTokens(AgentRequest{Tools: []ToolDefinition{{Function: ToolFunction{Parameters: map[string]any{"invalid": func() {}}}}}})
+	if estimate < int(^uint(0)>>1)/2 || estimate+synthesisTokenReserve <= estimate {
+		t.Fatalf("marshal failure estimate must fail budget checks without overflow: %d", estimate)
 	}
 }
 
