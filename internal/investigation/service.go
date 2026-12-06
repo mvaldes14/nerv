@@ -39,8 +39,13 @@ type Target struct {
 }
 
 type Evidence struct {
-	Source  string `json:"source"`
-	Summary string `json:"summary"`
+	Source       string          `json:"source"`
+	Summary      string          `json:"summary"`
+	Outcome      EvidenceOutcome `json:"outcome,omitempty"`
+	Scope        string          `json:"scope,omitempty"`
+	FailureStage string          `json:"failure_stage,omitempty"`
+	ErrorClass   string          `json:"error_class,omitempty"`
+	HTTPStatus   int             `json:"http_status,omitempty"`
 }
 
 type Decision struct {
@@ -57,6 +62,7 @@ type Generation struct {
 	Uncertainty       []string       `json:"uncertainty,omitempty"`
 	RecommendedAction string         `json:"recommended_action,omitempty"`
 	ToolsUsed         []string       `json:"tools_used,omitempty"`
+	AttemptedTools    []string       `json:"attempted_tools,omitempty"`
 	Evidence          []Evidence     `json:"evidence,omitempty"`
 	Provider          string         `json:"provider"`
 	Model             string         `json:"model"`
@@ -127,6 +133,7 @@ type Finding struct {
 	Uncertainty       []string       `json:"uncertainty,omitempty"`
 	RecommendedAction string         `json:"recommended_action,omitempty"`
 	ToolsUsed         []string       `json:"tools_used,omitempty"`
+	AttemptedTools    []string       `json:"attempted_tools,omitempty"`
 	Budget            BudgetMetadata `json:"budget"`
 	Provider          string         `json:"provider"`
 	Model             string         `json:"model"`
@@ -646,6 +653,7 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 			Uncertainty:       generation.Uncertainty,
 			RecommendedAction: generation.RecommendedAction,
 			ToolsUsed:         generation.ToolsUsed,
+			AttemptedTools:    generation.AttemptedTools,
 			Budget:            generation.Budget,
 			Provider:          generation.Provider,
 			Model:             generation.Model,

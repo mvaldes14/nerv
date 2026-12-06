@@ -12,6 +12,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -23,6 +24,29 @@ import (
 
 	"github.com/mvaldes14/nerv/internal/investigation"
 )
+
+func TestKubernetesToolFailureClassificationAndSanitization(t *testing.T) {
+	cases := []struct {
+		err    error
+		want   investigation.EvidenceOutcome
+		status int
+	}{
+		{apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "secret-name", errors.New("token=private")), investigation.EvidenceForbidden, 403},
+		{apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "missing"), investigation.EvidenceUnavailable, 404},
+		{apierrors.NewTimeoutError("slow", 1), investigation.EvidenceTimeout, 0},
+	}
+	client := NewWithClient(fake.NewClientset())
+	for _, tc := range cases {
+		outcome, _, _, status := classifyKubernetesToolError(tc.err)
+		if outcome != tc.want || status != tc.status {
+			t.Errorf("classification=(%q,%d), want (%q,%d)", outcome, status, tc.want, tc.status)
+		}
+		content := client.errorOutput(tc.err)
+		if strings.Contains(content, "private") || strings.Contains(content, "secret-name") {
+			t.Errorf("error output leaked details: %s", content)
+		}
+	}
+}
 
 func TestNormalizeOptionalNamespace(t *testing.T) {
 	for input, want := range map[string]string{"": "", "all": "", "ALL": "", " all ": "", "apps": "apps", " apps ": "apps"} {
@@ -245,7 +269,7 @@ func TestAgentResourceUtilizationAggregatesMetricsByWorkloadForAllNamespaceSenti
 func TestAgentResourceUtilizationReportsUnavailableMetricsAPI(t *testing.T) {
 	client := NewWithClient(fake.NewClientset())
 	result := client.Execute(context.Background(), investigation.ToolCall{ID: "utilization", Function: investigation.ToolCallFunction{Name: "get_resource_utilization", Arguments: `{"namespace":"","label_selector":"","name_contains":"","limit":20,"max_bytes":4096}`}})
-	if result.Error == "" || !strings.Contains(result.Error, "Metrics API is unavailable") {
+	if result.Outcome != investigation.EvidenceUnavailable || !strings.Contains(result.Content, `"error_class":"unavailable"`) {
 		t.Fatalf("unexpected result: %#v", result)
 	}
 }
@@ -343,7 +367,7 @@ func TestAgentResourceUtilizationSurfacesMetricsAPIErrors(t *testing.T) {
 	})
 	client := NewWithClients(fake.NewClientset(), dynamicClient)
 	result := client.Execute(context.Background(), investigation.ToolCall{ID: "failed-utilization", Function: investigation.ToolCallFunction{Name: "get_resource_utilization", Arguments: `{"namespace":"","label_selector":"","name_contains":"","limit":20,"max_bytes":4096}`}})
-	if result.Error == "" || !strings.Contains(result.Error, "metrics backend unavailable") || !strings.Contains(result.Content, `"ok":false`) {
+	if result.Outcome != investigation.EvidenceUnavailable || strings.Contains(result.Content, "metrics backend unavailable") || !strings.Contains(result.Content, `"ok":false`) {
 		t.Fatalf("Metrics API error was not surfaced: %#v", result)
 	}
 }

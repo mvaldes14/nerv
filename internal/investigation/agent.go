@@ -3,6 +3,7 @@ package investigation
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
@@ -70,11 +71,27 @@ type AgentLLM interface {
 	Complete(context.Context, AgentRequest) (AgentResponse, error)
 }
 
+type EvidenceOutcome string
+
+const (
+	EvidenceSuccess          EvidenceOutcome = "success"
+	EvidencePartial          EvidenceOutcome = "partial"
+	EvidenceUnavailable      EvidenceOutcome = "unavailable"
+	EvidenceForbidden        EvidenceOutcome = "forbidden"
+	EvidenceInvalidArguments EvidenceOutcome = "invalid_arguments"
+	EvidenceTimeout          EvidenceOutcome = "timeout"
+	EvidenceExecutionError   EvidenceOutcome = "execution_error"
+)
+
 type ToolResult struct {
-	CallID  string `json:"call_id"`
-	Name    string `json:"name"`
-	Content string `json:"content"`
-	Error   string `json:"error,omitempty"`
+	CallID       string          `json:"call_id"`
+	Name         string          `json:"name"`
+	Content      string          `json:"content"`
+	Error        string          `json:"error,omitempty"`
+	Outcome      EvidenceOutcome `json:"outcome,omitempty"`
+	FailureStage string          `json:"failure_stage,omitempty"`
+	ErrorClass   string          `json:"error_class,omitempty"`
+	HTTPStatus   int             `json:"http_status,omitempty"`
 }
 
 type ToolExecutor interface {
@@ -290,6 +307,20 @@ func validateCandidateQuality(answer structuredAnswer, toolsUsed []string, requi
 	return nil
 }
 
+func validateCapabilityGapFinding(answer structuredAnswer) error {
+	if answer.Confidence != "unknown" {
+		return fmt.Errorf("capability-gap finding without successful observations must use unknown confidence")
+	}
+	text := strings.ToLower(answer.Answer + " " + strings.Join(answer.Uncertainty, " "))
+	if !strings.Contains(text, "unavailable") && !strings.Contains(text, "could not") && !strings.Contains(text, "not available") && !strings.Contains(text, "not collected") && !strings.Contains(text, "unable to") {
+		return fmt.Errorf("finding without successful observations must state evidence is unavailable")
+	}
+	if regexp.MustCompile(`\b[0-9]+\b`).MatchString(answer.Answer) || strings.Contains(text, "healthy") || strings.Contains(text, "health is good") || strings.Contains(text, "most") || strings.Contains(text, "least") {
+		return fmt.Errorf("finding without successful observations contains unsupported current-state claim")
+	}
+	return nil
+}
+
 func validateEvidenceReferences(references, toolsUsed []string, triggerSource string) error {
 	allowed := make(map[string]bool, len(toolsUsed)+1)
 	for _, tool := range toolsUsed {
@@ -392,6 +423,87 @@ func finishReasonTruncated(reason string) bool {
 	default:
 		return false
 	}
+}
+
+func classifyEvidenceFailure(err error) EvidenceOutcome {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return EvidenceTimeout
+	}
+	message := strings.ToLower(err.Error())
+	if hasHTTPStatus(message, 403) || strings.Contains(message, "forbidden") {
+		return EvidenceForbidden
+	}
+	if strings.Contains(message, "invalid") || strings.Contains(message, "required") || strings.Contains(message, "unsupported") {
+		return EvidenceInvalidArguments
+	}
+	if hasHTTPStatus(message, 404) || strings.Contains(message, "unavailable") {
+		return EvidenceUnavailable
+	}
+	return EvidenceExecutionError
+}
+
+func hasHTTPStatus(message string, status int) bool {
+	pattern := regexp.MustCompile(fmt.Sprintf(`\b(?:http(?: status)?|status(?: code)?)\s*[:=]?\s*%d\b`, status))
+	return pattern.MatchString(message)
+}
+
+func inferToolOutcome(result ToolResult) EvidenceOutcome {
+	if result.Error != "" {
+		return classifyEvidenceFailure(errors.New(result.Error))
+	}
+	var value any
+	if err := json.Unmarshal([]byte(result.Content), &value); err != nil {
+		return EvidenceExecutionError
+	}
+	if toolOutputFailed(value) {
+		return EvidenceExecutionError
+	}
+	if toolOutputPartial(value) {
+		return EvidencePartial
+	}
+	return EvidenceSuccess
+}
+
+func toolOutputFailed(value any) bool {
+	switch object := value.(type) {
+	case map[string]any:
+		if ok, exists := object["ok"].(bool); exists && !ok {
+			return true
+		}
+		for _, child := range object {
+			if toolOutputFailed(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range object {
+			if toolOutputFailed(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func toolOutputPartial(value any) bool {
+	switch object := value.(type) {
+	case map[string]any:
+		for key, child := range object {
+			if (key == "truncated" && child == true) || (key == "count_complete" && child == false) {
+				return true
+			}
+			if toolOutputPartial(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range object {
+			if toolOutputPartial(child) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func toolCallError(call ToolCall, message string) ToolResult {

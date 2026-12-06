@@ -3,12 +3,14 @@ package kubernetes
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	kvalidation "k8s.io/apimachinery/pkg/util/validation"
@@ -155,12 +157,15 @@ func (c *Client) Execute(ctx context.Context, call investigation.ToolCall) inves
 	ctx, span := telemetry.StartTool(ctx, name, "function", call.ID)
 	result := investigation.ToolResult{CallID: call.ID, Name: name}
 	content, err := c.execute(ctx, name, call.Function.Arguments)
-	span.End(err, "")
 	if err != nil {
-		result.Error = err.Error()
+		result.Outcome, result.FailureStage, result.ErrorClass, result.HTTPStatus = classifyKubernetesToolError(err)
+		span.ToolFailure(string(result.Outcome), result.FailureStage, result.ErrorClass, result.HTTPStatus)
+		span.End(err, result.ErrorClass)
+		result.Error = string(result.Outcome)
 		result.Content = c.errorOutput(err)
 		return result
 	}
+	span.End(nil, "")
 	result.Content = content
 	return result
 }
@@ -512,8 +517,36 @@ func validateName(kind, value string) error {
 	return nil
 }
 
+func classifyKubernetesToolError(err error) (investigation.EvidenceOutcome, string, string, int) {
+	stage, class, status := "execute", "execution_error", 0
+	if apierrors.IsForbidden(err) {
+		return investigation.EvidenceForbidden, stage, "forbidden", 403
+	}
+	if apierrors.IsNotFound(err) {
+		return investigation.EvidenceUnavailable, stage, "not_found", 404
+	}
+	if apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || errors.Is(err, context.DeadlineExceeded) {
+		return investigation.EvidenceTimeout, stage, "timeout", 0
+	}
+	if apierrors.IsBadRequest(err) || apierrors.IsInvalid(err) {
+		return investigation.EvidenceInvalidArguments, "validate", "invalid_arguments", 400
+	}
+	if apierrors.IsServiceUnavailable(err) {
+		return investigation.EvidenceUnavailable, stage, "unavailable", 503
+	}
+	message := strings.ToLower(err.Error())
+	if strings.Contains(message, "unavailable") {
+		return investigation.EvidenceUnavailable, stage, "unavailable", 0
+	}
+	if strings.Contains(message, "invalid") || strings.Contains(message, "unsupported") || strings.Contains(message, "must be") || strings.Contains(message, "required") {
+		return investigation.EvidenceInvalidArguments, "validate", "invalid_arguments", 0
+	}
+	return investigation.EvidenceExecutionError, stage, class, status
+}
+
 func (c *Client) errorOutput(err error) string {
-	data, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
+	outcome, stage, class, status := classifyKubernetesToolError(err)
+	data, _ := json.Marshal(map[string]any{"ok": false, "outcome": outcome, "failure_stage": stage, "error_class": class, "http_status": status})
 	return boundJSONBytes(data, min(c.maxToolBytes, 4096))
 }
 
