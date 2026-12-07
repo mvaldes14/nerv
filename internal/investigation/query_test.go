@@ -445,3 +445,31 @@ func TestInvalidClassifierOutputRetainsProviderUsage(t *testing.T) {
 		t.Fatalf("invalid classifier output lost usage: %+v err=%v", got, err)
 	}
 }
+
+func TestAdvisoryClassificationDoesNotPrepareKubernetesTool(t *testing.T) {
+	req := Request{Source: SourceHTTPAsk, Question: "What should I do about ClickHouse warnings involving a mismatch between the process user and data directory owner, disabled rseq, and disabled Linux delay accounting?"}
+	classification := QueryClassification{Intent: QueryIntentAdvisory, Recognized: true}
+	if !isAdvisoryRequest(req, classification) {
+		t.Fatal("supplied-observation advice not recognized")
+	}
+	_, call, outcome, execute := prepareTypedQuery(req, classification, true, 8192)
+	if execute || call.Function.Name != "" || outcome != "recognized" {
+		t.Fatalf("advice prepared a live query: %+v %s", call, outcome)
+	}
+	for _, tc := range []struct {
+		req Request
+		classification QueryClassification
+	}{
+		{Request{Source: SourceHTTPAlert}, classification},
+		{Request{Source: SourceKubernetesDetector}, classification},
+		{Request{Source: SourceHTTPAsk, Target: &Target{Namespace: "apps", Name: "api"}}, classification},
+		{req, QueryClassification{Intent: QueryIntentAdvisory, Recognized: true, Ambiguous: true}},
+		{req, QueryClassification{Intent: QueryIntentAdvisory, Recognized: true, Arguments: QueryArguments{Namespace: "apps"}}},
+		{req, QueryClassification{Intent: QueryIntentUnknown}},
+		{req, QueryClassification{Intent: QueryIntentPodCount, Recognized: true}},
+	} {
+		if isAdvisoryRequest(tc.req, tc.classification) {
+			t.Fatalf("unsafe or unsupported request treated as advisory: %+v", tc)
+		}
+	}
+}

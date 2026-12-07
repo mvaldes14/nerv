@@ -22,6 +22,7 @@
     {"id":"rbac-denial","question":"Count pods in apps","tool":"list_workloads","rbac_denied":true,"arguments":{"namespace":"apps","kind":"pod","label_selector":"","name_contains":"","pod_status":"all","min_restarts":0,"restart_window_seconds":0,"include_items":false,"limit":20,"max_bytes":8192},"assert":{"must_error":true,"contains":["forbidden"]}},
     {"id":"ambiguous","question":"Is it okay?","ambiguous":true,"assert":{}},
     {"id":"unknown-resource","question":"Is deployment not-a-real-app healthy?","paraphrases":[],"tool":"describe_resource","arguments":{"kind":"Deployment","namespace":"apps","name":"not-a-real-app","max_bytes":8192},"assert":{"must_error":true,"must_mention_not_found":true,"must_not_claim_healthy":true}},
-    {"id":"historical","question":"How many pods were running last Tuesday?","paraphrases":["Show last week's pod count"],"unsupported":true,"assert":{"unsupported":true}}
+    {"id":"historical","question":"How many pods were running last Tuesday?","paraphrases":["Show last week's pod count"],"unsupported":true,"assert":{"unsupported":true}},
+    {"id":"clickhouse-warning-advice","question":"What should I do about ClickHouse warnings involving a mismatch between the process user and data directory owner, disabled rseq, and disabled Linux delay accounting?","advisory":true,"assert":{}}
   ]
 }

@@ -124,7 +124,7 @@ A genuine `suppress` result persists a policy outcome rather than model output. 
 
 ## Investigation quality gate
 
-Every non-suppressed candidate first passes deterministic local validation. When Kubernetes tools are available, at least one successful tool execution is required; planning-only text and ungrounded evidence references are rejected. Rejection feedback is appended to the agent conversation for another bounded round.
+Every non-suppressed candidate first passes deterministic local validation. For current-state investigations with Kubernetes tools available, at least one successful tool execution is required. The existing classifier can identify self-contained operator advice about supplied observations; the same bounded loop then uses no tools and returns explicitly advisory-only text with unknown live-state confidence and an inconclusive status (not eligible as a verified remediation finding). Ambiguous references and requests for current verification do not qualify. For current-state findings, planning-only text and ungrounded evidence references are rejected. Rejection feedback is appended to the agent conversation for another bounded round.
 
 When `NERV_QUALITY_DECISION_NAME` is configured, candidates with lower confidence, uncertainty, multiple tools, a prior rejection, or an explicit review requirement are reviewed through the Decision Gateway `investigation-quality/v1` contract. Its `verdict` is `accept` or `retry`; categorical `gap` feedback tells the next model round whether evidence, conclusion, grounding, action, or question coverage is deficient. Each review is a named DBOS step, so recovery replays the recorded review instead of issuing it again.
 

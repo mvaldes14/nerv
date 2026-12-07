@@ -33,6 +33,7 @@ type Scenario struct {
 	Tool               string         `json:"tool"`
 	TypedIntent        string         `json:"typed_intent"`
 	TypedResource      string         `json:"typed_resource"`
+	Advisory           bool           `json:"advisory"`
 	Unsupported        bool           `json:"unsupported"`
 	Ambiguous          bool           `json:"ambiguous"`
 	MetricsUnavailable bool           `json:"metrics_unavailable"`
