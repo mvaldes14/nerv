@@ -427,8 +427,10 @@ type typedHealthResult struct {
 	StatefulSets  typedHealthSection `json:"statefulsets"`
 	DaemonSets    typedHealthSection `json:"daemonsets"`
 	WarningEvents struct {
-		Coverage     typedCoverage `json:"coverage"`
-		MatchedCount int           `json:"matched_count"`
+		Coverage      typedCoverage `json:"coverage"`
+		MatchedCount  int           `json:"matched_count"`
+		ReturnedCount int           `json:"returned_count"`
+		Truncated     bool          `json:"truncated"`
 	} `json:"warning_events"`
 	Limitations []string `json:"limitations"`
 }
@@ -516,7 +518,7 @@ func renderTypedQuery(classification QueryClassification, result ToolResult) Gen
 	// These renderers distinguish complete counts from bounded detail rows
 	// and can report usable observations even when coverage is partial.
 	usablePartial := outcome == EvidencePartial && result.Error == "" && len(result.Content) > 0 &&
-		(classification.Intent == QueryIntentPodResourceLeaders || classification.Intent == QueryIntentWarningEvents || classification.Intent == QueryIntentPodCount || classification.Intent == QueryIntentPodIssues || classification.Intent == QueryIntentFluxNotReady || classification.Intent == QueryIntentResourceRanking)
+		(classification.Intent == QueryIntentPodResourceLeaders || classification.Intent == QueryIntentWarningEvents || classification.Intent == QueryIntentPodCount || classification.Intent == QueryIntentPodIssues || classification.Intent == QueryIntentFluxNotReady || classification.Intent == QueryIntentResourceRanking || classification.Intent == QueryIntentClusterHealth || classification.Intent == QueryIntentDegradedWorkloads)
 	if outcome != EvidenceSuccess && !usablePartial {
 		if classification.Intent == QueryIntentPodResourceLeaders && outcome == EvidenceUnavailable {
 			generation.Answer = "Unable to answer Pod resource usage because the Kubernetes Metrics API is unavailable."
@@ -818,20 +820,63 @@ func renderClusterHealth(generation *Generation, raw json.RawMessage) error {
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return err
 	}
+	covered := func(coverage typedCoverage) bool {
+		return coverage.Complete && coverage.Outcome == string(EvidenceSuccess)
+	}
 	sections := []typedCoverage{result.Nodes.Coverage, result.Pods.Coverage, result.Deployments.Coverage, result.StatefulSets.Coverage, result.DaemonSets.Coverage, result.WarningEvents.Coverage}
 	complete := result.Complete
 	for _, coverage := range sections {
-		complete = complete && coverage.Complete && coverage.Outcome == string(EvidenceSuccess)
+		complete = complete && covered(coverage)
 	}
 	status := "incomplete"
 	if complete {
-		if result.Nodes.NotReady == 0 && result.Pods.UnhealthyCount == 0 && result.Deployments.Degraded == 0 && result.StatefulSets.Degraded == 0 && result.DaemonSets.Degraded == 0 && result.WarningEvents.MatchedCount == 0 {
-			status = "healthy for observed Kubernetes API state"
-		} else {
+		if result.Nodes.NotReady != 0 || result.Pods.UnhealthyCount != 0 || result.Deployments.Degraded != 0 || result.StatefulSets.Degraded != 0 || result.DaemonSets.Degraded != 0 {
 			status = "degraded"
+		} else if result.WarningEvents.MatchedCount > 0 {
+			status = "healthy for observed Kubernetes API state, with retained warnings"
+		} else {
+			status = "healthy for observed Kubernetes API state"
 		}
 	}
-	generation.Answer = fmt.Sprintf("Cluster health is %s. Nodes: %d total, %d not ready. Pods: %d total, %d running, %d ready, %d pending, %d failed, %d succeeded, %d terminating. Degraded workloads: %d Deployments, %d StatefulSets, %d DaemonSets. Warning events: %d.", status, result.Nodes.Total, result.Nodes.NotReady, result.Pods.Total, result.Pods.Running, result.Pods.Ready, result.Pods.Pending, result.Pods.Failed, result.Pods.Succeeded, result.Pods.Terminating, result.Deployments.Degraded, result.StatefulSets.Degraded, result.DaemonSets.Degraded, result.WarningEvents.MatchedCount)
+	parts := []string{fmt.Sprintf("Cluster health is %s.", status)}
+	if covered(result.Nodes.Coverage) {
+		parts = append(parts, fmt.Sprintf("Nodes: %d total, %d not ready.", result.Nodes.Total, result.Nodes.NotReady))
+	} else {
+		parts = append(parts, "Nodes: complete counts unavailable.")
+	}
+	if covered(result.Pods.Coverage) {
+		parts = append(parts, fmt.Sprintf("Pods: %d total, %d running, %d ready, %d pending, %d failed, %d succeeded, %d terminating.", result.Pods.Total, result.Pods.Running, result.Pods.Ready, result.Pods.Pending, result.Pods.Failed, result.Pods.Succeeded, result.Pods.Terminating))
+	} else {
+		parts = append(parts, "Pods: complete counts unavailable.")
+	}
+	degraded := []string{}
+	for _, item := range []struct {
+		name string
+		section typedHealthSection
+	}{
+		{"Deployments", result.Deployments},
+		{"StatefulSets", result.StatefulSets},
+		{"DaemonSets", result.DaemonSets},
+	} {
+		if covered(item.section.Coverage) {
+			degraded = append(degraded, fmt.Sprintf("%d %s", item.section.Degraded, item.name))
+		} else {
+			degraded = append(degraded, item.name+" count unavailable")
+		}
+	}
+	parts = append(parts, "Degraded workloads: "+strings.Join(degraded, ", ")+".")
+	if covered(result.WarningEvents.Coverage) {
+		parts = append(parts, fmt.Sprintf("Warning events: %d retained records.", result.WarningEvents.MatchedCount))
+		if result.WarningEvents.Truncated {
+			parts = append(parts, fmt.Sprintf("Retained evidence includes details for %d of %d records; the count is complete.", result.WarningEvents.ReturnedCount, result.WarningEvents.MatchedCount))
+		}
+		if result.WarningEvents.MatchedCount > 0 {
+			parts = append(parts, "Retained warnings alone do not establish active failures.")
+		}
+	} else {
+		parts = append(parts, "Warning events: complete count unavailable.")
+	}
+	generation.Answer = strings.Join(parts, " ")
 	if !complete {
 		generation.Confidence = "low"
 		generation.Uncertainty = []string{"One or more Kubernetes API sections were incomplete; healthy status and complete cluster-wide counts are not claimed."}
