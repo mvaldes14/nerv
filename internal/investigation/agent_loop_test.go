@@ -717,7 +717,14 @@ func TestAgentLoopAnswersSuppliedClickHouseWarningsWithoutLiveTools(t *testing.T
 		if round != 1 || len(request.Tools) != 0 || request.ToolChoice != "none" || !strings.Contains(request.Messages[0].Content, "no live tools") {
 			t.Fatalf("advice used live-tool planning: %+v", request)
 		}
-		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"If the reported owner mismatch is present, check the effective process UID/GID, volume ownership and security context before changing permissions. Disabled rseq is a performance optimization warning; disabled delay accounting limits I/O wait metrics. Neither alone proves an outage;","confidence":"medium","uncertainty":["Current state not verified."],"recommended_action":"Prioritize read-only ownership checks; change kernel settings only if the performance or telemetry benefit justifies it.","evidence_used":["http.ask"]}`}, Usage: TokenUsage{TotalTokens: 400}}, nil
+		format := request.ResponseFormat.(map[string]any)["json_schema"].(map[string]any)["schema"].(map[string]any)
+		properties := format["properties"].(map[string]any)
+		if len(properties) != 3 || properties["confidence"] != nil || properties["evidence_used"] != nil {
+			t.Fatalf("advisory asks model for server-owned metadata: %+v", properties)
+		}
+		// Regression: a provider returning the literal label that previously
+		// caused round_limit must not discard otherwise valid advisory text.
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"If the reported owner mismatch is present, check the effective process UID/GID, volume ownership and security context before changing permissions. Disabled rseq is a performance optimization warning; disabled delay accounting limits I/O wait metrics. Neither alone proves an outage;","confidence":"medium","uncertainty":["Current state not verified."],"recommended_action":"Prioritize read-only ownership checks; change kernel settings only if the performance or telemetry benefit justifies it.","evidence_used":["operator trigger"]}`}, Usage: TokenUsage{TotalTokens: 400}}, nil
 	}
 	reviewer := func(context.Context, int, QualityCandidate) (QualityReview, error) {
 		t.Fatal("optional reviewer should not review unverified advice")

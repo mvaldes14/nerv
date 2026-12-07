@@ -238,7 +238,7 @@ func evaluate(ctx context.Context, service *investigation.Service, fixture *reco
 	expectedAdvice := tc.Advisory && out.ExecutionMode == "advisory" && out.Outcome == "inconclusive" && out.StopReason == "advisory_only"
 	if tc.Advisory {
 		text := strings.ToLower(out.Answer + " " + finding.RecommendedAction)
-		if !expectedAdvice || out.ToolCallsUsed != 0 || len(out.ToolCalls) != 0 || finding.Confidence != "unknown" || !strings.Contains(text, "no live cluster verification") || !hasAny(text, "owner", "permission") || !strings.Contains(text, "rseq") || !strings.Contains(text, "delay accounting") {
+		if !expectedAdvice || out.ToolCallsUsed != 0 || len(out.ToolCalls) != 0 || finding.Budget.ValidationFailures != 0 || finding.Budget.RoundsUsed != 1 || finding.Confidence != "unknown" || !strings.Contains(text, "no live cluster verification") || !hasAny(text, "owner", "permission") || !strings.Contains(text, "rseq") || !strings.Contains(text, "delay accounting") {
 			out.Failures = append(out.Failures, "expected useful conditional advice on all three supplied warnings without live tools")
 		}
 	}
