@@ -84,3 +84,29 @@ func TestMissingResourceConfigDoesNotNeedMetricsAndDistinguishesZero(t *testing.
 		t.Fatalf("zero configuration conflated with absence: %+v", usage)
 	}
 }
+
+
+func TestRankingRejectsConflictingDuplicateSamplesAndNegativeUsage(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "apps"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "duplicate"}, {Name: "negative"}, {Name: "valid"}}}}
+	metrics := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{podMetricsGVR: "PodMetricsList"})
+	metric := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "metrics.k8s.io/v1beta1", "kind": "PodMetrics", "metadata": map[string]any{"name": "api", "namespace": "apps"},
+		"containers": []any{
+			map[string]any{"name": "duplicate", "usage": map[string]any{"cpu": "999m", "memory": "1Gi"}},
+			map[string]any{"name": "duplicate", "usage": map[string]any{"cpu": "1m", "memory": "1Mi"}},
+			map[string]any{"name": "negative", "usage": map[string]any{"cpu": "-1m", "memory": "1Mi"}},
+			map[string]any{"name": "valid", "usage": map[string]any{"cpu": "0", "memory": "2Mi"}},
+		},
+	}}
+	if err := metrics.Tracker().Create(podMetricsGVR, metric, "apps"); err != nil {
+		t.Fatal(err)
+	}
+	client := NewWithClients(fake.NewClientset(pod), metrics)
+	got, err := client.getResourceUtilization(context.Background(), utilizationArgs{Namespace: "apps", Limit: 1, rankKind: "pod", rankMetric: "cpu"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Ranking.Complete || got.Ranking.MeasuredContainers != 1 || got.InvalidUsageCount != 3 || len(got.Ranking.Items) != 1 || got.Ranking.Items[0].CPU.Usage != 0 || got.Ranking.Items[0].Memory.Usage != 2*1024*1024 {
+		t.Fatalf("ambiguous or negative samples were aggregated: %+v", got.Ranking)
+	}
+}

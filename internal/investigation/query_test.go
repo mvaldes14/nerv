@@ -393,3 +393,20 @@ func TestTypedResourceRankingUsesOneToolAndQualifiesCoverage(t *testing.T) {
 		}
 	}
 }
+
+
+func TestTypedRankingRejectsWrongMetricAndDuplicateOrMisorderedRows(t *testing.T) {
+	classification := QueryClassification{Intent: QueryIntentResourceRanking, Recognized: true, Arguments: QueryArguments{Namespace: "apps", WorkloadKind: "pod", Resource: "memory", RankLimit: 2}}
+	prefix := `{"ok":true,"result":{"kind":"pod","metric":"memory","order":"descending","complete":true,"scan_complete":true,"eligible_pods":2,"measured_pods":2,"requested_limit":2,"observed_count":2,"returned_count":2,"truncated":false,"items":`
+	for _, rows := range []string{
+		`[{"kind":"Pod","namespace":"apps","name":"a","cpu_millicores":{"usage":90}},{"kind":"Pod","namespace":"apps","name":"b","cpu_millicores":{"usage":10}}]`,
+		`[{"kind":"Pod","namespace":"apps","name":"a","memory_bytes":{"usage":1}},{"kind":"Pod","namespace":"apps","name":"b","memory_bytes":{"usage":2}}]`,
+		`[{"kind":"Pod","namespace":"apps","name":"b","memory_bytes":{"usage":2}},{"kind":"Pod","namespace":"apps","name":"b","memory_bytes":{"usage":1}}]`,
+		`[{"kind":"Pod","namespace":"apps","name":"b","memory_bytes":{"usage":1}},{"kind":"Pod","namespace":"apps","name":"a","memory_bytes":{"usage":1}}]`,
+	} {
+		got := renderTypedQuery(classification, ToolResult{Name: "rank_resource_usage", Content: prefix+rows+"}}"})
+		if got.Budget.Outcome != "inconclusive" {
+			t.Fatalf("accepted malformed ranking: %+v", got)
+		}
+	}
+}

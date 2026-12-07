@@ -124,6 +124,24 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 	unmatchedMetricContainerCount := 0
 	invalidUsageCount := 0
 	seenContainers := map[string]bool{}
+	// Count identities before aggregation, so conflicting duplicate samples
+	// cannot make the first arbitrary occurrence a ranking observation.
+	containerOccurrences := map[string]int{}
+	for i := range metrics.Items {
+		metric := &metrics.Items[i]
+		podKey := metric.GetNamespace() + "/" + metric.GetName()
+		if _, selected := selectedPods[podKey]; !selected {
+			continue
+		}
+		containers, _, _ := unstructured.NestedSlice(metric.Object, "containers")
+		for _, raw := range containers {
+			if container, ok := raw.(map[string]any); ok {
+				if name, ok := container["name"].(string); ok && name != "" {
+					containerOccurrences[podKey+"\x00"+name]++
+				}
+			}
+		}
+	}
 	eligibleContainers := 0
 	for key := range selectedPods {
 		eligibleContainers += len(podByKey[key].Spec.Containers)
@@ -173,7 +191,7 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 				continue
 			}
 			containerKey := podKey + "\x00" + name
-			if seenContainers[containerKey] {
+			if containerOccurrences[containerKey] != 1 {
 				invalidUsageCount++
 				continue
 			}

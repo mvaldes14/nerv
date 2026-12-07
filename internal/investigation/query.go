@@ -696,6 +696,8 @@ func renderResourceRanking(generation *Generation, args QueryArguments, raw json
 	complete := *result.Complete && *result.ScanComplete
 	lines := []string{fmt.Sprintf("Top %d observed %s%s by current %s usage%s. Pod metric coverage: %d/%d in the scanned scope.", result.ReturnedCount, result.Kind, plural(result.ReturnedCount), strings.ToUpper(result.Metric), queryScope(args.Namespace, args.NameContains, args.LabelSelector), result.MeasuredPods, result.EligiblePods)}
 	previous := int64(-1)
+	previousIdentity := ""
+	seenIdentities := map[string]bool{}
 	for i, item := range result.Items {
 		if item.Kind == "" || item.Namespace == "" || item.Name == "" || (args.Namespace != "" && item.Namespace != args.Namespace) {
 			return fmt.Errorf("invalid ranking identity")
@@ -707,6 +709,13 @@ func renderResourceRanking(generation *Generation, args QueryArguments, raw json
 		if usage == nil || *usage < 0 || (previous >= 0 && *usage > previous) {
 			return fmt.Errorf("invalid ranking usage or order")
 		}
+		identity := item.Namespace + "\x00" + item.Name + "\x00" + item.Kind
+		if (args.WorkloadKind == "pod" && item.Kind != "Pod") || seenIdentities[identity] ||
+			(previous == *usage && identity <= previousIdentity) {
+			return fmt.Errorf("invalid ranking identity or tie order")
+		}
+		seenIdentities[identity] = true
+		previousIdentity = identity
 		previous = *usage
 		formatted := fmt.Sprintf("%d millicores", *usage)
 		if args.Resource == "memory" {
