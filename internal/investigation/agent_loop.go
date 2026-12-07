@@ -142,6 +142,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 	lastRejectedCandidate := ""
 	lastRejectedToolCount := -1
 	needsEvidence := false
+	collectionRetry := false
 	requiredEvidenceTool := ""
 	reviewerExhaustedTools := false
 	synthesisLocked := false
@@ -165,6 +166,10 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		budget.RequiredEvidenceTool = requiredEvidenceTool
 		answer := fmt.Sprintf("Investigation stopped before a complete finding was produced (%s).", reason)
 		action := "Review the retained observations and narrow the question if further evidence is needed."
+		if reason == "evidence_collection_not_started" {
+			answer = "Investigation could not start evidence collection: the model did not request an approved Kubernetes tool."
+			action = "Check model tool-calling support and Agent Gateway request handling before retrying."
+		}
 		if strings.HasPrefix(reason, "token_limit") {
 			answer = fmt.Sprintf("Investigation stopped to stay within its token budget (%d/%d tokens consumed); the next request or required evidence could not fit.", budget.TotalTokens, limits.MaxTokens)
 		}
@@ -214,10 +219,16 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		tools := definitions
 		toolChoice := any("auto")
 		toolsAvailable := !advisory && !synthesisLocked && !reviewerExhaustedTools && round < limits.MaxRounds && budget.ToolCallsUsed < limits.MaxToolCalls
+		// A rejected zero-evidence answer gets one collection-only repair,
+		// not repeated requests to write the same unsupported conclusion.
+		mustCollect := collectionRetry && len(attemptedTools) == 0
+		if mustCollect && !toolsAvailable {
+			return stop("evidence_collection_not_started"), nil
+		}
 		if needsEvidence && !toolsAvailable {
 			return stop("evidence_required"), nil
 		}
-		if needsEvidence {
+		if needsEvidence || mustCollect {
 			toolChoice = "required"
 			if requiredEvidenceTool != "" {
 				toolChoice = forcedToolChoice(requiredEvidenceTool)
@@ -239,10 +250,14 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			}
 		}
 		request := AgentRequest{Messages: messages, Tools: tools, ToolChoice: toolChoice, ResponseFormat: findingResponseFormat(advisory)}
+		if mustCollect {
+			// Do not request final JSON while requiring a native tool call.
+			request.ResponseFormat = nil
+		}
 		inputEstimate := estimateRequestTokens(request)
 		if toolsAvailable && remainingTokens <= inputEstimate+synthesisTokenReserve {
 			// Stop gathering evidence while enough budget remains for a final finding.
-			if needsEvidence {
+			if needsEvidence || mustCollect {
 				return stop("token_limit_evidence_required"), nil
 			}
 			toolsAvailable = false
@@ -305,6 +320,9 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		}
 		if finishReasonTruncated(response.FinishReason) {
 			budget.OutputTruncations++
+			if mustCollect {
+				return stop("model_output_limit"), nil
+			}
 			if round == limits.MaxRounds {
 				return stop("model_output_limit"), nil
 			}
@@ -314,6 +332,9 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		messages = append(messages, response.Message)
 
 		if len(response.Message.ToolCalls) == 0 {
+			if mustCollect {
+				return stop("evidence_collection_not_started"), nil
+			}
 			// A rephrased answer cannot satisfy an explicit evidence request.
 			if needsEvidence {
 				return stop("no_progress"), nil
@@ -350,6 +371,10 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				budget.LastValidationError = boundedDiagnosticText(parseErr.Error(), 256)
 				lastRejectedCandidate, lastRejectedToolCount = candidateText, budget.ToolCallsUsed
 				instruction := "Return only a complete grounded structured finding or request approved tools."
+				if requireExecutedEvidence && len(attemptedTools) == 0 && toolsAvailable && !collectionRetry {
+					collectionRetry = true
+					instruction = "Collect relevant evidence now by calling an approved read-only tool. Choose the tool and arguments from the supplied definitions; do not produce a final finding yet."
+				}
 				if advisory {
 					instruction = "Return a complete structured conditional answer to the supplied observations, with concrete next steps, no live-state claims and no tool calls. Return only answer, uncertainty, and recommended_action."
 				}
@@ -582,6 +607,9 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 					}
 				}
 			}
+		}
+		if mustCollect && len(attemptedTools) == 0 {
+			return stop("evidence_collection_not_started"), nil
 		}
 	}
 	return stop("round_limit"), nil

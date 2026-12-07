@@ -744,7 +744,7 @@ func TestAgentLoopStillRejectsZeroToolLiveFinding(t *testing.T) {
 		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The cluster is healthy.","confidence":"high","uncertainty":[],"recommended_action":"No changes.","evidence_used":["http.ask"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 	}
 	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Source: SourceHTTPAsk, Question: "Is the cluster healthy now?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, state, modelStep, nil)
-	if err != nil || got.Budget.Outcome == "answered" || got.Budget.ExecutionMode == "advisory" || got.Budget.ValidationFailures == 0 || !strings.Contains(got.Budget.LastValidationError, "successful investigation tool") || strings.Contains(got.Answer, "The cluster is healthy.") {
+	if err != nil || got.Budget.Outcome == "answered" || got.Budget.ExecutionMode == "advisory" || got.Budget.ValidationFailures != 1 || got.Budget.RoundsUsed != 2 || got.Budget.StopReason != "evidence_collection_not_started" || !strings.Contains(got.Budget.LastValidationError, "successful investigation tool") || strings.Contains(got.Answer, "The cluster is healthy.") {
 		t.Fatalf("live-state evidence requirement weakened: %+v err=%v", got, err)
 	}
 }
@@ -761,5 +761,41 @@ func TestAdvisoryRejectsProviderTruncationEvenWithValidJSON(t *testing.T) {
 	got, err := service.runAgentLoopWithSteps(context.Background(), req, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: req.Question}, state, modelStep, nil)
 	if err != nil || got.Budget.StopReason != "model_output_limit" || got.Budget.OutputTruncations != 1 || strings.Contains(got.Answer, "Check the reported ownership mismatch") {
 		t.Fatalf("actual provider truncation was accepted: %+v err=%v", got, err)
+	}
+}
+
+func TestAgentFallbackRecoversMissingEvidenceWithCollectionOnlyRetry(t *testing.T) {
+	service := &Service{tools: markerToolExecutor{}}
+	state := testAgentState(defaultTestBudget())
+	state.Classification = QueryClassification{Intent: QueryIntentPodIssues, Recognized: true, Arguments: QueryArguments{PodState: "restarting"}}
+	req := Request{Source: SourceHTTPAsk, Question: "Are there any workloads experiencing repeated container restarts, and what might be causing them?"}
+	modelStep := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
+		switch round {
+		case 1:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Repeated restarts may indicate probe failures.","confidence":"unknown","uncertainty":["No observations."],"recommended_action":"Inspect Pod status.","evidence_used":["http.ask"]}`}, FinishReason: "stop", Usage: TokenUsage{TotalTokens: 100}}, nil
+		case 2:
+			if request.ToolChoice != "required" || request.ResponseFormat != nil || len(request.Tools) != len(state.Definitions) || !strings.Contains(request.Messages[len(request.Messages)-1].Content, "Collect relevant evidence now") {
+				t.Fatalf("missing collection-only recovery: %+v", request)
+			}
+			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "restart-discovery", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{"kind":"pod","pod_status":"restarting","min_restarts":2,"restart_window_seconds":600,"include_items":true}`}}}}, FinishReason: "tool_calls", Usage: TokenUsage{TotalTokens: 100}}, nil
+		case 3:
+			if request.ToolChoice != "auto" || request.ResponseFormat == nil {
+				t.Fatalf("normal synthesis not restored after collection: %+v", request)
+			}
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Observed Pod 'apps/api-0' has repeated restarts and a reported CrashLoopBackOff. The last termination was OOMKilled; memory pressure is a possible cause, but further investigation is needed.","confidence":"medium","uncertainty":["Root cause not independently verified."],"recommended_action":"Review memory limits and previous logs.","evidence_used":["list_workloads"]}`}, FinishReason: "stop", Usage: TokenUsage{TotalTokens: 100}}, nil
+		default:
+			t.Fatalf("unexpected extra round %d", round)
+			return AgentResponse{}, nil
+		}
+	}
+	toolStep := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+		if call.Function.Name != "list_workloads" || !strings.Contains(call.Function.Arguments, `"pod_status":"restarting"`) {
+			t.Fatalf("unexpected tool: %+v", call)
+		}
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"matched_count":1,"count_complete":true,"items":[{"resource":{"namespace":"apps","name":"api-0","kind":"Pod"},"restart_count":5,"reason":"CrashLoopBackOff","last_termination_reason":"OOMKilled"}]}}`}), nil
+	}
+	got, err := service.runAgentLoopWithSteps(context.Background(), req, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: req.Question}, state, modelStep, toolStep)
+	if err != nil || got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 3 || got.Budget.ToolCallsUsed != 1 || got.Budget.ValidationFailures != 1 || !strings.Contains(got.Answer, "OOMKilled") {
+		t.Fatalf("recovery failed: %+v err=%v", got, err)
 	}
 }
