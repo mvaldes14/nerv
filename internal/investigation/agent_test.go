@@ -222,3 +222,31 @@ func TestStructuredAnswerDoesNotInferTruncationFromPunctuation(t *testing.T) {
 		}
 	}
 }
+
+func TestAdvisoryMetadataIsServerOwned(t *testing.T) {
+	for _, content := range []string{
+		`{"answer":"Check the reported volume ownership.","uncertainty":[],"recommended_action":"Compare effective UID and directory ownership."}`,
+		`{"answer":"Check the reported volume ownership.","uncertainty":[],"recommended_action":"Compare effective UID and directory ownership.","confidence":"high","evidence_used":["operator trigger"]}`,
+		`{"answer":"Check the reported volume ownership.","uncertainty":[],"recommended_action":"Compare effective UID and directory ownership.","confidence":"high","evidence_used":["get_pod_logs"]}`,
+	} {
+		got, err := parseFinding(content, true)
+		if err != nil || got.Confidence != "unknown" || len(got.EvidenceUsed) != 0 {
+			t.Fatalf("advice depends on model-generated provenance: %+v err=%v", got, err)
+		}
+	}
+	for _, content := range []string{
+		`{"answer":"Unfinished JSON`,
+		`{"answer":"","uncertainty":[],"recommended_action":"Check ownership."}`,
+		`{"answer":"Check ownership.","uncertainty":[],"recommended_action":""}`,
+		`{"answer":"Check ownership.","uncertainty":[],"recommended_action":"Check UID.","unexpected":true}`,
+	} {
+		if _, err := parseFinding(content, true); err == nil {
+			t.Fatalf("malformed advisory accepted: %s", content)
+		}
+	}
+	format := finalResponseFormat()["json_schema"].(map[string]any)["schema"].(map[string]any)
+	properties := format["properties"].(map[string]any)
+	if len(properties) != 5 || properties["confidence"] == nil || properties["evidence_used"] == nil {
+		t.Fatalf("live finding schema weakened: %+v", properties)
+	}
+}
