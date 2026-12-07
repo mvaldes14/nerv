@@ -88,6 +88,7 @@ type resourceRankingResult struct {
 	Order                     string                `json:"order"`
 	ObservedAt                time.Time             `json:"observed_at"`
 	Complete                  bool                  `json:"complete"`
+	CountComplete             bool                  `json:"count_complete"`
 	ScanComplete              bool                  `json:"scan_complete"`
 	EligiblePods              int                   `json:"eligible_pods"`
 	MeasuredPods              int                   `json:"measured_pods"`

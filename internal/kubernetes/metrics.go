@@ -285,6 +285,7 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 			InvalidUsageCount: invalidUsageCount, RequestedLimit: args.Limit,
 			ObservedCount: len(ranked), Samples: sampleTimes,
 		}
+		ranking.CountComplete = ranking.Complete
 		ranking.Items = ranked[:min(len(ranked), args.Limit)]
 		ranking.ReturnedCount = len(ranking.Items)
 		result.Ranking = &ranking
