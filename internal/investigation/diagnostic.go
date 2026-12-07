@@ -19,12 +19,20 @@ type diagnosticPlan struct {
 	Calls  []ToolCall
 }
 
+// Match complete DNS-style names, not substrings of resource names.
+// A trailing sentence period is punctuation, not part of a valid DNS name.
+var diagnosticNameToken = regexp.MustCompile("(?i)[a-z0-9.-]+")
+
 func diagnosticLiteral(question, value string) bool {
 	if value == "" {
 		return false
 	}
-	pattern := "(?i)(^|[^a-z0-9.-])" + regexp.QuoteMeta(value) + "($|[^a-z0-9.-])"
-	return regexp.MustCompile(pattern).MatchString(question)
+	for _, token := range diagnosticNameToken.FindAllString(question, -1) {
+		if strings.EqualFold(strings.Trim(token, "."), value) {
+			return true
+		}
+	}
+	return false
 }
 
 func prepareDiagnosticPlan(req Request, classification QueryClassification, toolsAvailable bool, maxBytes int) (diagnosticPlan, bool) {
@@ -327,9 +335,12 @@ func renderDiagnosticFinding(generation *Generation, plan diagnosticPlan, missin
 			if observedGeneration == nil {
 				observedGeneration = resource.FluxGeneration
 			}
-			currentGeneration := resource.Generation != nil && observedGeneration != nil && *observedGeneration >= *resource.Generation
-			if resource.Generation != nil && observedGeneration != nil && !currentGeneration {
-				lines = append(lines, fmt.Sprintf("- Controller status generation %d is older than desired generation %d.", *observedGeneration, *resource.Generation))
+			currentGeneration := false
+			if resource.Generation != nil && observedGeneration != nil {
+				currentGeneration = *observedGeneration >= *resource.Generation
+				if !currentGeneration {
+					lines = append(lines, fmt.Sprintf("- Controller status generation %d is older than desired generation %d.", *observedGeneration, *resource.Generation))
+				}
 			}
 			if resource.ReadyReplicas != nil && resource.Replicas != nil {
 				lines = append(lines, fmt.Sprintf("- Controller reports %d ready of %d current replicas.", *resource.ReadyReplicas, *resource.Replicas))
@@ -338,7 +349,9 @@ func renderDiagnosticFinding(generation *Generation, plan diagnosticPlan, missin
 				if i >= 12 {
 					break
 				}
-				if condition.Status == "True" && condition.Type != "Ready" {
+				// Preserve false/unknown scheduling conditions. A missing
+				// status is not proof of an unschedulable Pod.
+				if condition.Status == "True" && condition.Type != "Ready" && condition.Type != "PodScheduled" {
 					continue
 				}
 				line := "- Condition " + diagnosticText(condition.Type, 100) + "=" + diagnosticText(condition.Status, 40)

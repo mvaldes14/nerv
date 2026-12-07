@@ -95,3 +95,56 @@ func TestDiagnosticMissingEvidenceCannotConfirmCause(t *testing.T) {
 		t.Fatalf("missing evidence treated as success: %+v err=%v", got, err)
 	}
 }
+
+
+func TestDiagnosticLiteralExactNamesWithPunctuation(t *testing.T) {
+	for _, tc := range []struct {
+		question, name string
+		want bool
+	}{
+		{"Container app.", "app", true},
+		{"Pod apps/api.v2.", "api.v2", true},
+		{"Pod apps/api.v2.", "api", false},
+		{"Container app-sidecar.", "app", false},
+		{"Container other-app.", "app", false},
+		{"Container app2.", "app", false},
+		{"Container 'app'?", "app", true},
+	} {
+		if got := diagnosticLiteral(tc.question, tc.name); got != tc.want {
+			t.Fatalf("diagnosticLiteral(%q, %q) = %v, want %v", tc.question, tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestDiagnosticRejectsUnsupportedKind(t *testing.T) {
+	req := Request{Source: SourceHTTPAsk, Question: "Why is apps/api failing?"}
+	classification := QueryClassification{Intent: QueryIntentDiagnostic, Recognized: true, Arguments: QueryArguments{Namespace: "apps", TargetName: "api", DiagnosticKind: "unknown"}}
+	if _, ok := prepareDiagnosticPlan(req, classification, true, 8192); ok {
+		t.Fatal("unsupported diagnostic kind accepted")
+	}
+}
+
+func TestDiagnosticRequiresExplicitFalseSchedulingStatus(t *testing.T) {
+	for _, status := range []string{"", "Unknown", "True", "False"} {
+		generation := Generation{Confidence: "low", Budget: BudgetMetadata{Outcome: "inconclusive"}, Evidence: []Evidence{{Source: "tool.describe_resource", Outcome: EvidenceSuccess, Summary: `{"ok":true,"result":{"namespace":"apps","name":"api","phase":"Pending","conditions":[{"type":"PodScheduled","status":"`+status+`","reason":"Unschedulable"}]}}`}}}
+		renderDiagnosticFinding(&generation, diagnosticPlan{Kind: "pending_pod", Target: Target{Kind: "Pod", Namespace: "apps", Name: "api"}}, nil)
+		if (generation.Budget.Outcome == "answered") != (status == "False") {
+			t.Fatalf("unexpected outcome for status %q: %+v", status, generation)
+		}
+	}
+}
+
+func TestFluxDiagnosticRequiresCurrentGeneration(t *testing.T) {
+	for _, tc := range []struct{ fields string; confirmed bool }{
+		{`"observed_generation":2,`, false},
+		{`"generation":2,`, false},
+		{`"generation":2,"observed_generation":1,`, false},
+		{`"generation":2,"observed_generation":2,`, true},
+	} {
+		generation := Generation{Confidence: "low", Budget: BudgetMetadata{Outcome: "inconclusive"}, Evidence: []Evidence{{Source: "tool.describe_flux_resource", Outcome: EvidenceSuccess, Summary: `{"ok":true,"result":{"namespace":"apps","name":"api",`+tc.fields+`"conditions":[{"type":"Ready","status":"False","reason":"BuildFailed"}]}}`}}}
+		renderDiagnosticFinding(&generation, diagnosticPlan{Kind: "flux_reconciliation", Target: Target{Kind: "Kustomization", Namespace: "apps", Name: "api"}}, nil)
+		if (generation.Budget.Outcome == "answered") != tc.confirmed {
+			t.Fatalf("unexpected generation evidence: %+v", generation)
+		}
+	}
+}
