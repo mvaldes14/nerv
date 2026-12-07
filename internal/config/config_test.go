@@ -29,9 +29,6 @@ func TestLoadAgentDefaultsAndFallbackDisabled(t *testing.T) {
 	if cfg.QualityDecisionName != "" || cfg.QualityDecisionVersion != "v1" {
 		t.Fatalf("unexpected quality decision defaults: name=%q version=%q", cfg.QualityDecisionName, cfg.QualityDecisionVersion)
 	}
-	if cfg.ToolRouteDecisionName != "" || cfg.ToolRouteDecisionVersion != "v1" {
-		t.Fatalf("unexpected tool-route decision defaults: name=%q version=%q", cfg.ToolRouteDecisionName, cfg.ToolRouteDecisionVersion)
-	}
 	if cfg.DetectionFluxEnabled {
 		t.Fatal("Flux detection enabled by default")
 	}
@@ -80,7 +77,6 @@ func TestLoadRejectsUnsafeAgentConfiguration(t *testing.T) {
 		{key: "NERV_UI_URL", value: "https://user:secret@nerv.example.com"},
 		{key: "NERV_UI_URL", value: "https://nerv.example.com/?token=secret"},
 		{key: "NERV_QUALITY_DECISION_NAME", value: "investigation-quality"},
-		{key: "NERV_TOOL_ROUTE_DECISION_NAME", value: "investigation-tool-route"},
 	}
 	for _, test := range tests {
 		t.Run(test.key+"="+test.value, func(t *testing.T) {

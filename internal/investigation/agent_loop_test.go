@@ -394,17 +394,12 @@ func TestAgentLoopRejectsToolCallsDuringSynthesisRound(t *testing.T) {
 	}
 }
 
-func TestAgentLoopForcesEvaluationToolOnFirstRound(t *testing.T) {
+func TestAgentLoopUsesAutomaticToolChoiceOnFirstRound(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
 	modelStep := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
 		if round == 1 {
-			choice, ok := request.ToolChoice.(map[string]any)
-			if !ok {
-				t.Fatalf("tool choice = %#v, want forced function", request.ToolChoice)
-			}
-			function, _ := choice["function"].(map[string]any)
-			if function["name"] != "list_workloads" {
-				t.Fatalf("forced tool = %#v", choice)
+			if request.ToolChoice != "auto" || len(request.Tools) != 1 {
+				t.Fatalf("unexpected initial tool choice: %+v", request)
 			}
 			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "pods", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{}`}}}}, FinishReason: "tool_calls", Usage: TokenUsage{TotalTokens: 10}}, nil
 		}
@@ -414,7 +409,6 @@ func TestAgentLoopForcesEvaluationToolOnFirstRound(t *testing.T) {
 		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"matched_count":2,"count_complete":true}}`}), nil
 	}
 	state := testAgentState(defaultTestBudget())
-	state.InitialTool = "list_workloads"
 	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "How many nerv pods are running?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "count nerv pods"}, state, modelStep, toolStep)
 	if err != nil {
 		t.Fatal(err)
@@ -581,7 +575,7 @@ func TestAgentLoopStopsAtBudgets(t *testing.T) {
 	}
 }
 
-func TestAgentLoopBudgetStopReturnsRetainedResourceObservations(t *testing.T) {
+func TestAgentLoopRecommendationDoesNotForceAdditionalTool(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
 	state := testAgentState(defaultTestBudget())
 	state.Definitions = append(state.Definitions, ToolDefinition{Type: "function", Function: ToolFunction{Name: "get_resource_utilization"}})
@@ -603,13 +597,11 @@ func TestAgentLoopBudgetStopReturnsRetainedResourceObservations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if generation.Budget.StopReason != "token_limit_evidence_required" || generation.Budget.RequiredEvidenceTool != "get_resource_utilization" || generation.Budget.Outcome != "budget_exhausted" || generation.Confidence != "unknown" {
+	if generation.Budget.StopReason != "" || generation.Budget.Outcome != "answered" || generation.Budget.ToolCallsUsed != 1 || generation.Budget.ValidationFailures != 0 {
 		t.Fatalf("wrong stop: %+v", generation)
 	}
-	for _, want := range []string{"Retained observations", "4 matched records", "apps/api", "not a confirmed diagnosis"} {
-		if !strings.Contains(generation.Answer, want) {
-			t.Fatalf("missing %q: %s", want, generation.Answer)
-		}
+	if generation.Answer != "Four workload records were observed." || !strings.Contains(generation.RecommendedAction, "get_resource_utilization") {
+		t.Fatalf("valid conditional recommendation lost: %+v", generation)
 	}
 }
 

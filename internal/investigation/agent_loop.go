@@ -15,9 +15,6 @@ type agentLoopStart struct {
 	StartedAt          time.Time        `json:"started_at"`
 	Budget             AgentBudget      `json:"budget"`
 	Definitions        []ToolDefinition `json:"definitions"`
-	InitialTool        string           `json:"initial_tool,omitempty"`
-	ToolRouteProvider  string           `json:"tool_route_provider,omitempty"`
-	ToolRouteRequestID string           `json:"tool_route_request_id,omitempty"`
 }
 
 type agentModelStep func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error)
@@ -29,37 +26,9 @@ func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, c
 	if s.tools != nil {
 		configuredDefinitions = s.tools.Definitions()
 	}
-	initialTool := ""
-	toolRouteProvider := ""
-	toolRouteRequestID := ""
-	if s.toolRouter != nil && len(configuredDefinitions) > 0 {
-		availableTools := make([]string, 0, len(configuredDefinitions))
-		available := make(map[string]bool, len(configuredDefinitions))
-		for _, definition := range configuredDefinitions {
-			availableTools = append(availableTools, definition.Function.Name)
-			available[definition.Function.Name] = true
-		}
-		route, routeErr := dbos.RunAsStep(ctx, func(stepCtx context.Context) (ToolRoute, error) {
-			return s.toolRouter.Route(telemetry.WithSpan(stepCtx, workflowSpan), ToolRouteRequest{
-				Question: req.Question, Source: req.Source, Action: decision.Action, Target: req.Target, AvailableTools: availableTools,
-			})
-		}, dbos.WithStepName("tool-route-decision"), dbos.WithStepMaxRetries(2))
-		if routeErr != nil {
-			return Generation{}, routeErr
-		}
-		toolRouteProvider = route.Provider
-		toolRouteRequestID = route.RequestID
-		if route.ToolName != "" && route.ToolName != "auto" {
-			if !available[route.ToolName] {
-				return Generation{}, fmt.Errorf("Decision Gateway selected unavailable tool %q", route.ToolName)
-			}
-			initialTool = route.ToolName
-		}
-	}
 	state, err := dbos.RunAsStep(ctx, func(context.Context) (agentLoopStart, error) {
 		return agentLoopStart{
 			StartedAt: time.Now().UTC(), Budget: s.agentBudget, Definitions: configuredDefinitions,
-			InitialTool: initialTool, ToolRouteProvider: toolRouteProvider, ToolRouteRequestID: toolRouteRequestID,
 		}, nil
 	}, dbos.WithStepName("agent-budget-start"))
 	if err != nil {
@@ -123,9 +92,6 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		MaxTokens:          limits.MaxTokens,
 		TimeoutMillis:      limits.Timeout.Milliseconds(),
 		CostAccounting:     "unknown_disabled",
-		InitialTool:        state.InitialTool,
-		ToolRouteProvider:  state.ToolRouteProvider,
-		ToolRouteRequestID: state.ToolRouteRequestID,
 	}
 	defer func() {
 		agentSpan.AgentResult(budget.RoundsUsed, budget.ToolCallsUsed, budget.TotalTokens, budget.StopReason)
@@ -235,10 +201,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				toolChoice = forcedToolChoice(requiredEvidenceTool)
 			}
 		}
-		if toolsAvailable && round == 1 && state.InitialTool != "" && allowedTools[state.InitialTool] {
-			toolChoice = forcedToolChoice(state.InitialTool)
-			tools = selectedToolDefinitions(definitions, state.InitialTool)
-		} else if toolsAvailable && requiredEvidenceTool != "" {
+		if toolsAvailable && requiredEvidenceTool != "" {
 			tools = selectedToolDefinitions(definitions, requiredEvidenceTool)
 		}
 		outputLimit := 2048
@@ -363,22 +326,6 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				budget.LastValidationError = boundedDiagnosticText(parseErr.Error(), 256)
 				lastRejectedCandidate, lastRejectedToolCount = candidateText, budget.ToolCallsUsed
 				messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("Previous response failed final-answer validation: %v. Return only a complete grounded structured finding or request approved tools.", parseErr)})
-				continue
-			}
-			// A failed or partial attempt must not be forced repeatedly simply
-			// because its name appears in an otherwise grounded candidate.
-			if toolName := unexecutedRecommendedTool(answer, definitions, attemptedTools); toolName != "" {
-				budget.ValidationFailures++
-				budget.LastValidationError = "recommended tool not attempted: " + toolName
-				requiredEvidenceTool = toolName
-				lastRejectedCandidate, lastRejectedToolCount = candidateText, budget.ToolCallsUsed
-				if !toolsAvailable {
-					return stop("required_tool_not_called"), nil
-				}
-				needsEvidence = true
-				requiredEvidenceTool = toolName
-				reviewerExhaustedTools = false
-				messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("You recommended the available tool %q but have not executed it. Call that tool now and use its result before finalizing.", toolName)})
 				continue
 			}
 			if reviewStep != nil && (decision.ReviewRequired || budget.QualityRejections > 0 || answer.Confidence != "high" || len(answer.Uncertainty) > 0 || len(toolsUsed) > 1) {

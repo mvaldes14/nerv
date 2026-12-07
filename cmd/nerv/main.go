@@ -123,10 +123,6 @@ func buildService(ctx context.Context, cfg config.Config, logger *slog.Logger) (
 	if cfg.QualityDecisionName != "" {
 		qualityReviewer = decision.NewQualityClient(cfg.DecisionGatewayURL, cfg.DecisionGatewayToken, cfg.QualityDecisionName, cfg.QualityDecisionVersion, cfg.HTTPTimeout)
 	}
-	var toolRouter investigation.ToolRouter
-	if cfg.ToolRouteDecisionName != "" {
-		toolRouter = decision.NewToolRouteClient(cfg.DecisionGatewayURL, cfg.DecisionGatewayToken, cfg.ToolRouteDecisionName, cfg.ToolRouteDecisionVersion, cfg.HTTPTimeout)
-	}
 
 	var notifier investigation.Notifier
 	if cfg.GotifyURL != "" || cfg.GotifyToken != "" {
@@ -153,7 +149,6 @@ func buildService(ctx context.Context, cfg config.Config, logger *slog.Logger) (
 		},
 		Decision:         decisionEngine,
 		QualityReviewer:  qualityReviewer,
-		ToolRouter:       toolRouter,
 		Store:            postgres,
 		Notifier:         notifier,
 		AgentProvider:    cfg.LLMProvider,
