@@ -30,7 +30,7 @@ NERV is a Go service that runs inside Kubernetes. It uses DBOS for durable execu
 7. The model chooses the first tool from the approved definitions. No external initial tool routing is used.
 8. Run each model round as deterministic DBOS step and validate every tool call. Unknown, malformed, unsafe, duplicate, and over-budget calls return bounded error results and never reach Kubernetes.
 9. Run independent tool calls as named DBOS steps with concurrency cap, append results as untrusted tool messages, and persist tool evidence.
-10. Validate final findings against successful evidence references and observed quoted `namespace/name` identities. Reject incomplete fields and provider output-limit finishes, then retry within budget.
+10. Validate final findings against successful evidence references and observed quoted `namespace/name` identities. Reject empty required text, malformed or oversized structured responses, and provider output-limit finishes, then retry within budget. Final punctuation alone is not a reliable indication of truncation.
 11. Stop deterministically on grounded structured finding or round, tool, token, time, model-output, or known-cost budget boundary.
 12. Persist finding, conditionally notify event-driven sources through Gotify, and mark incident complete or inconclusive.
 
