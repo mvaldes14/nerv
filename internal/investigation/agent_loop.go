@@ -156,6 +156,9 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 	needsEvidence := false
 	requiredEvidenceTool := ""
 	reviewerExhaustedTools := false
+	synthesisLocked := false
+	var synthesisEvidence []Evidence
+	var synthesisTools []string
 
 	stop := func(reason string) Generation {
 		budget.StopReason = reason
@@ -163,21 +166,33 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		switch reason {
 		case "model_error", "quality_review_error", "tool_error":
 			budget.Outcome = "execution_failed"
-		case "time_limit", "token_limit", "cost_limit", "round_limit":
+		case "time_limit", "token_limit", "token_limit_evidence_required", "cost_limit", "round_limit":
 			budget.Outcome = "budget_exhausted"
 		}
 		cost, accounting := calculateCost(limits, budget.InputTokens, budget.OutputTokens)
 		budget.CostUSD, budget.CostAccounting = cost, accounting
-		answer := fmt.Sprintf("Investigation stopped before a complete finding was produced (%s). Evidence collected before the stop remains available below.", reason)
-		action := "Review executed evidence and narrow the question or increase the relevant bounded budget after operator approval."
+		if reason == "token_usage_unavailable" {
+			budget.CostUSD, budget.CostAccounting = nil, "unavailable"
+		}
+		budget.RequiredEvidenceTool = requiredEvidenceTool
+		answer := fmt.Sprintf("Investigation stopped before a complete finding was produced (%s).", reason)
+		action := "Review the retained observations and narrow the question if further evidence is needed."
 		if strings.HasPrefix(reason, "token_limit") {
-			answer = fmt.Sprintf("Investigation exhausted token budget (%d/%d tokens) before producing a complete finding. Evidence collected before the stop remains available below.", budget.TotalTokens, limits.MaxTokens)
-			action = "Review retained evidence. Narrow question or increase bounded token budget after operator approval."
+			answer = fmt.Sprintf("Investigation stopped to stay within its token budget (%d/%d tokens consumed); the next request or required evidence could not fit.", budget.TotalTokens, limits.MaxTokens)
+		}
+		if requiredEvidenceTool != "" {
+			answer += " Required evidence from " + requiredEvidenceTool + " was not obtained."
+		}
+		observations := renderRetainedObservations(evidence)
+		if observations != "" {
+			answer += "\n\n" + observations
+		} else {
+			answer += " No usable structured observations were retained; see evidence details for collection outcomes."
 		}
 		return Generation{
 			Answer:            answer,
 			Confidence:        "unknown",
-			Uncertainty:       []string{"Agent did not reach a complete grounded structured finding before execution stopped."},
+			Uncertainty:       []string{"Agent did not reach a complete grounded structured finding before execution stopped. Retained observations are not a confirmed diagnosis."},
 			RecommendedAction: action,
 			ToolsUsed:         toolsUsed,
 			AttemptedTools:    attemptedTools,
@@ -210,7 +225,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		remainingTokens := limits.MaxTokens - budget.TotalTokens
 		tools := definitions
 		toolChoice := any("auto")
-		toolsAvailable := !reviewerExhaustedTools && round < limits.MaxRounds && budget.ToolCallsUsed < limits.MaxToolCalls
+		toolsAvailable := !synthesisLocked && !reviewerExhaustedTools && round < limits.MaxRounds && budget.ToolCallsUsed < limits.MaxToolCalls
 		if needsEvidence && !toolsAvailable {
 			return stop("evidence_required"), nil
 		}
@@ -222,6 +237,9 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		}
 		if toolsAvailable && round == 1 && state.InitialTool != "" && allowedTools[state.InitialTool] {
 			toolChoice = forcedToolChoice(state.InitialTool)
+			tools = selectedToolDefinitions(definitions, state.InitialTool)
+		} else if toolsAvailable && requiredEvidenceTool != "" {
+			tools = selectedToolDefinitions(definitions, requiredEvidenceTool)
 		}
 		outputLimit := 2048
 		if budget.OutputTruncations > 0 {
@@ -241,13 +259,28 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				return stop("token_limit_evidence_required"), nil
 			}
 			toolsAvailable = false
-			tools = nil
-			toolChoice = "none"
 			outputLimit = 4096
-			messages = append(messages, AgentMessage{Role: "user", Content: "Tool execution is finished due to token budget. Return the required complete structured finding now using only collected evidence. Cite only successful tools or trigger evidence, state capability gaps and uncertainty explicitly, and do not request more tools."})
-			request = AgentRequest{Messages: messages, Tools: nil, ToolChoice: "none", ResponseFormat: finalResponseFormat()}
+			// Replace the tool-call transcript and tool schemas with a compact
+			// synthesis request. Whole evidence records only; never clip JSON.
+			request, synthesisEvidence, synthesisTools = compactSynthesisRequest(req, decision, trigger, evidence, remainingTokens)
+			if len(toolsUsed) > 0 && len(synthesisTools) == 0 {
+				return stop("token_limit"), nil
+			}
+			synthesisLocked = true
+			budget.SynthesisCompactions++
+			messages = request.Messages
+			inputEstimate = estimateRequestTokens(request)
+		} else if !toolsAvailable && !synthesisLocked && remainingTokens <= inputEstimate+256 {
+			request, synthesisEvidence, synthesisTools = compactSynthesisRequest(req, decision, trigger, evidence, remainingTokens)
+			if len(toolsUsed) > 0 && len(synthesisTools) == 0 {
+				return stop("token_limit"), nil
+			}
+			synthesisLocked = true
+			budget.SynthesisCompactions++
+			messages = request.Messages
 			inputEstimate = estimateRequestTokens(request)
 		}
+		budget.LastInputEstimate = inputEstimate
 		outputBudget := remainingTokens - inputEstimate
 		if toolsAvailable {
 			outputBudget -= synthesisTokenReserve
@@ -302,27 +335,42 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			if candidateText == lastRejectedCandidate && budget.ToolCallsUsed == lastRejectedToolCount {
 				return stop("no_progress"), nil
 			}
+			visibleEvidence, visibleTools := evidence, toolsUsed
+			if synthesisLocked {
+				visibleEvidence, visibleTools = synthesisEvidence, synthesisTools
+			}
 			answer, parseErr := parseStructuredAnswer(response.Message.Content)
 			if parseErr == nil {
-				parseErr = validateEvidenceReferences(answer.EvidenceUsed, toolsUsed, trigger.Source)
+				// Never silently trim an unsupported citation: that could leave
+				// the corresponding unsupported claim intact.
+				parseErr = validateEvidenceReferences(answer.EvidenceUsed, visibleTools, trigger.Source)
 			}
 			if parseErr == nil {
-				parseErr = validateGroundedResourceReferences(answer.Answer, answer.RecommendedAction, evidence, req.Target)
+				parseErr = validateGroundedResourceReferences(answer.Answer, answer.RecommendedAction, visibleEvidence, req.Target)
+			}
+			if parseErr == nil && synthesisLocked && len(synthesisEvidence) != len(evidence) {
+				answer.Confidence = "low"
+				answer.Uncertainty = append(answer.Uncertainty[:min(len(answer.Uncertainty), 11)], "Some retained evidence did not fit the final synthesis request; the finding covers only the supplied observations.")
 			}
 			if parseErr == nil {
-				parseErr = validateCandidateQuality(answer, toolsUsed, requireExecutedEvidence && len(attemptedTools) == 0)
+				parseErr = validateCandidateQuality(answer, visibleTools, requireExecutedEvidence && len(attemptedTools) == 0)
 			}
-			if parseErr == nil && len(toolsUsed) == 0 && len(attemptedTools) > 0 {
+			if parseErr == nil && len(visibleTools) == 0 && len(attemptedTools) > 0 {
 				parseErr = validateCapabilityGapFinding(answer)
 			}
 			if parseErr != nil {
 				budget.ValidationFailures++
+				budget.LastValidationError = boundedDiagnosticText(parseErr.Error(), 256)
 				lastRejectedCandidate, lastRejectedToolCount = candidateText, budget.ToolCallsUsed
 				messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("Previous response failed final-answer validation: %v. Return only a complete grounded structured finding or request approved tools.", parseErr)})
 				continue
 			}
-			if toolName := unexecutedRecommendedTool(answer, definitions, toolsUsed); toolName != "" {
+			// A failed or partial attempt must not be forced repeatedly simply
+			// because its name appears in an otherwise grounded candidate.
+			if toolName := unexecutedRecommendedTool(answer, definitions, attemptedTools); toolName != "" {
 				budget.ValidationFailures++
+				budget.LastValidationError = "recommended tool not attempted: " + toolName
+				requiredEvidenceTool = toolName
 				lastRejectedCandidate, lastRejectedToolCount = candidateText, budget.ToolCallsUsed
 				if !toolsAvailable {
 					return stop("required_tool_not_called"), nil
@@ -333,17 +381,20 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("You recommended the available tool %q but have not executed it. Call that tool now and use its result before finalizing.", toolName)})
 				continue
 			}
-			if reviewStep != nil {
+			if reviewStep != nil && (budget.QualityRejections > 0 || answer.Confidence != "high" || len(answer.Uncertainty) > 0 || len(toolsUsed) > 1) {
+				if budget.QualityReviews >= 2 {
+					return stop("quality_review_limit"), nil
+				}
 				remaining := limits.Timeout - time.Since(startedAt)
 				if remaining <= 0 {
 					return stop("time_limit"), nil
 				}
 				reviewCtx, cancel := context.WithTimeout(agentCtx, remaining)
-				reviewEvidence := append([]Evidence{trigger}, evidence...)
+				reviewEvidence := append([]Evidence{trigger}, visibleEvidence...)
 				review, reviewErr := reviewStep(reviewCtx, round, QualityCandidate{
 					Question: req.Question, Source: req.Source, Action: decision.Action,
 					Answer: answer.Answer, Confidence: answer.Confidence, Uncertainty: answer.Uncertainty,
-					RecommendedAction: answer.RecommendedAction, EvidenceUsed: answer.EvidenceUsed, ToolsUsed: toolsUsed, Evidence: reviewEvidence,
+					RecommendedAction: answer.RecommendedAction, EvidenceUsed: answer.EvidenceUsed, ToolsUsed: visibleTools, Evidence: reviewEvidence,
 					AvailableTools: capabilities,
 				})
 				cancel()
@@ -385,6 +436,9 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			if len(toolsUsed) == 0 {
 				budget.Outcome = "capability_unavailable"
 				budget.StopReason = "no_executed_evidence"
+			} else if synthesisLocked && len(synthesisEvidence) != len(evidence) {
+				budget.Outcome = "inconclusive"
+				budget.StopReason = "synthesis_evidence_omitted"
 			}
 			return Generation{
 				Answer:            answer.Answer,
@@ -447,7 +501,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 					batch = append(batch, pending{call: call, result: &result})
 					continue
 				}
-				if !allowedTools[call.Function.Name] {
+				if !allowedTools[call.Function.Name] || !hasToolDefinition(request.Tools, call.Function.Name) {
 					result := toolCallError(call, "unknown or unapproved tool rejected")
 					batch = append(batch, pending{call: call, result: &result})
 					continue
