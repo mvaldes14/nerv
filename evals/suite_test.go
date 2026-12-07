@@ -25,6 +25,30 @@ func TestOfflineScenarioContract(t *testing.T) {
 		}
 		t.Run(tc.ID, func(t *testing.T) {
 			client := NewFixtureForScenario(tc.MetricsUnavailable, tc.RBACDenied, tc.MetricsEmpty)
+			if tc.TypedIntent != "" {
+				classification := investigation.QueryClassification{
+					Intent: tc.TypedIntent, Recognized: true,
+					Arguments: investigation.QueryArguments{
+						Namespace: stringArgument(tc.Arguments, "namespace"), NameContains: stringArgument(tc.Arguments, "name_contains"),
+						LabelSelector: stringArgument(tc.Arguments, "label_selector"), Resource: tc.TypedResource,
+					},
+				}
+				_, generation, outcome, ok := investigation.ExecuteTypedQuery(context.Background(), investigation.Request{Question: tc.Question, Source: investigation.SourceHTTPAsk}, classification, client, 8192)
+				if !ok || outcome != "recognized" {
+					t.Fatalf("production typed query path did not execute: ok=%v outcome=%s", ok, outcome)
+				}
+				if generation.Budget.ExecutionMode != "typed_query" || generation.Budget.ClassificationCalls != 1 || generation.Budget.ToolCallsUsed != 1 || generation.Budget.RoundsUsed != 0 || generation.Budget.QualityReviews != 0 {
+					t.Fatalf("unexpected typed query budget: %+v", generation.Budget)
+				}
+				answer := strings.ToLower(generation.Answer)
+				if tc.Assert.Identity != "" && !strings.Contains(answer, strings.ToLower(tc.Assert.Identity)) {
+					t.Fatalf("typed answer missing identity %q: %s", tc.Assert.Identity, generation.Answer)
+				}
+				if tc.Assert.MustMentionPartial && !strings.Contains(answer, "observed leaders, not guaranteed global maxima") {
+					t.Fatalf("typed answer did not disclose incomplete coverage: %s", generation.Answer)
+				}
+				return
+			}
 			args, err := json.Marshal(tc.Arguments)
 			if err != nil {
 				t.Fatal(err)
@@ -74,4 +98,9 @@ func TestOfflineScenarioContract(t *testing.T) {
 			}
 		})
 	}
+}
+
+func stringArgument(arguments map[string]any, key string) string {
+	value, _ := arguments[key].(string)
+	return value
 }
