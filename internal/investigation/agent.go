@@ -141,6 +141,7 @@ type BudgetMetadata struct {
 	ExecutionMode          string   `json:"execution_mode,omitempty"`
 	QueryIntent            string   `json:"query_intent,omitempty"`
 	QueryTool              string   `json:"query_tool,omitempty"`
+	DiagnosticWorkflow     string   `json:"diagnostic_workflow,omitempty"`
 	ClassificationCalls    int      `json:"classification_calls,omitempty"`
 	ClassificationOutcome  string   `json:"classification_outcome,omitempty"`
 	ClassifierProvider     string   `json:"classifier_provider,omitempty"`
