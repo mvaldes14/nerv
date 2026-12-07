@@ -175,7 +175,9 @@ func TestPodResourceLeadersExactQuestionUsesTypedSingleToolPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tools := &recordingTypedQueryTools{result: ToolResult{Outcome: EvidenceSuccess, Content: `{"ok":true,"result":{"metrics_available":true,"state":"data","truncated":true,"pod_leaders":{"cpu":{"namespace":"apps","name":"atlas-api-0","cpu_millicores":{"usage":250},"memory_bytes":{"usage":134217728}},"memory":{"namespace":"apps","name":"atlas-api-0","cpu_millicores":{"usage":250},"memory_bytes":{"usage":134217728}},"complete":false,"measured_pods":3,"cpu_ties":1,"memory_ties":1},"workloads":[]}}`}}
+	// Do not force EvidenceSuccess: exercise inference from the same shape as
+	// the reported production failure (anonymized resource identities).
+	tools := &recordingTypedQueryTools{result: ToolResult{Content: `{"ok":true,"result":{"complete":true,"metrics_available":true,"state":"data","selected_pod_count":144,"metrics_pod_count":140,"correlated_pod_count":140,"pods_without_metrics_count":4,"matched_workload_count":103,"returned_count":27,"truncated":true,"pod_leaders":{"cpu":{"namespace":"apps","name":"cpu-pod","cpu_millicores":{"usage":549},"memory_bytes":{"usage":3196452864}},"memory":{"namespace":"data","name":"memory-pod","cpu_millicores":{"usage":374},"memory_bytes":{"usage":4422078464}},"complete":false,"measured_pods":140,"cpu_ties":1,"memory_ties":1},"workloads":[]}}`}}
 	_, generation, outcome, ok := ExecuteTypedQuery(context.Background(), req, classification, tools, 4096)
 	if !ok || outcome != "recognized" {
 		t.Fatalf("typed query not executed: ok=%v outcome=%s", ok, outcome)
@@ -183,8 +185,11 @@ func TestPodResourceLeadersExactQuestionUsesTypedSingleToolPath(t *testing.T) {
 	if len(llm.requests) != 1 || len(tools.calls) != 1 || tools.calls[0].Function.Name != "get_resource_utilization" {
 		t.Fatalf("calls: classifier=%d tools=%+v", len(llm.requests), tools.calls)
 	}
-	if !strings.Contains(generation.Answer, "Observed CPU leader: 'apps/atlas-api-0' at 250 millicores") || !strings.Contains(generation.Answer, "Observed Memory leader: 'apps/atlas-api-0' at 134217728 bytes (128 MiB)") || !strings.Contains(generation.Answer, "not guaranteed global maxima") {
+	if !strings.Contains(generation.Answer, "Observed CPU leader: 'apps/cpu-pod' at 549 millicores") || !strings.Contains(generation.Answer, "Observed Memory leader: 'data/memory-pod' at 4422078464 bytes") || !strings.Contains(generation.Answer, "140/144 Pods measured") || !strings.Contains(generation.Answer, "not guaranteed global maxima") {
 		t.Fatalf("unexpected answer: %s", generation.Answer)
+	}
+	if generation.Confidence != "medium" || generation.Budget.Outcome != "answered" || generation.Budget.StopReason != "" || len(generation.ToolsUsed) != 1 || generation.ToolsUsed[0] != "get_resource_utilization" || len(generation.Evidence) != 1 || generation.Evidence[0].Outcome != EvidencePartial {
+		t.Fatalf("usable partial result was not preserved: %+v", generation)
 	}
 	if generation.Budget.ClassificationCalls != 1 || generation.Budget.ToolCallsUsed != 1 || generation.Budget.RoundsUsed != 0 || generation.Budget.QualityReviews != 0 || generation.Budget.ExecutionMode != "typed_query" || generation.Budget.QueryIntent != QueryIntentPodResourceLeaders {
 		t.Fatalf("unexpected typed budget: %+v", generation.Budget)
@@ -210,7 +215,7 @@ func TestPodResourceLeaderRenderingCompletePartialEmptyAndUnavailable(t *testing
 	}
 
 	partial := strings.Replace(complete, `"complete":true`, `"complete":false`, 1)
-	generation = renderTypedQuery(base, ToolResult{Name: "get_resource_utilization", Content: partial, Outcome: EvidenceSuccess})
+	generation = renderTypedQuery(base, ToolResult{Name: "get_resource_utilization", Content: partial, Outcome: EvidencePartial})
 	if generation.Confidence != "medium" || generation.Budget.Outcome != "answered" || !strings.Contains(generation.Answer, "Observed CPU leader") || !strings.Contains(generation.Answer, "observed leaders, not guaranteed global maxima") {
 		t.Fatalf("partial rendering failed: %+v", generation)
 	}
@@ -224,6 +229,29 @@ func TestPodResourceLeaderRenderingCompletePartialEmptyAndUnavailable(t *testing
 	generation = renderTypedQuery(base, ToolResult{Name: "get_resource_utilization", Content: `{"ok":false,"error_class":"unavailable"}`, Outcome: EvidenceUnavailable})
 	if generation.Budget.StopReason != "typed_query_unavailable" || !strings.Contains(generation.Answer, "Kubernetes Metrics API is unavailable") {
 		t.Fatalf("unavailable metrics rendering failed: %+v", generation)
+	}
+}
+
+func TestPodResourceLeadersPartialEnvelopeSafety(t *testing.T) {
+	classification := QueryClassification{Intent: QueryIntentPodResourceLeaders, Recognized: true}
+	for _, content := range []string{
+		`{"ok":true,"truncated":true,"preview":"cut off JSON"}`,
+		`{"ok":false,"result":{"metrics_available":true}}`,
+		`{"ok":true,"result":`,
+	} {
+		generation := renderTypedQuery(classification, ToolResult{Name: "get_resource_utilization", Content: content, Outcome: EvidencePartial})
+		if generation.Budget.Outcome != "inconclusive" || len(generation.ToolsUsed) != 0 || strings.Contains(generation.Answer, "CPU leader:") || strings.Contains(generation.Answer, "Memory leader:") {
+			t.Fatalf("unusable partial evidence rendered as a finding: %+v", generation)
+		}
+	}
+}
+
+func TestPodResourceLeadersDetailTruncationDoesNotInvalidateCompleteRanking(t *testing.T) {
+	classification := QueryClassification{Intent: QueryIntentPodResourceLeaders, Recognized: true}
+	content := `{"ok":true,"result":{"complete":true,"metrics_available":true,"state":"data","selected_pod_count":1,"truncated":true,"pod_leaders":{"cpu":{"namespace":"apps","name":"pod-0","cpu_millicores":{"usage":100}},"memory":{"namespace":"apps","name":"pod-0","memory_bytes":{"usage":1048576}},"complete":true,"measured_pods":1,"cpu_ties":1,"memory_ties":1}}}`
+	generation := renderTypedQuery(classification, ToolResult{Name: "get_resource_utilization", Content: content})
+	if generation.Budget.Outcome != "answered" || generation.Confidence != "high" || len(generation.ToolsUsed) != 1 || !strings.Contains(generation.Answer, "CPU leader: 'apps/pod-0'") || strings.Contains(generation.Answer, "not guaranteed global maxima") {
+		t.Fatalf("detail truncation invalidated complete ranking: %+v", generation)
 	}
 }
 
