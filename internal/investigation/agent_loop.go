@@ -487,6 +487,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		if len(calls) > 0 && toolStep == nil {
 			return Generation{}, fmt.Errorf("tool step is required when the model requests tools")
 		}
+		localRecoveryNeeded := false
 		for base := 0; base < len(calls); base += max(limits.ToolConcurrency, 1) {
 			end := min(base+max(limits.ToolConcurrency, 1), len(calls))
 			type pending struct {
@@ -592,9 +593,12 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 					needsEvidence = false
 					requiredEvidenceTool = ""
 					localRequiredTool = false
-					messages = append(messages, AgentMessage{Role: "user", Content: "The suggested tool rejected its arguments. You may use other approved tools to discover the exact target, or finish with a grounded answer that explicitly states the missing evidence. Do not invent target names or repeat invalid arguments."})
+					localRecoveryNeeded = true
 				}
 			}
+		}
+		if localRecoveryNeeded {
+			messages = append(messages, AgentMessage{Role: "user", Content: "The suggested tool rejected its arguments. You may use other approved tools to discover the exact target, or finish with a grounded answer that explicitly states the missing evidence. Do not invent target names or repeat invalid arguments."})
 		}
 	}
 	return stop("round_limit"), nil
