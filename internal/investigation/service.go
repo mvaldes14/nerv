@@ -626,7 +626,11 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 			return Finding{}, err
 		}
 	}
+	diagnostic, useDiagnostic := prepareDiagnosticPlan(req, classification, s.tools != nil, s.agentBudget.MaxEvidenceBytes)
 	classification, _, classificationOutcome, useTypedQuery := prepareTypedQuery(req, classification, s.tools != nil, s.agentBudget.MaxEvidenceBytes)
+	if useDiagnostic && classificationAttempted {
+		classificationOutcome = "recognized"
+	}
 
 	decision := Decision{}
 	var generation Generation
@@ -673,6 +677,19 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 	} else if decision.Action == "suppress" {
 		executionMode = "suppressed"
 		generation = Generation{Answer: suppressionAnswer(decision), Confidence: "unknown", Provider: decision.Provider}
+	} else if useDiagnostic {
+		executionMode = "diagnostic_workflow"
+		generation, err = s.runDiagnosticWorkflow(ctx, agentCtx, diagnostic, classification)
+		if err != nil {
+			return Finding{}, err
+		}
+		evidence = append(evidence, generation.Evidence...)
+		_, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
+			return "persisted", s.store.SaveEvidence(stepCtx, req.ID, evidence)
+		}, dbos.WithStepName("persist-diagnostic-evidence"), dbos.WithStepMaxRetries(3))
+		if err != nil {
+			return Finding{}, err
+		}
 	} else if agentLLM, ok := s.llm.(AgentLLM); ok {
 		generation, err = s.runAgentLoop(ctx, agentCtx, agentLLM, req, decision, evidence[0])
 		if err != nil {

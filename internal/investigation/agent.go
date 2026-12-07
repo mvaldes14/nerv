@@ -131,6 +131,10 @@ type BudgetMetadata struct {
 	ModelFinishReason      string   `json:"model_finish_reason,omitempty"`
 	OutputTruncations      int      `json:"output_truncations,omitempty"`
 	ValidationFailures     int      `json:"validation_failures,omitempty"`
+	LastValidationError    string   `json:"last_validation_error,omitempty"`
+	LastInputEstimate      int      `json:"last_input_estimate,omitempty"`
+	SynthesisCompactions   int      `json:"synthesis_compactions,omitempty"`
+	RequiredEvidenceTool   string   `json:"required_evidence_tool,omitempty"`
 	QualityReviews         int      `json:"quality_reviews,omitempty"`
 	QualityRejections      int      `json:"quality_rejections,omitempty"`
 	QualityProvider        string   `json:"quality_provider,omitempty"`
@@ -141,6 +145,7 @@ type BudgetMetadata struct {
 	ExecutionMode          string   `json:"execution_mode,omitempty"`
 	QueryIntent            string   `json:"query_intent,omitempty"`
 	QueryTool              string   `json:"query_tool,omitempty"`
+	DiagnosticWorkflow     string   `json:"diagnostic_workflow,omitempty"`
 	ClassificationCalls    int      `json:"classification_calls,omitempty"`
 	ClassificationOutcome  string   `json:"classification_outcome,omitempty"`
 	ClassifierProvider     string   `json:"classifier_provider,omitempty"`
@@ -263,13 +268,10 @@ func boundedToolContent(content string, remaining int) (string, int) {
 	if len(content) <= remaining {
 		return content, len(content)
 	}
-	previewLimit := max(remaining-128, 0)
-	preview := content[:previewLimit]
 	value, _ := json.Marshal(map[string]any{
 		"ok":        false,
 		"truncated": true,
 		"reason":    "total evidence byte limit reached",
-		"preview":   preview,
 	})
 	if len(value) > remaining {
 		value = []byte(`{"ok":false,"truncated":true}`)

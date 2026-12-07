@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"time"
 
@@ -40,7 +41,7 @@ func (c *Client) Definitions() []investigation.ToolDefinition {
 	stringField := func(max int) map[string]any { return map[string]any{"type": "string", "maxLength": max} }
 	maxBytesField := map[string]any{"type": "integer", "minimum": 256, "maximum": maxBytes}
 	utilizationMaxBytesField := map[string]any{"type": "integer", "minimum": 256, "maximum": min(maxBytes, maxResourceUtilizationBytes)}
-	return []investigation.ToolDefinition{
+	definitions := []investigation.ToolDefinition{
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_cluster_health", Description: "Summarize current cluster-wide Kubernetes API state with independent coverage outcomes for nodes, Pods, Deployments, StatefulSets, DaemonSets, and Warning events. Includes complete counts plus bounded named unhealthy details, separates completed and terminating Pods, and preserves successful sections when another section is forbidden or unavailable. Check each section's coverage.complete before treating its counts as complete. Does not provide live CPU, memory, control-plane health, or capacity metrics.", Strict: true, Parameters: objectSchema(map[string]any{
 			"warning_limit": map[string]any{"type": "integer", "minimum": 0, "maximum": 50}, "max_bytes": maxBytesField,
 		}, "warning_limit", "max_bytes")}},
@@ -79,6 +80,22 @@ func (c *Client) Definitions() []investigation.ToolDefinition {
 			"namespace": stringField(253), "name": stringField(253), "max_bytes": maxBytesField,
 		}, "namespace", "name", "max_bytes")}},
 	}
+	// Byte ceilings and log-tail defaults are server policy, not model choices.
+	// Keep the legacy fields accepted by Execute for existing typed callers.
+	for i := range definitions {
+		properties := definitions[i].Function.Parameters["properties"].(map[string]any)
+		delete(properties, "max_bytes")
+		delete(properties, "tail_lines")
+		required := definitions[i].Function.Parameters["required"].([]string)
+		kept := make([]string, 0, len(required))
+		for _, field := range required {
+			if field != "max_bytes" && field != "tail_lines" {
+				kept = append(kept, field)
+			}
+		}
+		definitions[i].Function.Parameters["required"] = kept
+	}
+	return definitions
 }
 
 func logSchema(stringField func(int) map[string]any, maxBytesField map[string]any, maxTail int64) map[string]any {
@@ -181,7 +198,7 @@ func (c *Client) Execute(ctx context.Context, call investigation.ToolCall) inves
 func (c *Client) execute(ctx context.Context, name, raw string) (string, error) {
 	switch name {
 	case "get_cluster_health":
-		var args clusterHealthArgs
+		args := clusterHealthArgs{WarningLimit: 10, MaxBytes: c.defaultToolBytes()}
 		if err := decodeStrict(raw, &args); err != nil {
 			return "", err
 		}
@@ -197,7 +214,7 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		}
 		return encodeClusterHealthOutput(value, args.MaxBytes)
 	case "get_resource_utilization":
-		var args utilizationArgs
+		args := utilizationArgs{Limit: 50, MaxBytes: min(c.defaultToolBytes(), maxResourceUtilizationBytes)}
 		if err := decodeStrict(raw, &args); err != nil {
 			return "", err
 		}
@@ -244,7 +261,7 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		if err != nil {
 			return "", err
 		}
-		return encodeRankingOutput(*value.Ranking, min(c.maxToolBytes, maxResourceUtilizationBytes))
+		return encodeRankingOutput(*value.Ranking, min(c.defaultToolBytes(), maxResourceUtilizationBytes))
 	case "list_missing_resource_config":
 		var args resourceScope
 		if err := decodeStrict(raw, &args); err != nil {
@@ -257,9 +274,9 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		if err != nil {
 			return "", err
 		}
-		return encodeMissingConfigOutput(value, min(c.maxToolBytes, maxResourceUtilizationBytes))
+		return encodeMissingConfigOutput(value, min(c.defaultToolBytes(), maxResourceUtilizationBytes))
 	case "list_workloads":
-		var args listArgs
+		args := listArgs{Limit: 50, IncludeItems: true, MaxBytes: c.defaultToolBytes()}
 		if err := decodeStrict(raw, &args); err != nil {
 			return "", err
 		}
@@ -313,26 +330,27 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		}
 		return encodeWorkloadOutput(value, args.MaxBytes)
 	case "describe_resource", "list_events":
-		var args resourceArgs
+		args := resourceArgs{MaxBytes: c.defaultToolBytes()}
 		if err := decodeStrict(raw, &args); err != nil {
 			return "", err
 		}
 		if err := c.validateResourceArgs(args); err != nil {
 			return "", err
 		}
-		var value string
-		var err error
-		if name == "describe_resource" {
-			value, err = c.DescribeResource(ctx, args.Namespace, args.Kind, args.Name)
-		} else {
-			value, err = c.ListEvents(ctx, args.Namespace, args.Kind, args.Name)
+		if name == "list_events" {
+			value, err := c.listResourceEvents(ctx, args)
+			if err != nil {
+				return "", err
+			}
+			return encodeResourceEventOutput(value, args.MaxBytes)
 		}
+		value, err := c.describeResourceValue(ctx, args.Namespace, args.Kind, args.Name)
 		if err != nil {
 			return "", err
 		}
-		return encodeRawToolOutput(value, args.MaxBytes)
+		return encodeToolOutput(value, args.MaxBytes)
 	case "get_pod_logs", "get_previous_pod_logs":
-		var args logArgs
+		args := logArgs{MaxBytes: c.defaultToolBytes(), TailLines: min(c.maxLogTailLines, int64(200))}
 		if err := decodeStrict(raw, &args); err != nil {
 			return "", err
 		}
@@ -353,13 +371,14 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		if args.TailLines < 1 || args.TailLines > c.maxLogTailLines {
 			return "", fmt.Errorf("tail_lines must be between 1 and %d", c.maxLogTailLines)
 		}
-		value, err := c.GetPodLogs(ctx, args.Namespace, args.Name, args.Container, name == "get_previous_pod_logs", args.TailLines)
+		previous := name == "get_previous_pod_logs"
+		value, clipped, err := c.getPodLogSample(ctx, args.Namespace, args.Name, args.Container, previous, args.TailLines)
 		if err != nil {
 			return "", err
 		}
-		return encodeToolOutput(value, args.MaxBytes)
+		return encodeLogSample(args, previous, value, clipped)
 	case "get_owner_chain":
-		var args podArgs
+		args := podArgs{MaxBytes: c.defaultToolBytes()}
 		if err := decodeStrict(raw, &args); err != nil {
 			return "", err
 		}
@@ -378,7 +397,7 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		}
 		return encodeToolOutput(value, args.MaxBytes)
 	case "get_node":
-		var args nodeArgs
+		args := nodeArgs{MaxBytes: c.defaultToolBytes()}
 		if err := decodeStrict(raw, &args); err != nil {
 			return "", err
 		}
@@ -388,13 +407,13 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		if err := validateName("node", args.Name); err != nil {
 			return "", err
 		}
-		value, err := c.DescribeResource(ctx, "", "Node", args.Name)
+		value, err := c.describeResourceValue(ctx, "", "Node", args.Name)
 		if err != nil {
 			return "", err
 		}
-		return encodeRawToolOutput(value, args.MaxBytes)
+		return encodeToolOutput(value, args.MaxBytes)
 	case "list_flux_resources":
-		var args fluxListArgs
+		args := fluxListArgs{Limit: 50, MaxBytes: c.defaultToolBytes()}
 		if err := decodeStrict(raw, &args); err != nil {
 			return "", err
 		}
@@ -420,9 +439,9 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		if err != nil {
 			return "", err
 		}
-		return encodeToolOutput(value, args.MaxBytes)
+		return encodeFluxListOutput(value, args.MaxBytes)
 	case "describe_flux_resource":
-		var args fluxResourceArgs
+		args := fluxResourceArgs{MaxBytes: c.defaultToolBytes()}
 		if err := decodeStrict(raw, &args); err != nil {
 			return "", err
 		}
@@ -444,7 +463,7 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		}
 		return encodeToolOutput(value, args.MaxBytes)
 	case "list_warning_events":
-		var args namespaceListArgs
+		args := namespaceListArgs{Limit: 50, MaxBytes: c.defaultToolBytes()}
 		if err := decodeStrict(raw, &args); err != nil {
 			return "", err
 		}
@@ -466,7 +485,7 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		}
 		return encodeWarningEventOutput(value, args.MaxBytes)
 	case "get_service_dependencies":
-		var args serviceArgs
+		args := serviceArgs{MaxBytes: c.defaultToolBytes()}
 		if err := decodeStrict(raw, &args); err != nil {
 			return "", err
 		}
@@ -520,6 +539,12 @@ func (c *Client) validateResourceArgs(args resourceArgs) error {
 		return fmt.Errorf("unsupported Kubernetes resource kind %q", args.Kind)
 	}
 	return validateName(kind, args.Name)
+}
+
+// The configured cap is a hard maximum. Ordinary model calls use a smaller
+// default to leave room for synthesis and additional evidence.
+func (c *Client) defaultToolBytes() int {
+	return min(c.maxToolBytes, 8192)
 }
 
 func (c *Client) validateMaxBytes(value int) error {
@@ -759,31 +784,63 @@ func encodeRawToolOutput(value string, maxBytes int) (string, error) {
 	return boundJSONBytes(data, maxBytes), nil
 }
 
+// Oversized structured values must never masquerade as successful JSON
+// string previews. Preserve whole top-level fields, with an explicit outer
+// truncation flag; otherwise return a typed capability gap.
 func boundJSONBytes(data []byte, maxBytes int) string {
+	failure := `{"ok":false,"truncated":true,"error_class":"output_limit"}`
+	fail := func() string {
+		if maxBytes <= 0 || len(failure) <= maxBytes {
+			return failure
+		}
+		return ""
+	}
+	if !json.Valid(data) {
+		return fail()
+	}
 	if maxBytes <= 0 || len(data) <= maxBytes {
 		return string(data)
 	}
-	low, high := 0, len(data)
+	var envelope struct {
+		OK     bool            `json:"ok"`
+		Result json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil || !envelope.OK {
+		return fail()
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(envelope.Result, &fields); err != nil || fields == nil {
+		return fail()
+	}
+	kept := map[string]json.RawMessage{}
+	keys := make([]string, 0, len(fields))
+	for key := range fields {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	priority := []string{"kind", "namespace", "name", "phase", "ready", "observed_at", "count_complete", "matched_count", "returned_count", "ready_endpoint_count", "complete"}
+	keys = append(priority, keys...)
 	var best []byte
-	for low <= high {
-		middle := low + (high-low)/2
-		candidate, _ := json.Marshal(map[string]any{
-			"ok":             true,
-			"truncated":      true,
-			"original_bytes": len(data),
-			"preview":        string(data[:middle]),
-		})
-		if len(candidate) <= maxBytes {
+	for _, key := range keys {
+		field, exists := fields[key]
+		if !exists {
+			continue
+		}
+		if _, exists := kept[key]; exists {
+			continue
+		}
+		kept[key] = field
+		candidate, err := json.Marshal(map[string]any{"ok": true, "truncated": true, "original_bytes": len(data), "result": kept})
+		if err == nil && len(candidate) <= maxBytes {
 			best = candidate
-			low = middle + 1
 		} else {
-			high = middle - 1
+			delete(kept, key)
 		}
 	}
-	if len(best) == 0 {
-		return `{"ok":false,"error":"tool output byte limit too small"}`
+	if len(best) > 0 {
+		return string(best)
 	}
-	return string(best)
+	return fail()
 }
 
 type workloadListResult struct {
