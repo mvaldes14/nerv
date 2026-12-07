@@ -74,18 +74,19 @@ func TestAgentToolDefinitionsAreStrict(t *testing.T) {
 	}
 }
 
-func TestResourceUtilizationDefinitionCapsEvidenceForTokenBudget(t *testing.T) {
+func TestToolDefinitionsKeepOperationalLimitsServerSide(t *testing.T) {
 	for _, tool := range NewWithClient(fake.NewClientset()).Definitions() {
-		if tool.Function.Name != "get_resource_utilization" {
-			continue
+		properties := tool.Function.Parameters["properties"].(map[string]any)
+		required := tool.Function.Parameters["required"].([]string)
+		for _, field := range []string{"max_bytes", "tail_lines"} {
+			if _, exists := properties[field]; exists {
+				t.Fatalf("%s exposes operational argument %s", tool.Function.Name, field)
+			}
 		}
-		maxBytes := tool.Function.Parameters["properties"].(map[string]any)["max_bytes"].(map[string]any)["maximum"]
-		if maxBytes != maxResourceUtilizationBytes {
-			t.Fatalf("utilization max_bytes = %#v, want %d", maxBytes, maxResourceUtilizationBytes)
+		if len(properties) != len(required) {
+			t.Fatalf("%s is not a strict required-field schema", tool.Function.Name)
 		}
-		return
 	}
-	t.Fatal("get_resource_utilization definition not found")
 }
 
 func TestAgentClusterHealthSummarizesCurrentAPIState(t *testing.T) {
@@ -630,13 +631,11 @@ func fluxObject(name, ready, reason, revision string) *unstructured.Unstructured
 	}}
 }
 
-func TestBoundJSONBytesReturnsUsablePreview(t *testing.T) {
-	content := boundJSONBytes([]byte(`{"ok":true,"result":"`+strings.Repeat(`\"value\"`, 1000)+`"}`), 256)
-	if len(content) > 256 || strings.Contains(content, "tool output exceeded") || !json.Valid([]byte(content)) {
+func TestBoundJSONBytesPreservesIdentityWithoutPreview(t *testing.T) {
+	content := boundJSONBytes([]byte(`{"ok":true,"result":{"name":"api","namespace":"apps","message":"`+strings.Repeat("x", 1000)+`"}}`), 256)
+	if len(content) > 256 || !json.Valid([]byte(content)) || strings.Contains(content, `"preview"`) ||
+		!strings.Contains(content, `"truncated":true`) || !strings.Contains(content, `"name":"api"`) {
 		t.Fatalf("invalid bounded content (%d bytes): %s", len(content), content)
-	}
-	if !strings.Contains(content, `"truncated":true`) || !strings.Contains(content, `"preview"`) {
-		t.Fatalf("missing truncation metadata: %s", content)
 	}
 }
 

@@ -105,14 +105,14 @@ func (c *Client) Collect(ctx context.Context, req investigation.Request) ([]inve
 
 	if kind == "pod" || kind == "pods" {
 		logsCtx, logsSpan := telemetry.StartTool(ctx, "get_pod_logs", "function", "")
-		logs, logErr := c.GetPodLogs(logsCtx, target.Namespace, target.Name, target.Container, false, 200)
+		logs, logErr := c.GetPodLogs(logsCtx, target.Namespace, target.Name, target.Container, false, min(c.maxLogTailLines, int64(200)))
 		logsSpan.End(logErr, "")
 		if logErr == nil && strings.TrimSpace(logs) != "" {
 			evidence = append(evidence, investigation.Evidence{Source: "kubernetes.logs", Summary: logs})
 		}
 
 		previousCtx, previousSpan := telemetry.StartTool(ctx, "get_previous_pod_logs", "function", "")
-		previous, previousErr := c.GetPodLogs(previousCtx, target.Namespace, target.Name, target.Container, true, 200)
+		previous, previousErr := c.GetPodLogs(previousCtx, target.Namespace, target.Name, target.Container, true, min(c.maxLogTailLines, int64(200)))
 		previousSpan.End(previousErr, "")
 		if previousErr == nil && strings.TrimSpace(previous) != "" {
 			evidence = append(evidence, investigation.Evidence{Source: "kubernetes.previous_logs", Summary: previous})
@@ -141,68 +141,90 @@ func (c *Client) ListPods(ctx context.Context, namespace, labelSelector string) 
 }
 
 func (c *Client) GetPodLogs(ctx context.Context, namespace, name, container string, previous bool, tailLines int64) (string, error) {
+	text, _, err := c.getPodLogSample(ctx, namespace, name, container, previous, tailLines)
+	return text, err
+}
+
+func (c *Client) getPodLogSample(ctx context.Context, namespace, name, container string, previous bool, tailLines int64) (string, bool, error) {
+	if tailLines < 1 || tailLines > c.maxLogTailLines {
+		return "", false, fmt.Errorf("tail_lines must be between 1 and %d", c.maxLogTailLines)
+	}
 	opts := &corev1.PodLogOptions{Container: container, Previous: previous, TailLines: &tailLines}
 	stream, err := c.client.CoreV1().Pods(namespace).GetLogs(name, opts).Stream(ctx)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer stream.Close()
 	var buf bytes.Buffer
-	if _, err := io.CopyN(&buf, stream, maxEvidenceBytes); err != nil && err != io.EOF {
-		return "", err
+	if _, err := io.CopyN(&buf, stream, maxEvidenceBytes+1); err != nil && err != io.EOF {
+		return "", false, err
 	}
-	return buf.String(), nil
+	clipped := buf.Len() > maxEvidenceBytes
+	data := buf.Bytes()
+	if clipped {
+		data = data[:maxEvidenceBytes]
+	}
+	text := strings.ToValidUTF8(string(data), "�")
+	return text, clipped || text != string(data), nil
 }
 
 func (c *Client) DescribeResource(ctx context.Context, namespace, kind, name string) (string, error) {
+	value, err := c.describeResourceValue(ctx, namespace, kind, name)
+	if err != nil {
+		return "", err
+	}
+	return boundedJSON(value)
+}
+
+func (c *Client) describeResourceValue(ctx context.Context, namespace, kind, name string) (any, error) {
 	var resource any
 	switch strings.ToLower(kind) {
 	case "pod", "pods":
 		pod, err := c.client.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		resource = summarizePod(pod)
 	case "deployment", "deployments":
 		deployment, err := c.client.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		resource = summarizeDeployment(deployment)
 	case "statefulset", "statefulsets":
 		statefulSet, err := c.client.AppsV1().StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		resource = summarizeStatefulSet(statefulSet)
 	case "daemonset", "daemonsets":
 		daemonSet, err := c.client.AppsV1().DaemonSets(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		resource = summarizeDaemonSet(daemonSet)
 	case "node", "nodes":
 		node, err := c.client.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		resource = summarizeNode(node)
 	case "kustomization", "kustomizations":
 		value, err := c.describeFluxResource(ctx, "kustomization", namespace, name)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		resource = value
 	case "helmrelease", "helmreleases":
 		value, err := c.describeFluxResource(ctx, "helmrelease", namespace, name)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		resource = value
 	default:
-		return "", fmt.Errorf("unsupported Kubernetes resource kind %q", kind)
+		return nil, fmt.Errorf("unsupported Kubernetes resource kind %q", kind)
 	}
-	return boundedJSON(resource)
+	return resource, nil
 }
 
 func (c *Client) ListEvents(ctx context.Context, namespace, kind, name string) (string, error) {
@@ -445,7 +467,7 @@ func boundedJSON(value any) (string, error) {
 		return "", err
 	}
 	if len(data) > maxEvidenceBytes {
-		data = append(data[:maxEvidenceBytes], []byte("...<truncated>")...)
+		return "", fmt.Errorf("resource summary exceeds evidence limit")
 	}
 	return string(data), nil
 }

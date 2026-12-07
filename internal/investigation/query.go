@@ -473,8 +473,8 @@ func renderTypedQuery(classification QueryClassification, result ToolResult) Gen
 	}
 	// These renderers distinguish complete counts from bounded detail rows
 	// and can report usable observations even when coverage is partial.
-	usablePartial := outcome == EvidencePartial && result.Error == "" &&
-		(classification.Intent == QueryIntentPodResourceLeaders || classification.Intent == QueryIntentWarningEvents)
+	usablePartial := outcome == EvidencePartial && result.Error == "" && len(result.Content) > 0 &&
+		(classification.Intent == QueryIntentPodResourceLeaders || classification.Intent == QueryIntentWarningEvents || classification.Intent == QueryIntentPodCount || classification.Intent == QueryIntentPodIssues || classification.Intent == QueryIntentFluxNotReady)
 	if outcome != EvidenceSuccess && !usablePartial {
 		if classification.Intent == QueryIntentPodResourceLeaders && outcome == EvidenceUnavailable {
 			generation.Answer = "Unable to answer Pod resource usage because the Kubernetes Metrics API is unavailable."
@@ -528,7 +528,25 @@ func renderTypedQuery(classification QueryClassification, result ToolResult) Gen
 	return generation
 }
 
+// Counts must be explicitly present; a missing or null JSON field is not zero.
+func validateCountMetadata(raw json.RawMessage) error {
+	var meta struct {
+		MatchedCount *int  `json:"matched_count"`
+		CountComplete *bool `json:"count_complete"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return err
+	}
+	if meta.MatchedCount == nil || *meta.MatchedCount < 0 || meta.CountComplete == nil || !*meta.CountComplete {
+		return fmt.Errorf("missing or incomplete count metadata")
+	}
+	return nil
+}
+
 func renderPodCount(generation *Generation, args QueryArguments, raw json.RawMessage) error {
+	if err := validateCountMetadata(raw); err != nil {
+		return err
+	}
 	var result typedWorkloadResult
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return err
@@ -546,6 +564,9 @@ func renderPodCount(generation *Generation, args QueryArguments, raw json.RawMes
 }
 
 func renderPodIssues(generation *Generation, args QueryArguments, raw json.RawMessage) error {
+	if err := validateCountMetadata(raw); err != nil {
+		return err
+	}
 	var result typedWorkloadResult
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return err
@@ -553,8 +574,14 @@ func renderPodIssues(generation *Generation, args QueryArguments, raw json.RawMe
 	if !result.CountComplete {
 		return fmt.Errorf("incomplete pod issue count")
 	}
+	if result.ReturnedCount != len(result.Items) || result.ReturnedCount > result.MatchedCount {
+		return fmt.Errorf("inconsistent Pod detail counts")
+	}
 	identities := make([]string, 0, len(result.Items))
 	for _, item := range result.Items {
+		if item.Resource.Namespace == "" || item.Resource.Name == "" || (args.Namespace != "" && item.Resource.Namespace != args.Namespace) {
+			return fmt.Errorf("invalid Pod detail identity")
+		}
 		identities = append(identities, fmt.Sprintf("'%s/%s'", item.Resource.Namespace, item.Resource.Name))
 	}
 	sort.Strings(identities)
@@ -720,6 +747,9 @@ func renderDegradedWorkloads(generation *Generation, args QueryArguments, raw js
 }
 
 func renderFluxNotReady(generation *Generation, args QueryArguments, raw json.RawMessage) error {
+	if err := validateCountMetadata(raw); err != nil {
+		return err
+	}
 	var result typedFluxResult
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return err
@@ -727,8 +757,14 @@ func renderFluxNotReady(generation *Generation, args QueryArguments, raw json.Ra
 	if !result.CountComplete {
 		return fmt.Errorf("incomplete Flux count")
 	}
+	if result.ReturnedCount != len(result.Items) || result.ReturnedCount > result.MatchedCount {
+		return fmt.Errorf("inconsistent Flux detail counts")
+	}
 	identities := make([]string, 0, len(result.Items))
 	for _, item := range result.Items {
+		if item.Namespace == "" || item.Name == "" || (args.Namespace != "" && item.Namespace != args.Namespace) {
+			return fmt.Errorf("invalid Flux detail identity")
+		}
 		identities = append(identities, fmt.Sprintf("'%s/%s'", item.Namespace, item.Name))
 	}
 	sort.Strings(identities)
