@@ -623,3 +623,29 @@ func TestCompactSynthesisDropsToolSchemasAndRetainsWholeRecords(t *testing.T) {
 		t.Fatalf("bad compact synthesis: %+v %+v %+v", request, included, tools)
 	}
 }
+
+
+func TestCompactSynthesisRejectsOmittedEvidenceCitations(t *testing.T) {
+	evidence := []Evidence{
+		{Source: "tool.list_workloads", Outcome: EvidenceSuccess, Summary: `{"ok":true,"result":{"matched_count":2}}`},
+		{Source: "tool.get_pod_logs", Outcome: EvidenceSuccess, Summary: strings.Repeat("x", 12000)},
+	}
+	_, included, tools := compactSynthesisRequest(Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, evidence, 1800)
+	if len(included) != 1 || len(tools) != 1 {
+		t.Fatalf("unexpected visible evidence: %+v %+v", included, tools)
+	}
+	if err := validateEvidenceReferences([]string{"list_workloads", "get_pod_logs"}, tools, SourceHTTPAsk); err == nil {
+		t.Fatal("citation of omitted tool evidence accepted")
+	}
+	if err := validateEvidenceReferences([]string{"tool.list_workloads"}, tools, SourceHTTPAsk); err != nil {
+		t.Fatalf("valid citation rejected: %v", err)
+	}
+}
+
+func TestRetainedObservationsSkipMalformedOrAbsentResult(t *testing.T) {
+	for _, raw := range []string{"not-json", "{}", `{"ok":true}`, `{"ok":true,"result":null}`, `{"ok":false,"result":{"matched_count":999}}`} {
+		if got := renderRetainedObservations([]Evidence{{Source: "tool.list_workloads", Outcome: EvidenceSuccess, Summary: raw}}); got != "" {
+			t.Fatalf("invalid result became an observation: %s", got)
+		}
+	}
+}

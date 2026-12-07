@@ -86,7 +86,10 @@ func renderRetainedObservations(evidence []Evidence) string {
 			OK     *bool           `json:"ok"`
 			Result json.RawMessage `json:"result"`
 		}
-		if json.Unmarshal([]byte(item.Summary), &envelope) != nil || (envelope.OK != nil && !*envelope.OK) || len(envelope.Result) == 0 {
+		if err := json.Unmarshal([]byte(item.Summary), &envelope); err != nil {
+			continue
+		}
+		if (envelope.OK != nil && !*envelope.OK) || len(envelope.Result) == 0 {
 			continue
 		}
 		var value any

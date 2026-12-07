@@ -341,6 +341,8 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			}
 			answer, parseErr := parseStructuredAnswer(response.Message.Content)
 			if parseErr == nil {
+				// Never silently trim an unsupported citation: that could leave
+				// the corresponding unsupported claim intact.
 				parseErr = validateEvidenceReferences(answer.EvidenceUsed, visibleTools, trigger.Source)
 			}
 			if parseErr == nil {
@@ -348,12 +350,12 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			}
 			if parseErr == nil && synthesisLocked && len(synthesisEvidence) != len(evidence) {
 				answer.Confidence = "low"
-				answer.Uncertainty = append(answer.Uncertainty, "Some retained evidence did not fit the final synthesis request; the finding covers only the supplied observations.")
+				answer.Uncertainty = append(answer.Uncertainty[:min(len(answer.Uncertainty), 11)], "Some retained evidence did not fit the final synthesis request; the finding covers only the supplied observations.")
 			}
 			if parseErr == nil {
-				parseErr = validateCandidateQuality(answer, toolsUsed, requireExecutedEvidence && len(attemptedTools) == 0)
+				parseErr = validateCandidateQuality(answer, visibleTools, requireExecutedEvidence && len(attemptedTools) == 0)
 			}
-			if parseErr == nil && len(toolsUsed) == 0 && len(attemptedTools) > 0 {
+			if parseErr == nil && len(visibleTools) == 0 && len(attemptedTools) > 0 {
 				parseErr = validateCapabilityGapFinding(answer)
 			}
 			if parseErr != nil {
@@ -388,11 +390,11 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 					return stop("time_limit"), nil
 				}
 				reviewCtx, cancel := context.WithTimeout(agentCtx, remaining)
-				reviewEvidence := append([]Evidence{trigger}, evidence...)
+				reviewEvidence := append([]Evidence{trigger}, visibleEvidence...)
 				review, reviewErr := reviewStep(reviewCtx, round, QualityCandidate{
 					Question: req.Question, Source: req.Source, Action: decision.Action,
 					Answer: answer.Answer, Confidence: answer.Confidence, Uncertainty: answer.Uncertainty,
-					RecommendedAction: answer.RecommendedAction, EvidenceUsed: answer.EvidenceUsed, ToolsUsed: toolsUsed, Evidence: reviewEvidence,
+					RecommendedAction: answer.RecommendedAction, EvidenceUsed: answer.EvidenceUsed, ToolsUsed: visibleTools, Evidence: reviewEvidence,
 					AvailableTools: capabilities,
 				})
 				cancel()
