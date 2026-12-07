@@ -580,3 +580,46 @@ func TestAgentLoopStopsAtBudgets(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentLoopBudgetStopReturnsRetainedResourceObservations(t *testing.T) {
+	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
+	state := testAgentState(defaultTestBudget())
+	state.Definitions = append(state.Definitions, ToolDefinition{Type: "function", Function: ToolFunction{Name: "get_resource_utilization"}})
+	modelStep := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
+		switch round {
+		case 1:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "one", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: "{}"}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		case 2:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Four workload records were observed.","confidence":"medium","uncertainty":[],"recommended_action":"Use get_resource_utilization.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: state.Budget.MaxTokens - 11}}, nil
+		default:
+			t.Fatal("model called beyond budget")
+			return AgentResponse{}, nil
+		}
+	}
+	toolStep := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"matched_count":4,"count_complete":true,"returned_count":1,"items":[{"namespace":"apps","name":"api"}]}}`}), nil
+	}
+	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "inspect apps"}, Decision{Action: "investigate"}, Evidence{Summary: "inspect apps"}, state, modelStep, toolStep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if generation.Budget.StopReason != "token_limit_evidence_required" || generation.Budget.RequiredEvidenceTool != "get_resource_utilization" || generation.Budget.Outcome != "budget_exhausted" || generation.Confidence != "unknown" {
+		t.Fatalf("wrong stop: %+v", generation)
+	}
+	for _, want := range []string{"Retained observations", "4 matched records", "apps/api", "not a confirmed diagnosis"} {
+		if !strings.Contains(generation.Answer, want) {
+			t.Fatalf("missing %q: %s", want, generation.Answer)
+		}
+	}
+}
+
+func TestCompactSynthesisDropsToolSchemasAndRetainsWholeRecords(t *testing.T) {
+	evidence := []Evidence{
+		{Source: "tool.list_workloads", Outcome: EvidenceSuccess, Summary: `{"ok":true,"result":{"matched_count":2}}`},
+		{Source: "tool.get_pod_logs", Outcome: EvidencePartial, Summary: strings.Repeat("x", 12000)},
+	}
+	request, included, tools := compactSynthesisRequest(Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, evidence, 1800)
+	if len(request.Tools) != 0 || request.ToolChoice != "none" || len(included) != 1 || len(tools) != 1 || tools[0] != "list_workloads" || !strings.Contains(request.Messages[len(request.Messages)-1].Content, "1 retained records were omitted") {
+		t.Fatalf("bad compact synthesis: %+v %+v %+v", request, included, tools)
+	}
+}
