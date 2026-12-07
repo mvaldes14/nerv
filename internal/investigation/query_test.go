@@ -155,7 +155,7 @@ func TestTypedQueryNeverTurnsIncompleteEvidenceIntoZeroOrHealthy(t *testing.T) {
 	healthClassification := QueryClassification{Intent: QueryIntentClusterHealth, Recognized: true}
 	healthContent := `{"ok":true,"result":{"complete":false,"nodes":{"total":1,"coverage":{"outcome":"success","complete":true}},"pods":{"total":0,"coverage":{"outcome":"forbidden","complete":false}},"deployments":{"coverage":{"outcome":"success","complete":true}},"statefulsets":{"coverage":{"outcome":"success","complete":true}},"daemonsets":{"coverage":{"outcome":"success","complete":true}},"warning_events":{"coverage":{"outcome":"success","complete":true}}}}`
 	health := renderTypedQuery(healthClassification, ToolResult{Name: "get_cluster_health", Content: healthContent, Outcome: EvidenceSuccess})
-	if health.Budget.Outcome != "inconclusive" || strings.Contains(health.Answer, "is healthy") || !strings.Contains(health.Answer, "incomplete") {
+	if health.Budget.Outcome != "inconclusive" || strings.Contains(health.Answer, "is healthy") || !strings.Contains(health.Answer, "incomplete") || !strings.Contains(health.Answer, "Nodes: 1 total") || !strings.Contains(health.Answer, "Pods: complete counts unavailable") || strings.Contains(health.Answer, "Pods: 0 total") {
 		t.Fatalf("partial health became healthy: %+v", health)
 	}
 
@@ -471,5 +471,42 @@ func TestAdvisoryClassificationDoesNotPrepareKubernetesTool(t *testing.T) {
 		if isAdvisoryRequest(tc.req, tc.classification) {
 			t.Fatalf("unsafe or unsupported request treated as advisory: %+v", tc)
 		}
+	}
+}
+
+func TestTypedClusterHealthPreservesCompleteCountsWithBoundedWarningDetails(t *testing.T) {
+	// Production regression: complete scan, 66 warnings, 10 retained details.
+	// Do not force EvidenceSuccess; exercise the actual outcome inference.
+	content := `{"ok":true,"result":{"complete":true,"api_server_reachable":true,"nodes":{"total":6,"ready":6,"coverage":{"outcome":"success","complete":true}},"pods":{"total":147,"ready":140,"running":140,"not_ready":1,"pending":1,"succeeded":6,"unhealthy_count":1,"coverage":{"outcome":"success","complete":true},"unhealthy":[{"kind":"Pod","namespace":"apps","name":"migrator","reason":"PodInitializing"}]},"deployments":{"total":80,"healthy":80,"degraded":0,"coverage":{"outcome":"success","complete":true}},"statefulsets":{"total":19,"healthy":19,"degraded":0,"coverage":{"outcome":"success","complete":true}},"daemonsets":{"total":7,"healthy":7,"degraded":0,"coverage":{"outcome":"success","complete":true}},"warning_events":{"coverage":{"outcome":"success","complete":true},"matched_count":66,"returned_count":10,"truncated":true,"items":[{},{},{},{},{},{},{},{},{},{}]}}}`
+	result := ToolResult{Name: "get_cluster_health", Content: content}
+	if inferToolOutcome(result) != EvidencePartial {
+		t.Fatal("fixture no longer exercises partial evidence gate")
+	}
+	health := renderTypedQuery(QueryClassification{Intent: QueryIntentClusterHealth, Recognized: true}, result)
+	if health.Budget.Outcome != "answered" || health.Budget.StopReason != "" || len(health.ToolsUsed) != 1 || health.Confidence != "high" || health.Evidence[0].Outcome != EvidencePartial {
+		t.Fatalf("complete health counts discarded: %+v", health)
+	}
+	for _, want := range []string{"Cluster health is degraded", "Nodes: 6 total, 0 not ready", "Pods: 147 total, 140 running, 140 ready, 1 pending", "6 succeeded", "0 Deployments, 0 StatefulSets, 0 DaemonSets", "Warning events: 66 retained records", "details for 10 of 66 records"} {
+		if !strings.Contains(health.Answer, want) {
+			t.Errorf("health missing %q: %s", want, health.Answer)
+		}
+	}
+	degraded := renderTypedQuery(QueryClassification{Intent: QueryIntentDegradedWorkloads, Recognized: true, Arguments: QueryArguments{WorkloadKind: "all"}}, result)
+	if degraded.Budget.Outcome != "answered" || !strings.Contains(degraded.Answer, "Found 0 degraded workloads") {
+		t.Fatalf("unrelated warning truncation invalidated workload counts: %+v", degraded)
+	}
+	warningsOnly := strings.Replace(content, `"unhealthy_count":1`, `"unhealthy_count":0`, 1)
+	warningsOnly = strings.Replace(warningsOnly, `"not_ready":1,"pending":1`, `"not_ready":0,"pending":0`, 1)
+	warningsOnly = strings.Replace(warningsOnly, `"total":147`, `"total":146`, 1)
+	warningsOnly = strings.Replace(warningsOnly, `"unhealthy":[{"kind":"Pod","namespace":"apps","name":"migrator","reason":"PodInitializing"}]`, `"unhealthy":[]`, 1)
+	healthy := renderTypedQuery(QueryClassification{Intent: QueryIntentClusterHealth, Recognized: true}, ToolResult{Name: result.Name, Content: warningsOnly})
+	if healthy.Budget.Outcome != "answered" || !strings.Contains(healthy.Answer, "healthy for observed Kubernetes API state, with retained warnings") {
+		t.Fatalf("retained warnings alone marked cluster degraded: %+v", healthy)
+	}
+
+	// Partial envelope is not a usable structured health record.
+	broken := renderTypedQuery(QueryClassification{Intent: QueryIntentClusterHealth, Recognized: true}, ToolResult{Name: result.Name, Content: `{"ok":true,"truncated":true,"result":{}}`})
+	if broken.Budget.Outcome != "inconclusive" || strings.Contains(broken.Answer, "Nodes: 0") {
+		t.Fatalf("truncated envelope rendered as health: %+v", broken)
 	}
 }
