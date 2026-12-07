@@ -63,8 +63,8 @@ func (c *Client) Definitions() []investigation.ToolDefinition {
 		{Type: "function", Function: investigation.ToolFunction{Name: "list_events", Description: "List Kubernetes events attached to an approved resource.", Strict: true, Parameters: objectSchema(map[string]any{
 			"kind": map[string]any{"type": "string", "enum": []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "Node"}}, "namespace": stringField(253), "name": stringField(253), "max_bytes": maxBytesField,
 		}, "kind", "namespace", "name", "max_bytes")}},
-		{Type: "function", Function: investigation.ToolFunction{Name: "get_pod_logs", Description: "Read bounded current pod logs. This does not execute commands in the pod.", Strict: true, Parameters: logSchema(stringField, maxBytesField, maxTail)}},
-		{Type: "function", Function: investigation.ToolFunction{Name: "get_previous_pod_logs", Description: "Read bounded previous-container pod logs. This does not execute commands in the pod.", Strict: true, Parameters: logSchema(stringField, maxBytesField, maxTail)}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "get_pod_logs", Description: "Read bounded current logs for an exact existing Pod. Namespace and Pod name must be nonempty, observed or explicitly supplied identities, not controller names or wildcards. Use an exact container name when known; otherwise use an empty container only when the Pod has a default or single container. Discover targets with list_workloads include_items=true. This does not execute commands in the pod.", Strict: true, Parameters: logSchema(stringField, maxBytesField, maxTail)}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "get_previous_pod_logs", Description: "Read bounded previous logs for an exact existing Pod/container. Namespace and Pod name are required; discover exact targets with list_workloads include_items=true. This does not execute commands in the pod.", Strict: true, Parameters: logSchema(stringField, maxBytesField, maxTail)}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_owner_chain", Description: "Read the Pod to ReplicaSet to workload owner chain.", Strict: true, Parameters: objectSchema(map[string]any{"namespace": stringField(253), "name": stringField(253), "max_bytes": maxBytesField}, "namespace", "name", "max_bytes")}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_node", Description: "Read a bounded node status summary by exact name.", Strict: true, Parameters: objectSchema(map[string]any{"name": stringField(253), "max_bytes": maxBytesField}, "name", "max_bytes")}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "list_flux_resources", Description: "List bounded Flux reconciliation summaries. Empty namespace searches all namespaces. Use status=not_ready to find failed or stalled reconciliation before inspecting one exact object.", Strict: true, Parameters: objectSchema(map[string]any{
@@ -611,7 +611,25 @@ func classifyKubernetesToolError(err error) (investigation.EvidenceOutcome, stri
 
 func (c *Client) errorOutput(err error) string {
 	outcome, stage, class, status := classifyKubernetesToolError(err)
-	data, _ := json.Marshal(map[string]any{"ok": false, "outcome": outcome, "failure_stage": stage, "error_class": class, "http_status": status})
+	value := map[string]any{"ok": false, "outcome": outcome, "failure_stage": stage, "error_class": class, "http_status": status}
+	if outcome == investigation.EvidenceInvalidArguments && status == 0 {
+		message := err.Error()
+		switch {
+		case message == "namespace is required" || strings.HasPrefix(message, "invalid namespace "):
+			value["validation_hint"] = "Supply a valid, nonempty namespace for exact namespaced resource reads."
+		case message == "pod name is required" || strings.HasPrefix(message, "invalid pod name "):
+			value["validation_hint"] = "Supply an exact valid Pod name; discover named Pods with list_workloads include_items=true."
+		case strings.HasPrefix(message, "invalid container name "):
+			value["validation_hint"] = "Supply a valid container name observed in the Pod status."
+		case strings.HasPrefix(message, "tail_lines must be between "):
+			value["validation_hint"] = "Omit tail_lines to use the server default."
+		case strings.HasPrefix(message, "max_bytes must be between "):
+			value["validation_hint"] = "Omit max_bytes to use the server default."
+		case strings.HasPrefix(message, "invalid tool arguments:"):
+			value["validation_hint"] = "Use the advertised tool schema and correct JSON types; omit unadvertised operational fields."
+		}
+	}
+	data, _ := json.Marshal(value)
 	return boundJSONBytes(data, min(c.maxToolBytes, 4096))
 }
 

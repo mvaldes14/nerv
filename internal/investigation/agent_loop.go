@@ -155,6 +155,8 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 	lastRejectedToolCount := -1
 	needsEvidence := false
 	requiredEvidenceTool := ""
+	localRequiredTool := false
+	unresolvedLocalTools := map[string]bool{}
 	reviewerExhaustedTools := false
 	synthesisLocked := false
 	var synthesisEvidence []Evidence
@@ -358,6 +360,10 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			if parseErr == nil && len(visibleTools) == 0 && len(attemptedTools) > 0 {
 				parseErr = validateCapabilityGapFinding(answer)
 			}
+			if parseErr == nil && len(unresolvedLocalTools) > 0 {
+				answer.Confidence = "low"
+				answer.Uncertainty = append(answer.Uncertainty[:min(len(answer.Uncertainty), 11)], "A suggested evidence collection tool rejected its arguments; its observations are unavailable. Recommendations remain conditional.")
+			}
 			if parseErr != nil {
 				budget.ValidationFailures++
 				budget.LastValidationError = boundedDiagnosticText(parseErr.Error(), 256)
@@ -377,6 +383,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				}
 				needsEvidence = true
 				requiredEvidenceTool = toolName
+				localRequiredTool = true
 				reviewerExhaustedTools = false
 				messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("You recommended the available tool %q but have not executed it. Call that tool now and use its result before finalizing.", toolName)})
 				continue
@@ -417,6 +424,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 					case "insufficient_evidence", "unanswered_question":
 						needsEvidence = !review.ToolSelectionProvided || review.RequiredTool != ""
 						requiredEvidenceTool = review.RequiredTool
+						localRequiredTool = false
 						reviewerExhaustedTools = review.ToolSelectionProvided && review.RequiredTool == ""
 					}
 					feedback := strings.TrimSpace(review.Feedback)
@@ -439,6 +447,9 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			} else if synthesisLocked && len(synthesisEvidence) != len(evidence) {
 				budget.Outcome = "inconclusive"
 				budget.StopReason = "synthesis_evidence_omitted"
+			} else if len(unresolvedLocalTools) > 0 {
+				budget.Outcome = "inconclusive"
+				budget.StopReason = "invalid_tool_arguments_unresolved"
 			}
 			return Generation{
 				Answer:            answer.Answer,
@@ -564,11 +575,24 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 						seenTools[result.Name] = true
 						toolsUsed = append(toolsUsed, result.Name)
 					}
+					delete(unresolvedLocalTools, result.Name)
 					if !needsEvidence || requiredEvidenceTool == "" || result.Name == requiredEvidenceTool {
 						needsEvidence = false
 						requiredEvidenceTool = ""
+						localRequiredTool = false
 						reviewerExhaustedTools = false
 					}
+				} else if localRequiredTool && !decision.ReviewRequired && budget.QualityRejections == 0 &&
+					(req.Source == SourceHTTPAsk || req.Source == SourceCLI) &&
+					result.Name == requiredEvidenceTool && result.Outcome == EvidenceInvalidArguments {
+					// The model's own suggested tool is not a policy mandate.
+					// Let it discover a valid target or explain the missing
+					// observation instead of forcing the same invalid call.
+					unresolvedLocalTools[result.Name] = true
+					needsEvidence = false
+					requiredEvidenceTool = ""
+					localRequiredTool = false
+					messages = append(messages, AgentMessage{Role: "user", Content: "The suggested tool rejected its arguments. You may use other approved tools to discover the exact target, or finish with a grounded answer that explicitly states the missing evidence. Do not invent target names or repeat invalid arguments."})
 				}
 			}
 		}

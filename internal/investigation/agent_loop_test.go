@@ -649,3 +649,83 @@ func TestRetainedObservationsSkipMalformedOrAbsentResult(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentLoopRecoversFromLocallyRequiredInvalidToolArguments(t *testing.T) {
+	for _, recoverTarget := range []bool{false, true} {
+		name := "synthesize gap"
+		if recoverTarget {
+			name = "discover and recover"
+		}
+		t.Run(name, func(t *testing.T) {
+			service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
+			budget := defaultTestBudget()
+			budget.MaxRounds = 8
+			budget.MaxTokens = 24000
+			state := testAgentState(budget)
+			state.Definitions = append(state.Definitions, ToolDefinition{Type: "function", Function: ToolFunction{Name: "get_pod_logs"}})
+			logCalls := 0
+			modelStep := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
+				call := func(name, args string) AgentResponse {
+					return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: name+string(rune('a'+round)), Type: "function", Function: ToolCallFunction{Name: name, Arguments: args}}}}, Usage: TokenUsage{TotalTokens: 10}}
+				}
+				answer := func(content string) AgentResponse {
+					return AgentResponse{Message: AgentMessage{Role: "assistant", Content: content}, Usage: TokenUsage{TotalTokens: 10}}
+				}
+				switch round {
+				case 1:
+					return call("list_workloads", `{"include_items":false}`), nil
+				case 2:
+					return answer(`{"answer":"The current scan counted matching workloads.","confidence":"medium","uncertainty":[],"recommended_action":"Use get_pod_logs to verify the warning.","evidence_used":["list_workloads"]}`), nil
+				case 3:
+					if len(request.Tools) != 1 || request.Tools[0].Function.Name != "get_pod_logs" {
+						t.Fatalf("expected initially required log tool: %+v", request.Tools)
+					}
+					return call("get_pod_logs", `{"namespace":"","name":""}`), nil
+				case 4:
+					if len(request.Tools) != 2 || request.ToolChoice != "auto" {
+						t.Fatalf("invalid arguments trapped planner: %+v", request)
+					}
+					if recoverTarget {
+						return call("list_workloads", `{"include_items":true}`), nil
+					}
+					return answer(`{"answer":"The matching workload count is available, but the warning could not be verified without an exact Pod identity.","confidence":"medium","uncertainty":["The log read rejected its arguments."],"recommended_action":"Verify the target before interpreting the reported warning.","evidence_used":["list_workloads"]}`), nil
+				case 5:
+					return call("get_pod_logs", `{"namespace":"apps","name":"api","container":"app"}`), nil
+				case 6:
+					return answer(`{"answer":"The Pod log sample was collected.","confidence":"medium","uncertainty":[],"recommended_action":"Review the sample for the reported warning.","evidence_used":["list_workloads","get_pod_logs"]}`), nil
+				default:
+					t.Fatal("unexpected extra model round")
+					return AgentResponse{}, nil
+				}
+			}
+			toolStep := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+				result := ToolResult{Name: call.Function.Name, CallID: call.ID}
+				if call.Function.Name == "get_pod_logs" {
+					logCalls++
+					if logCalls == 1 {
+						result.Error, result.Outcome = "invalid_arguments", EvidenceInvalidArguments
+						result.Content = `{"ok":false,"outcome":"invalid_arguments","failure_stage":"validate"}`
+					} else {
+						result.Content = `{"ok":true,"result":{"namespace":"apps","name":"api","container":"app","text":"startup complete","truncated":false}}`
+					}
+				} else if strings.Contains(call.Function.Arguments, ":true") {
+					result.Content = `{"ok":true,"result":{"matched_count":1,"returned_count":1,"count_complete":true,"items":[{"kind":"Pod","resource":{"namespace":"apps","name":"api"}}]}}`
+				} else {
+					result.Content = `{"ok":true,"result":{"matched_count":1,"returned_count":0,"count_complete":true,"items":[]}}`
+				}
+				return completedTool(result), nil
+			}
+			got, err := service.runAgentLoopWithSteps(context.Background(), Request{Source: SourceHTTPAsk, Question: "What should I do about the reported warning?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "operator question"}, state, modelStep, toolStep)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if recoverTarget {
+				if got.Budget.Outcome != "answered" || logCalls != 2 || got.Budget.StopReason != "" {
+					t.Fatalf("corrected read did not resolve gap: %+v", got)
+				}
+			} else if got.Budget.StopReason != "invalid_tool_arguments_unresolved" || got.Budget.Outcome != "inconclusive" || got.Confidence != "low" || logCalls != 1 || !strings.Contains(got.Answer, "could not be verified") {
+				t.Fatalf("usable gap answer not returned: %+v", got)
+			}
+		})
+	}
+}
