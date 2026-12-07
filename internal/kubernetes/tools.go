@@ -105,14 +105,14 @@ func (c *Client) Collect(ctx context.Context, req investigation.Request) ([]inve
 
 	if kind == "pod" || kind == "pods" {
 		logsCtx, logsSpan := telemetry.StartTool(ctx, "get_pod_logs", "function", "")
-		logs, logErr := c.GetPodLogs(logsCtx, target.Namespace, target.Name, target.Container, false, 200)
+		logs, logErr := c.GetPodLogs(logsCtx, target.Namespace, target.Name, target.Container, false, min(c.maxLogTailLines, int64(200)))
 		logsSpan.End(logErr, "")
 		if logErr == nil && strings.TrimSpace(logs) != "" {
 			evidence = append(evidence, investigation.Evidence{Source: "kubernetes.logs", Summary: logs})
 		}
 
 		previousCtx, previousSpan := telemetry.StartTool(ctx, "get_previous_pod_logs", "function", "")
-		previous, previousErr := c.GetPodLogs(previousCtx, target.Namespace, target.Name, target.Container, true, 200)
+		previous, previousErr := c.GetPodLogs(previousCtx, target.Namespace, target.Name, target.Container, true, min(c.maxLogTailLines, int64(200)))
 		previousSpan.End(previousErr, "")
 		if previousErr == nil && strings.TrimSpace(previous) != "" {
 			evidence = append(evidence, investigation.Evidence{Source: "kubernetes.previous_logs", Summary: previous})
@@ -146,6 +146,9 @@ func (c *Client) GetPodLogs(ctx context.Context, namespace, name, container stri
 }
 
 func (c *Client) getPodLogSample(ctx context.Context, namespace, name, container string, previous bool, tailLines int64) (string, bool, error) {
+	if tailLines < 1 || tailLines > c.maxLogTailLines {
+		return "", false, fmt.Errorf("tail_lines must be between 1 and %d", c.maxLogTailLines)
+	}
 	opts := &corev1.PodLogOptions{Container: container, Previous: previous, TailLines: &tailLines}
 	stream, err := c.client.CoreV1().Pods(namespace).GetLogs(name, opts).Stream(ctx)
 	if err != nil {

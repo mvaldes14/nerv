@@ -76,3 +76,35 @@ func TestResourceEventsPreserveScopeAndCounts(t *testing.T) {
 		t.Fatalf("lost scoped count: %s", result.Content)
 	}
 }
+
+
+func TestMalformedBoundedEvidenceFailsClosed(t *testing.T) {
+	for _, raw := range []string{"not-json", `{"ok":true,"result":null}`, `{"ok":true,"result":"`+strings.Repeat("x", 1000)+`"}`} {
+		limit := 256
+		if raw == `{"ok":true,"result":null}` {
+			limit = 16
+		}
+		got := boundJSONBytes([]byte(raw), limit)
+		if len(got) > limit || (got != "" && (!json.Valid([]byte(got)) || !strings.Contains(got, `"ok":false`))) {
+			t.Fatalf("malformed input accepted: %s", got)
+		}
+	}
+}
+
+func TestEmptyLogAndPriorEventTruncation(t *testing.T) {
+	for _, clipped := range []bool{false, true} {
+		content, err := encodeLogSample(logArgs{Namespace: "apps", Name: "api", TailLines: 1, MaxBytes: 256}, false, "", clipped)
+		if err != nil || !strings.Contains(content, `"text":""`) || strings.Contains(content, `"truncated":true`) != clipped {
+			t.Fatalf("empty log: %s %v", content, err)
+		}
+	}
+	content, err := encodeResourceEventOutput(resourceEventResult{MatchedCount: 2, ReturnedCount: 1, CountComplete: true, Truncated: true, Items: []resourceEvent{{Reason: "BackOff"}}}, 4096)
+	if err != nil || !strings.Contains(content, `"truncated":true`) {
+		t.Fatalf("earlier row truncation lost: %s %v", content, err)
+	}
+	client := NewWithClient(fake.NewClientset())
+	client.ConfigureAgentTools(4096, 10)
+	if _, _, err := client.getPodLogSample(context.Background(), "apps", "api", "", false, 11); err == nil || !strings.Contains(err.Error(), "tail_lines") {
+		t.Fatalf("unbounded log read accepted: %v", err)
+	}
+}

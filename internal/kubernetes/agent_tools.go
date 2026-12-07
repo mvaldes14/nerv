@@ -748,6 +748,16 @@ func encodeRawToolOutput(value string, maxBytes int) (string, error) {
 // string previews. Preserve whole top-level fields, with an explicit outer
 // truncation flag; otherwise return a typed capability gap.
 func boundJSONBytes(data []byte, maxBytes int) string {
+	failure := `{"ok":false,"truncated":true,"error_class":"output_limit"}`
+	fail := func() string {
+		if maxBytes <= 0 || len(failure) <= maxBytes {
+			return failure
+		}
+		return ""
+	}
+	if !json.Valid(data) {
+		return fail()
+	}
 	if maxBytes <= 0 || len(data) <= maxBytes {
 		return string(data)
 	}
@@ -755,44 +765,42 @@ func boundJSONBytes(data []byte, maxBytes int) string {
 		OK     bool            `json:"ok"`
 		Result json.RawMessage `json:"result"`
 	}
-	if json.Unmarshal(data, &envelope) == nil && envelope.OK {
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(envelope.Result, &fields) == nil && fields != nil {
-			kept := map[string]json.RawMessage{}
-			keys := make([]string, 0, len(fields))
-			for key := range fields {
-				keys = append(keys, key)
-			}
-			sort.Strings(keys)
-			// Preserve identity and count/coverage metadata ahead of large details.
-			for _, key := range []string{"kind", "namespace", "name", "phase", "ready", "observed_at", "count_complete", "matched_count", "returned_count", "ready_endpoint_count", "complete"} {
-				if _, ok := fields[key]; ok {
-					keys = append([]string{key}, keys...)
-				}
-			}
-			var best []byte
-			for _, key := range keys {
-				if _, exists := kept[key]; exists {
-					continue
-				}
-				kept[key] = fields[key]
-				candidate, _ := json.Marshal(map[string]any{"ok": true, "truncated": true, "original_bytes": len(data), "result": kept})
-				if len(candidate) <= maxBytes {
-					best = candidate
-				} else {
-					delete(kept, key)
-				}
-			}
-			if len(best) > 0 {
-				return string(best)
-			}
+	if err := json.Unmarshal(data, &envelope); err != nil || !envelope.OK {
+		return fail()
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(envelope.Result, &fields); err != nil || fields == nil {
+		return fail()
+	}
+	kept := map[string]json.RawMessage{}
+	keys := make([]string, 0, len(fields))
+	for key := range fields {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	priority := []string{"kind", "namespace", "name", "phase", "ready", "observed_at", "count_complete", "matched_count", "returned_count", "ready_endpoint_count", "complete"}
+	keys = append(priority, keys...)
+	var best []byte
+	for _, key := range keys {
+		field, exists := fields[key]
+		if !exists {
+			continue
+		}
+		if _, exists := kept[key]; exists {
+			continue
+		}
+		kept[key] = field
+		candidate, err := json.Marshal(map[string]any{"ok": true, "truncated": true, "original_bytes": len(data), "result": kept})
+		if err == nil && len(candidate) <= maxBytes {
+			best = candidate
+		} else {
+			delete(kept, key)
 		}
 	}
-	failure := `{"ok":false,"truncated":true,"error_class":"output_limit"}`
-	if len(failure) <= maxBytes {
-		return failure
+	if len(best) > 0 {
+		return string(best)
 	}
-	return ""
+	return fail()
 }
 
 type workloadListResult struct {

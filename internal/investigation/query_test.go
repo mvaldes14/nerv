@@ -387,3 +387,21 @@ func TestTypedFluxPreservesExactCountWhenDetailRowsAreTruncated(t *testing.T) {
 		t.Fatalf("lost usable count: %+v", generation)
 	}
 }
+
+
+func TestPartialCountQueriesNeverInferZeroFromMissingMetadata(t *testing.T) {
+	for _, intent := range []string{QueryIntentPodCount, QueryIntentPodIssues, QueryIntentFluxNotReady} {
+		classification := QueryClassification{Intent: intent, Recognized: true, Arguments: QueryArguments{Namespace: "apps", PodState: "pending", FluxKind: "helmrelease"}}
+		for _, content := range []string{
+			"",
+			`{"ok":true,"result":null}`,
+			`{"ok":true,"result":{"count_complete":true,"truncated":true,"items":[]}}`,
+			`{"ok":true,"result":{"matched_count":0,"count_complete":false,"truncated":true,"items":[]}}`,
+		} {
+			got := renderTypedQuery(classification, ToolResult{Name: "test", Outcome: EvidencePartial, Content: content})
+			if got.Budget.Outcome != "inconclusive" || strings.Contains(got.Answer, "Found 0") {
+				t.Fatalf("%s accepted absent evidence: %+v", intent, got)
+			}
+		}
+	}
+}
