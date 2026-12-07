@@ -593,6 +593,15 @@ func TestAgentWarningEventsDiscoverNamespaceFailures(t *testing.T) {
 	if !strings.Contains(result.Content, "Unhealthy") || strings.Contains(result.Content, "FailedMount") || strings.Contains(result.Content, "Pulled") {
 		t.Fatalf("unexpected warning events: %s", result.Content)
 	}
+	var output struct {
+		Result warningEventListResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(result.Content), &output); err != nil {
+		t.Fatal(err)
+	}
+	if output.Result.MatchedCount != 2 || output.Result.ReturnedCount != 1 || !output.Result.CountComplete || !output.Result.Truncated {
+		t.Fatalf("unexpected warning event coverage: %+v", output.Result)
+	}
 }
 
 func TestAgentServiceDependenciesTraceEndpointsAndPods(t *testing.T) {
@@ -652,5 +661,46 @@ func TestAgentToolsRejectUnsafeAndMalformedCalls(t *testing.T) {
 		if len(result.Content) > 1024 {
 			t.Errorf("error output exceeded bound: %d", len(result.Content))
 		}
+	}
+}
+
+func TestWarningEventOutputPreservesMetadataWhenDetailsExceedByteLimit(t *testing.T) {
+	value := warningEventListResult{
+		MatchedCount: 2, ReturnedCount: 2, CountComplete: true,
+		Items: []warningEventSummary{
+			{Namespace: "apps", InvolvedKind: "Pod", InvolvedName: "api", Reason: "Unhealthy", Message: strings.Repeat("x", 4096)},
+			{Namespace: "apps", InvolvedKind: "Pod", InvolvedName: "worker", Reason: "BackOff"},
+		},
+	}
+	content, err := encodeWarningEventOutput(value, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output struct {
+		OK     bool                   `json:"ok"`
+		Result warningEventListResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(content), &output); err != nil {
+		t.Fatal(err)
+	}
+	if len(content) > 256 || !output.OK || !output.Result.CountComplete || !output.Result.Truncated || output.Result.MatchedCount != 2 || output.Result.ReturnedCount != 0 || output.Result.Items == nil {
+		t.Fatalf("metadata lost under byte limit: %s", content)
+	}
+}
+
+func TestWarningEventListMarksUnscannedPagesIncomplete(t *testing.T) {
+	clientset := fake.NewClientset()
+	clientset.PrependReactor("list", "events", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, &corev1.EventList{
+			ListMeta: metav1.ListMeta{Continue: "next"},
+			Items: []corev1.Event{{ObjectMeta: metav1.ObjectMeta{Name: "warning", Namespace: "apps"}, Type: corev1.EventTypeWarning, Reason: "Unhealthy"}},
+		}, nil
+	})
+	result, err := NewWithClient(clientset).listWarningEvents(context.Background(), "", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.CountComplete || result.MatchedCount != 1 || result.ReturnedCount != 1 || result.Truncated {
+		t.Fatalf("incomplete API scan was misclassified: %+v", result)
 	}
 }

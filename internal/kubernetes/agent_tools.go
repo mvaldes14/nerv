@@ -66,7 +66,7 @@ func (c *Client) Definitions() []investigation.ToolDefinition {
 		{Type: "function", Function: investigation.ToolFunction{Name: "describe_flux_resource", Description: "Read conditions, revisions, dependencies, source reference, and artifact metadata for one exact Flux object.", Strict: true, Parameters: objectSchema(map[string]any{
 			"kind": map[string]any{"type": "string", "enum": []string{"kustomization", "helmrelease", "gitrepository", "helmrepository"}}, "namespace": stringField(253), "name": stringField(253), "max_bytes": maxBytesField,
 		}, "kind", "namespace", "name", "max_bytes")}},
-		{Type: "function", Function: investigation.ToolFunction{Name: "list_warning_events", Description: "List recent Kubernetes Warning events, newest first. Empty namespace searches all namespaces. Use this for failure discovery when the exact affected resource is unknown.", Strict: true, Parameters: objectSchema(map[string]any{
+		{Type: "function", Function: investigation.ToolFunction{Name: "list_warning_events", Description: "List retained Kubernetes Warning event records, newest first among scanned records. Empty namespace searches all namespaces. Check count_complete for scan completeness and truncated for omitted details. Use this for failure discovery when the exact affected resource is unknown.", Strict: true, Parameters: objectSchema(map[string]any{
 			"namespace": stringField(253), "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": maxBytesField,
 		}, "namespace", "limit", "max_bytes")}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_service_dependencies", Description: "Trace one Service to EndpointSlices and selector-matched Pods. Reports ready endpoint count and backend Pod status for diagnosing missing or broken traffic paths.", Strict: true, Parameters: objectSchema(map[string]any{
@@ -424,7 +424,7 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		if err != nil {
 			return "", err
 		}
-		return encodeToolOutput(value, args.MaxBytes)
+		return encodeWarningEventOutput(value, args.MaxBytes)
 	case "get_service_dependencies":
 		var args serviceArgs
 		if err := decodeStrict(raw, &args); err != nil {
@@ -665,6 +665,34 @@ func encodeResourceUtilizationOutput(value resourceUtilizationResult, maxBytes i
 	}
 	if len(best) == 0 {
 		return "", fmt.Errorf("max_bytes too small for resource utilization metadata")
+	}
+	return string(best), nil
+}
+
+// Bound detail rows without replacing the structured warning metadata with a preview.
+func encodeWarningEventOutput(value warningEventListResult, maxBytes int) (string, error) {
+	allItems := value.Items
+	low, high := 0, len(allItems)
+	var best []byte
+	for low <= high {
+		middle := low + (high-low)/2
+		candidate := value
+		candidate.Items = allItems[:middle]
+		candidate.ReturnedCount = middle
+		candidate.Truncated = value.Truncated || middle < len(allItems)
+		data, err := json.Marshal(map[string]any{"ok": true, "result": candidate})
+		if err != nil {
+			return "", err
+		}
+		if len(data) <= maxBytes {
+			best = data
+			low = middle + 1
+		} else {
+			high = middle - 1
+		}
+	}
+	if len(best) == 0 {
+		return "", fmt.Errorf("max_bytes too small for warning event metadata")
 	}
 	return string(best), nil
 }

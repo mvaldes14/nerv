@@ -152,10 +152,18 @@ type warningEventSummary struct {
 	LastTimestamp  time.Time `json:"last_timestamp,omitempty"`
 }
 
-func (c *Client) listWarningEvents(ctx context.Context, namespace string, limit int) ([]warningEventSummary, error) {
+type warningEventListResult struct {
+	MatchedCount  int                   `json:"matched_count"`
+	ReturnedCount int                   `json:"returned_count"`
+	CountComplete bool                  `json:"count_complete"`
+	Truncated     bool                  `json:"truncated"`
+	Items         []warningEventSummary `json:"items"`
+}
+
+func (c *Client) listWarningEvents(ctx context.Context, namespace string, limit int) (warningEventListResult, error) {
 	list, err := c.client.CoreV1().Events(namespace).List(ctx, metav1.ListOptions{FieldSelector: "type=Warning", Limit: 1000})
 	if err != nil {
-		return nil, fmt.Errorf("list warning events in namespace %s: %w", namespace, err)
+		return warningEventListResult{}, fmt.Errorf("list warning events in namespace %s: %w", namespace, err)
 	}
 	events := make([]warningEventSummary, 0, len(list.Items))
 	for i := range list.Items {
@@ -177,10 +185,14 @@ func (c *Client) listWarningEvents(ctx context.Context, namespace string, limit 
 		})
 	}
 	sort.Slice(events, func(i, j int) bool { return events[i].LastTimestamp.After(events[j].LastTimestamp) })
+	result := warningEventListResult{MatchedCount: len(events), CountComplete: list.Continue == ""}
 	if len(events) > limit {
 		events = events[:limit]
+		result.Truncated = true
 	}
-	return events, nil
+	result.Items = events
+	result.ReturnedCount = len(events)
+	return result, nil
 }
 
 const (

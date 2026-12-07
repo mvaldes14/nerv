@@ -289,3 +289,92 @@ func TestTypedFluxRenderingRequiresCompleteCount(t *testing.T) {
 		t.Fatalf("incomplete Flux count rendered as exact: %+v", generation)
 	}
 }
+
+func TestWarningEventsExactQuestionUsesTypedSingleToolPath(t *testing.T) {
+	llm := &recordingQueryLLM{response: AgentResponse{
+		Message: AgentMessage{Content: `{"intent":"warning_events","arguments":{"namespace":"","name_contains":"","label_selector":"","pod_state":"","resource":"","workload_kind":"","flux_kind":""},"recognized":true,"ambiguous":false}`},
+		Provider: "agentgateway", Model: "test-model", Usage: TokenUsage{InputTokens: 12, OutputTokens: 8, TotalTokens: 20}, Attempts: 1,
+	}}
+	req := Request{Question: "What are the warning events in the cluster?", Source: SourceHTTPAsk}
+	classification, err := newLLMQueryClassifier(llm).Classify(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Anonymized fixture reproduces the four retained events from the reported
+	// failure, including unavailable occurrence counts and timestamps.
+	tools := &recordingTypedQueryTools{result: ToolResult{Content: `{"ok":true,"result":{"matched_count":4,"returned_count":4,"count_complete":true,"truncated":false,"items":[{"namespace":"apps","involved_kind":"Pod","involved_name":"api-0","reason":"Unhealthy","message":"Readiness probe failed: connection refused","count":1,"last_timestamp":"2026-12-07T02:34:06Z"},{"namespace":"data","involved_kind":"ClickHouseCluster","involved_name":"db","reason":"ClickHouseWarning","message":"Process user does not match data owner","count":0,"first_timestamp":"0001-01-01T00:00:00Z","last_timestamp":"2026-12-07T01:05:45Z"},{"namespace":"data","involved_kind":"ClickHouseCluster","involved_name":"db","reason":"ClickHouseWarning","message":"rseq not enabled","count":0,"last_timestamp":"0001-01-01T00:00:00Z"},{"namespace":"data","involved_kind":"ClickHouseCluster","involved_name":"db","reason":"ClickHouseWarning","message":"Delay accounting disabled","count":0}]}}`}}
+	_, generation, outcome, ok := ExecuteTypedQuery(context.Background(), req, classification, tools, 8192)
+	if !ok || outcome != "recognized" || len(llm.requests) != 1 || len(tools.calls) != 1 || tools.calls[0].Function.Name != "list_warning_events" {
+		t.Fatalf("unexpected route: outcome=%s ok=%v classifier=%d tools=%+v", outcome, ok, len(llm.requests), tools.calls)
+	}
+	for _, want := range []string{"Found 4 retained Kubernetes Warning event records across all namespaces", "Readiness probe failed", "Process user does not match data owner", "rseq not enabled", "Delay accounting disabled", "2026-12-07T02:34:06Z", "2026-12-07T01:05:45Z"} {
+		if !strings.Contains(generation.Answer, want) {
+			t.Fatalf("missing %q in answer: %s", want, generation.Answer)
+		}
+	}
+	if strings.Contains(generation.Answer, "0001-") || strings.Contains(generation.Answer, "reported count: 0") {
+		t.Fatalf("unknown timestamp or count rendered as known: %s", generation.Answer)
+	}
+	if generation.Budget.Outcome != "answered" || generation.Budget.ExecutionMode != "typed_query" || generation.Budget.ClassificationCalls != 1 || generation.Budget.ToolCallsUsed != 1 || generation.Budget.RoundsUsed != 0 || generation.Budget.QualityReviews != 0 {
+		t.Fatalf("unexpected budget: %+v", generation.Budget)
+	}
+}
+
+func TestWarningEventsNamespaceAndUnsupportedScope(t *testing.T) {
+	req := Request{Source: SourceHTTPAsk, Question: "List warning events in apps"}
+	classification := QueryClassification{Intent: QueryIntentWarningEvents, Recognized: true, Arguments: QueryArguments{Namespace: "apps"}}
+	_, call, outcome, ok := prepareTypedQuery(req, classification, true, 8192)
+	if !ok || outcome != "recognized" || !strings.Contains(call.Function.Arguments, `"namespace":"apps"`) {
+		t.Fatalf("namespace scope not preserved: %+v %s", call, outcome)
+	}
+	for _, args := range []QueryArguments{{NameContains: "api"}, {LabelSelector: "app=api"}, {PodState: "pending"}} {
+		invalid := classification
+		invalid.Arguments = args
+		if _, _, _, ok := prepareTypedQuery(req, invalid, true, 8192); ok {
+			t.Fatalf("unsupported filter accepted: %+v", args)
+		}
+	}
+	req.Target = &Target{Namespace: "apps", Name: "api-0", Kind: "Pod"}
+	if _, _, _, ok := prepareTypedQuery(req, classification, true, 8192); ok {
+		t.Fatal("resource target silently widened to namespace")
+	}
+}
+
+func TestWarningEventsEmptyAndUnusableEvidence(t *testing.T) {
+	classification := QueryClassification{Intent: QueryIntentWarningEvents, Recognized: true, Arguments: QueryArguments{Namespace: "apps"}}
+	empty := renderTypedQuery(classification, ToolResult{Name: "list_warning_events", Content: `{"ok":true,"result":{"matched_count":0,"returned_count":0,"count_complete":true,"truncated":false,"items":[]}}`})
+	if empty.Budget.Outcome != "answered" || !strings.Contains(empty.Answer, "Found 0 retained Kubernetes Warning event records in namespace") || len(empty.Uncertainty) != 0 {
+		t.Fatalf("unexpected empty list answer: %+v", empty)
+	}
+	for _, result := range []ToolResult{
+		{Name: "list_warning_events", Content: `{"ok":false}`, Outcome: EvidenceForbidden},
+		{Name: "list_warning_events", Content: `{"ok":true,"truncated":true,"preview":"["}`},
+		{Name: "list_warning_events", Content: `{"ok":true,"result":null}`},
+		{Name: "list_warning_events", Content: `{"ok":true,"result":{"matched_count":1,"returned_count":1,"count_complete":true,"truncated":false,"items":[{"namespace":"other","involved_kind":"Pod","involved_name":"api","reason":"Unhealthy"}]}}`},
+	} {
+		generation := renderTypedQuery(classification, result)
+		if generation.Budget.Outcome != "inconclusive" || strings.Contains(generation.Answer, "Found 0") {
+			t.Fatalf("unusable evidence became successful list: %+v", generation)
+		}
+	}
+}
+
+func TestWarningEventsPreserveUsablePartialDetails(t *testing.T) {
+	classification := QueryClassification{Intent: QueryIntentWarningEvents, Recognized: true}
+	for _, tc := range []struct {
+		name, content, want string
+		outcome             string
+	}{
+		{"detail limit", `{"ok":true,"result":{"matched_count":4,"returned_count":1,"count_complete":true,"truncated":true,"items":[{"namespace":"apps","involved_kind":"Pod","involved_name":"api","reason":"Unhealthy"}]}}`, "Showing 1 of 4 observed records", "answered"},
+		{"partial scan", `{"ok":true,"result":{"matched_count":1,"returned_count":1,"count_complete":false,"truncated":false,"items":[{"namespace":"apps","involved_kind":"Pod","involved_name":"api","reason":"Unhealthy"}]}}`, "the total is unknown", "answered"},
+		{"empty partial scan", `{"ok":true,"result":{"matched_count":0,"returned_count":0,"count_complete":false,"truncated":false,"items":[]}}`, "the total is unknown", "inconclusive"},
+		{"all details omitted", `{"ok":true,"result":{"matched_count":4,"returned_count":0,"count_complete":true,"truncated":true,"items":[]}}`, "Showing 0 of 4 observed records", "inconclusive"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			generation := renderTypedQuery(classification, ToolResult{Name: "list_warning_events", Content: tc.content})
+			if generation.Budget.Outcome != tc.outcome || !strings.Contains(generation.Answer, tc.want) || len(generation.Uncertainty) == 0 || len(generation.Evidence) != 1 || generation.Evidence[0].Outcome != EvidencePartial {
+				t.Fatalf("unexpected partial warning answer: %+v", generation)
+			}
+		})
+	}
+}
