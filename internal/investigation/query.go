@@ -391,6 +391,7 @@ type typedResourceUtilizationResult struct {
 	MetricsAvailable bool            `json:"metrics_available"`
 	State            string          `json:"state"`
 	EmptyReason      string          `json:"empty_reason"`
+	SelectedPodCount int             `json:"selected_pod_count"`
 	PodLeaders       typedPodLeaders `json:"pod_leaders"`
 }
 
@@ -446,7 +447,12 @@ func renderTypedQuery(classification QueryClassification, result ToolResult) Gen
 		Model:          classification.Model,
 		Budget:         budget,
 	}
-	if outcome != EvidenceSuccess {
+	// Pod leaders are computed before workload detail limits are applied.
+	// A partial structured result can still support observed leaders; the
+	// resource-specific renderer checks measurement coverage independently.
+	// Keep the existing fail-closed behavior for other intents.
+	usablePartial := outcome == EvidencePartial && classification.Intent == QueryIntentPodResourceLeaders && result.Error == ""
+	if outcome != EvidenceSuccess && !usablePartial {
 		if classification.Intent == QueryIntentPodResourceLeaders && outcome == EvidenceUnavailable {
 			generation.Answer = "Unable to answer Pod resource usage because the Kubernetes Metrics API is unavailable."
 			generation.Uncertainty = []string{"No current Pod CPU or memory samples are available."}
@@ -459,8 +465,6 @@ func renderTypedQuery(classification QueryClassification, result ToolResult) Gen
 		generation.Budget.StopReason = "typed_query_" + string(outcome)
 		return generation
 	}
-	generation.ToolsUsed = []string{result.Name}
-
 	var envelope typedToolEnvelope
 	if err := json.Unmarshal([]byte(result.Content), &envelope); err != nil || !envelope.OK || envelope.Truncated || len(envelope.Result) == 0 {
 		generation.Answer = "Unable to render an exact answer because structured Kubernetes evidence was incomplete."
@@ -470,6 +474,7 @@ func renderTypedQuery(classification QueryClassification, result ToolResult) Gen
 		generation.Budget.StopReason = "typed_query_incomplete_output"
 		return generation
 	}
+	generation.ToolsUsed = []string{result.Name}
 
 	var err error
 	switch classification.Intent {
@@ -596,7 +601,11 @@ func renderPodResourceLeaders(generation *Generation, args QueryArguments, raw j
 	}
 	generation.Answer = strings.Join(parts, ". ") + "."
 	if !result.PodLeaders.Complete {
-		generation.Answer += fmt.Sprintf(" Coverage is incomplete across %d measured Pod%s; these are observed leaders, not guaranteed global maxima.", result.PodLeaders.MeasuredPods, plural(result.PodLeaders.MeasuredPods))
+		if result.SelectedPodCount >= result.PodLeaders.MeasuredPods && result.SelectedPodCount > 0 {
+			generation.Answer += fmt.Sprintf(" Coverage: %d/%d Pods measured; these are observed leaders, not guaranteed global maxima.", result.PodLeaders.MeasuredPods, result.SelectedPodCount)
+		} else {
+			generation.Answer += fmt.Sprintf(" Coverage is incomplete across %d measured Pod%s; these are observed leaders, not guaranteed global maxima.", result.PodLeaders.MeasuredPods, plural(result.PodLeaders.MeasuredPods))
+		}
 	}
 	return nil
 }
