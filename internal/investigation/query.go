@@ -464,7 +464,7 @@ func renderTypedQuery(classification QueryClassification, result ToolResult) Gen
 	// These renderers distinguish complete counts from bounded detail rows
 	// and can report usable observations even when coverage is partial.
 	usablePartial := outcome == EvidencePartial && result.Error == "" &&
-		(classification.Intent == QueryIntentPodResourceLeaders || classification.Intent == QueryIntentWarningEvents)
+		(classification.Intent == QueryIntentPodResourceLeaders || classification.Intent == QueryIntentWarningEvents || classification.Intent == QueryIntentPodCount || classification.Intent == QueryIntentPodIssues || classification.Intent == QueryIntentFluxNotReady)
 	if outcome != EvidenceSuccess && !usablePartial {
 		if classification.Intent == QueryIntentPodResourceLeaders && outcome == EvidenceUnavailable {
 			generation.Answer = "Unable to answer Pod resource usage because the Kubernetes Metrics API is unavailable."

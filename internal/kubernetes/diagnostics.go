@@ -671,12 +671,14 @@ func (c *Client) getServiceDependencies(ctx context.Context, namespace, name str
 	}
 	selector := labels.Set(service.Spec.Selector).String()
 	pods := []corev1.Pod{}
+	countComplete := endpointSlices.Continue == ""
 	if selector != "" {
 		podList, err := c.client.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector, Limit: 200})
 		if err != nil {
 			return nil, fmt.Errorf("list Pods for Service %s/%s: %w", namespace, name, err)
 		}
 		pods = podList.Items
+		countComplete = countComplete && podList.Continue == ""
 	}
 	ports := make([]map[string]any, 0, len(service.Spec.Ports))
 	for _, port := range service.Spec.Ports {
@@ -706,6 +708,6 @@ func (c *Client) getServiceDependencies(ctx context.Context, namespace, name str
 	}
 	return map[string]any{
 		"service":  map[string]any{"namespace": service.Namespace, "name": service.Name, "type": service.Spec.Type, "cluster_ips": service.Spec.ClusterIPs, "selector": service.Spec.Selector, "ports": ports},
-		"selector": selector, "ready_endpoint_count": readyEndpoints, "endpoint_slices": slices, "matching_pods": podSummaries,
+		"selector": selector, "ready_endpoint_count": readyEndpoints, "endpoint_slices": slices, "matching_pods": podSummaries, "count_complete": countComplete,
 	}, nil
 }

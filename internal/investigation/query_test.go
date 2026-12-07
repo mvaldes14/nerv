@@ -378,3 +378,12 @@ func TestWarningEventsPreserveUsablePartialDetails(t *testing.T) {
 		})
 	}
 }
+
+func TestTypedFluxPreservesExactCountWhenDetailRowsAreTruncated(t *testing.T) {
+	classification := QueryClassification{Intent: QueryIntentFluxNotReady, Recognized: true, Arguments: QueryArguments{Namespace: "flux-system", FluxKind: "helmrelease"}}
+	content := `{"ok":true,"result":{"matched_count":9,"returned_count":0,"count_complete":true,"truncated":true,"items":[]}}`
+	generation := renderTypedQuery(classification, ToolResult{Name: "list_flux_resources", Content: content})
+	if generation.Budget.Outcome != "answered" || !strings.Contains(generation.Answer, "Found 9 not-ready") || len(generation.Uncertainty) == 0 {
+		t.Fatalf("lost usable count: %+v", generation)
+	}
+}
