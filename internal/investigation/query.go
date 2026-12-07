@@ -215,6 +215,9 @@ func normalizeQueryClassification(req Request, classification QueryClassificatio
 			return classification, fmt.Errorf("unsupported Flux kind %q", args.FluxKind)
 		}
 	case QueryIntentWarningEvents:
+		if args.Namespace == "all" {
+			return classification, fmt.Errorf("namespace all is reserved by the warning event tool")
+		}
 		if args.NameContains != "" || args.LabelSelector != "" || args.PodState != "" || args.Resource != "" || args.WorkloadKind != "" || args.FluxKind != "" {
 			return classification, fmt.Errorf("warning event query supports namespace scope only")
 		}
@@ -458,11 +461,10 @@ func renderTypedQuery(classification QueryClassification, result ToolResult) Gen
 		Model:          classification.Model,
 		Budget:         budget,
 	}
-	// Pod leaders are computed before workload detail limits are applied.
-	// A partial structured result can still support observed leaders; the
-	// resource-specific renderer checks measurement coverage independently.
-	// Keep the existing fail-closed behavior for other intents.
-	usablePartial := outcome == EvidencePartial && classification.Intent == QueryIntentPodResourceLeaders && result.Error == ""
+	// These renderers distinguish complete counts from bounded detail rows
+	// and can report usable observations even when coverage is partial.
+	usablePartial := outcome == EvidencePartial && result.Error == "" &&
+		(classification.Intent == QueryIntentPodResourceLeaders || classification.Intent == QueryIntentWarningEvents)
 	if outcome != EvidenceSuccess && !usablePartial {
 		if classification.Intent == QueryIntentPodResourceLeaders && outcome == EvidenceUnavailable {
 			generation.Answer = "Unable to answer Pod resource usage because the Kubernetes Metrics API is unavailable."
@@ -742,20 +744,41 @@ type typedWarningEvent struct {
 	LastTimestamp time.Time `json:"last_timestamp"`
 }
 
+type typedWarningEventResult struct {
+	MatchedCount  *int                `json:"matched_count"`
+	ReturnedCount *int                `json:"returned_count"`
+	CountComplete *bool               `json:"count_complete"`
+	Truncated     *bool               `json:"truncated"`
+	Items         []typedWarningEvent `json:"items"`
+}
+
 func renderWarningEvents(generation *Generation, args QueryArguments, raw json.RawMessage) error {
-	var items []typedWarningEvent
-	if err := json.Unmarshal(raw, &items); err != nil {
+	var result typedWarningEventResult
+	if err := json.Unmarshal(raw, &result); err != nil {
 		return err
 	}
-	if items == nil {
-		return fmt.Errorf("missing warning event list")
+	if result.Items == nil || result.MatchedCount == nil || result.ReturnedCount == nil || result.CountComplete == nil || result.Truncated == nil {
+		return fmt.Errorf("missing warning event list metadata")
+	}
+	matched, returned := *result.MatchedCount, *result.ReturnedCount
+	if matched < 0 || returned != len(result.Items) || matched < returned || *result.Truncated != (matched > returned) {
+		return fmt.Errorf("inconsistent warning event list metadata")
 	}
 	scope := "across all namespaces"
 	if args.Namespace != "" {
 		scope = fmt.Sprintf("in namespace %q", args.Namespace)
 	}
-	lines := []string{fmt.Sprintf("Retrieved %d Kubernetes Warning event record%s %s (bounded list, not necessarily exhaustive).", len(items), plural(len(items)), scope)}
-	for _, item := range items {
+	var summary string
+	if *result.CountComplete {
+		summary = fmt.Sprintf("Found %d retained Kubernetes Warning event record%s %s.", matched, plural(matched), scope)
+	} else {
+		summary = fmt.Sprintf("Observed %d Kubernetes Warning event record%s in the scanned portion %s; the API scan was incomplete, so the total is unknown.", matched, plural(matched), scope)
+	}
+	if *result.Truncated {
+		summary += fmt.Sprintf(" Showing %d of %d observed records because of output limits.", returned, matched)
+	}
+	lines := []string{summary}
+	for _, item := range result.Items {
 		if item.Namespace == "" || item.InvolvedKind == "" || item.InvolvedName == "" || item.Reason == "" {
 			return fmt.Errorf("incomplete warning event identity")
 		}
@@ -769,15 +792,22 @@ func renderWarningEvents(generation *Generation, args QueryArguments, raw json.R
 		if item.Count > 0 {
 			line += fmt.Sprintf(" (reported count: %d)", item.Count)
 		}
-		if !item.LastTimestamp.IsZero() {
+		if !item.LastTimestamp.IsZero() && item.LastTimestamp.Year() > 1 {
 			line += " (last observed: " + item.LastTimestamp.UTC().Format(time.RFC3339) + ")"
 		}
 		lines = append(lines, line)
 	}
 	lines = append(lines, "Warning events are historical observations and do not by themselves establish an active failure.")
 	generation.Answer = strings.Join(lines, "\n")
-	generation.Confidence = "medium"
-	generation.Uncertainty = []string{"The warning event tool returns a bounded list without complete-count metadata; additional retained events may exist."}
+	if !*result.CountComplete || *result.Truncated {
+		generation.Confidence = "medium"
+		generation.Uncertainty = []string{"The scan or event detail list is incomplete; additional retained event records may exist or have been omitted."}
+	}
+	if returned == 0 && (!*result.CountComplete || matched > 0) {
+		generation.Confidence = "low"
+		generation.Budget.Outcome = "inconclusive"
+		generation.Budget.StopReason = "typed_query_incomplete_warning_events"
+	}
 	return nil
 }
 
