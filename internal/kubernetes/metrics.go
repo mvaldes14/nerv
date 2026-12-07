@@ -48,6 +48,7 @@ type podUsageLeaders struct {
 }
 
 type resourceUtilizationResult struct {
+	Ranking                       *resourceRankingResult `json:"-"`
 	PodLeaders                    podUsageLeaders       `json:"pod_leaders"`
 	ObservedAt                    time.Time             `json:"observed_at"`
 	Complete                      bool                  `json:"complete"`
@@ -122,6 +123,12 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 	unmatchedMetricPodCount := 0
 	unmatchedMetricContainerCount := 0
 	invalidUsageCount := 0
+	seenContainers := map[string]bool{}
+	eligibleContainers := 0
+	for key := range selectedPods {
+		eligibleContainers += len(podByKey[key].Spec.Containers)
+	}
+	sampleTimes := resourceSampleTimes{}
 	for i := range metrics.Items {
 		metric := &metrics.Items[i]
 		podKey := metric.GetNamespace() + "/" + metric.GetName()
@@ -141,6 +148,7 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 			continue
 		}
 		resourcesByContainer := podContainerResources(pod)
+		metricMeasured := false
 		for _, raw := range containers {
 			container, ok := raw.(map[string]any)
 			if !ok {
@@ -164,6 +172,13 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 				invalidUsageCount++
 				continue
 			}
+			containerKey := podKey + "\x00" + name
+			if seenContainers[containerKey] {
+				invalidUsageCount++
+				continue
+			}
+			seenContainers[containerKey] = true
+			metricMeasured = true
 			key := identity.Kind + "\x00" + identity.Namespace + "\x00" + identity.Name
 			aggregate := aggregates[key]
 			if aggregate == nil {
@@ -182,13 +197,16 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 			podAggregate.ContainersMeasured++
 			podAggregate.CPU.Usage += cpuUsage
 			podAggregate.Memory.Usage += memoryUsage
-			addConfiguredResources(&podAggregate.CPU, resources.Requests.Cpu(), resources.Limits.Cpu(), true)
-			addConfiguredResources(&podAggregate.Memory, resources.Requests.Memory(), resources.Limits.Memory(), false)
+			addConfiguredResources(&podAggregate.CPU, configuredQuantity(resources.Requests, corev1.ResourceCPU), configuredQuantity(resources.Limits, corev1.ResourceCPU), true)
+			addConfiguredResources(&podAggregate.Memory, configuredQuantity(resources.Requests, corev1.ResourceMemory), configuredQuantity(resources.Limits, corev1.ResourceMemory), false)
 			aggregate.ContainersMeasured++
 			aggregate.CPU.Usage += cpuUsage
 			aggregate.Memory.Usage += memoryUsage
-			addConfiguredResources(&aggregate.CPU, resources.Requests.Cpu(), resources.Limits.Cpu(), true)
-			addConfiguredResources(&aggregate.Memory, resources.Requests.Memory(), resources.Limits.Memory(), false)
+			addConfiguredResources(&aggregate.CPU, configuredQuantity(resources.Requests, corev1.ResourceCPU), configuredQuantity(resources.Limits, corev1.ResourceCPU), true)
+			addConfiguredResources(&aggregate.Memory, configuredQuantity(resources.Requests, corev1.ResourceMemory), configuredQuantity(resources.Limits, corev1.ResourceMemory), false)
+		}
+		if metricMeasured {
+			sampleTimes.add(metric)
 		}
 	}
 
@@ -249,6 +267,28 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 			result.EmptyReason = "no_parseable_container_metrics"
 		}
 	}
+	if args.rankKind != "" {
+		ranked := items
+		if args.rankKind == "pod" {
+			ranked = make([]workloadUtilization, 0, len(podAggregates))
+			for _, pod := range podAggregates {
+				ranked = append(ranked, *pod)
+			}
+		}
+		sortResourceUsage(ranked, args.rankMetric)
+		ranking := resourceRankingResult{
+			Kind: args.rankKind, Metric: args.rankMetric, Order: "descending",
+			ObservedAt: result.ObservedAt, Complete: result.PodLeaders.Complete && unmatchedMetricPodCount == 0,
+			ScanComplete: result.Complete, EligiblePods: len(selectedPods), MeasuredPods: len(podAggregates),
+			EligibleContainers: eligibleContainers, MeasuredContainers: len(seenContainers),
+			UnmatchedMetricPods: unmatchedMetricPodCount, UnmatchedMetricContainers: unmatchedMetricContainerCount,
+			InvalidUsageCount: invalidUsageCount, RequestedLimit: args.Limit,
+			ObservedCount: len(ranked), Samples: sampleTimes,
+		}
+		ranking.Items = ranked[:min(len(ranked), args.Limit)]
+		ranking.ReturnedCount = len(ranking.Items)
+		result.Ranking = &ranking
+	}
 	if len(result.Workloads) > args.Limit {
 		result.Workloads = result.Workloads[:args.Limit]
 		result.ReturnedCount = len(result.Workloads)
@@ -293,15 +333,23 @@ func podContainerResources(pod *corev1.Pod) map[string]corev1.ResourceRequiremen
 	return result
 }
 
+func configuredQuantity(values corev1.ResourceList, name corev1.ResourceName) *resource.Quantity {
+	value, ok := values[name]
+	if !ok {
+		return nil
+	}
+	return &value
+}
+
 func addConfiguredResources(target *utilizationValue, request, limit *resource.Quantity, cpu bool) {
-	if request == nil || request.IsZero() {
+	if request == nil {
 		target.MissingRequestCount++
 	} else if cpu {
 		target.Request += request.MilliValue()
 	} else {
 		target.Request += request.Value()
 	}
-	if limit == nil || limit.IsZero() {
+	if limit == nil {
 		target.MissingLimitCount++
 	} else if cpu {
 		target.Limit += limit.MilliValue()
@@ -311,11 +359,11 @@ func addConfiguredResources(target *utilizationValue, request, limit *resource.Q
 }
 
 func finalizeUtilization(value *utilizationValue) {
-	if value.Request > 0 {
+	if value.Request > 0 && value.MissingRequestCount == 0 {
 		percentage := float64(value.Usage) / float64(value.Request) * 100
 		value.RequestUtilization = &percentage
 	}
-	if value.Limit > 0 {
+	if value.Limit > 0 && value.MissingLimitCount == 0 {
 		percentage := float64(value.Usage) / float64(value.Limit) * 100
 		value.LimitUtilization = &percentage
 	}
@@ -327,7 +375,7 @@ func quantityValue(value any, cpu bool) (int64, bool) {
 		return 0, false
 	}
 	quantity, err := resource.ParseQuantity(text)
-	if err != nil {
+	if err != nil || quantity.Sign() < 0 {
 		return 0, false
 	}
 	if cpu {

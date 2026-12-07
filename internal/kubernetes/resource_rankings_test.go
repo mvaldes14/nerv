@@ -1,0 +1,86 @@
+package kubernetes
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/mvaldes14/nerv/internal/investigation"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes/fake"
+)
+
+func TestResourceRankingRanksBeforeLimit(t *testing.T) {
+	pods := []runtime.Object{}
+	metrics := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{podMetricsGVR: "PodMetricsList"})
+	for _, item := range []struct{ name, cpu, memory string }{{"a", "10m", "100Mi"}, {"b", "20m", "200Mi"}, {"z", "90m", "100Mi"}, {"unmeasured", "", ""}} {
+		pods = append(pods, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: item.name, Namespace: "apps"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}}})
+		if item.cpu == "" {
+			continue
+		}
+		metric := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "metrics.k8s.io/v1beta1", "kind": "PodMetrics", "metadata": map[string]any{"name": item.name, "namespace": "apps"},
+			"timestamp": "2026-01-01T00:00:00Z", "window": "30s",
+			"containers": []any{map[string]any{"name": "app", "usage": map[string]any{"cpu": item.cpu, "memory": item.memory}}},
+		}}
+		if err := metrics.Tracker().Create(podMetricsGVR, metric, "apps"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	client := NewWithClients(fake.NewClientset(pods...), metrics)
+	for _, tc := range []struct{ kind, metric, first, second string }{{"pod", "cpu", "z", "b"}, {"workload", "memory", "b", "a"}} {
+		result := client.Execute(context.Background(), investigation.ToolCall{ID: "rank", Function: investigation.ToolCallFunction{Name: "rank_resource_usage", Arguments: `{"namespace":"apps","label_selector":"","name_contains":"","kind":"` + tc.kind + `","metric":"` + tc.metric + `","limit":2}`}})
+		var output struct {
+			Result resourceRankingResult `json:"result"`
+		}
+		if result.Error != "" {
+			t.Fatalf("ranking: %+v", result)
+		}
+		if err := json.Unmarshal([]byte(result.Content), &output); err != nil {
+			t.Fatal(err)
+		}
+		got := output.Result
+		if got.Complete || got.MeasuredPods != 3 || got.EligiblePods != 4 || got.ObservedCount != 3 || got.ReturnedCount != 2 || len(got.Items) != 2 || got.Items[0].Name != tc.first || got.Items[1].Name != tc.second || got.Samples.MinWindowNS != 30000000000 {
+			t.Fatalf("wrong ranking: %+v", got)
+		}
+	}
+}
+
+func TestMissingResourceConfigDoesNotNeedMetricsAndDistinguishesZero(t *testing.T) {
+	zero := resource.MustParse("0")
+	client := NewWithClient(fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "apps"},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{corev1.ResourceCPU: zero},
+			Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Mi")},
+		}}}},
+	}))
+	result := client.Execute(context.Background(), investigation.ToolCall{ID: "config", Function: investigation.ToolCallFunction{Name: "list_missing_resource_config", Arguments: `{"namespace":"apps","label_selector":"","name_contains":"api","limit":10}`}})
+	var output struct {
+		Result missingResourceConfigResult `json:"result"`
+	}
+	if result.Error != "" {
+		t.Fatalf("inventory: %+v", result)
+	}
+	if err := json.Unmarshal([]byte(result.Content), &output); err != nil {
+		t.Fatal(err)
+	}
+	if !output.Result.CountComplete || len(output.Result.Items) != 1 {
+		t.Fatalf("inventory: %+v", output.Result)
+	}
+	got := output.Result.Items[0]
+	if got.MissingCPURequest || !got.MissingCPULimit || !got.MissingMemoryRequest || got.MissingMemoryLimit {
+		t.Fatalf("wrong missing config: %+v", got)
+	}
+	var usage utilizationValue
+	addConfiguredResources(&usage, &zero, nil, true)
+	if usage.MissingRequestCount != 0 || usage.MissingLimitCount != 1 || usage.Request != 0 {
+		t.Fatalf("zero configuration conflated with absence: %+v", usage)
+	}
+}

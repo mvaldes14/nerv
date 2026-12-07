@@ -47,6 +47,12 @@ func (c *Client) Definitions() []investigation.ToolDefinition {
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_resource_utilization", Description: "Read current Pod CPU and memory usage from the optional Kubernetes Metrics API, join it with Pod requests and limits, aggregate by owning workload, and report individual Pod leaders separately for CPU and memory. Pod leaders are computed before workload output limits; check pod_leaders.complete before claiming a global maximum. Empty namespace searches all namespaces; name_contains matches Pod, workload, and label values. Use for potential overprovisioning, underprovisioning, and current resource bottleneck questions. Results are a point-in-time sample, not historical capacity analysis. If metrics.k8s.io is unavailable, report that capability gap.", Strict: true, Parameters: objectSchema(map[string]any{
 			"namespace": stringField(253), "label_selector": stringField(1024), "name_contains": stringField(253), "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": utilizationMaxBytesField,
 		}, "namespace", "label_selector", "name_contains", "limit", "max_bytes")}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "rank_resource_usage", Description: "Rank current observed Pod or owning-workload CPU or memory usage, highest first. Empty namespace searches all namespaces. Check complete and scan_complete before claiming a global maximum. Point-in-time samples, not historical capacity trends.", Strict: true, Parameters: objectSchema(map[string]any{
+			"namespace": stringField(253), "label_selector": stringField(1024), "name_contains": stringField(253), "kind": map[string]any{"type": "string", "enum": []string{"pod", "workload"}}, "metric": map[string]any{"type": "string", "enum": []string{"cpu", "memory"}}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems},
+		}, "namespace", "label_selector", "name_contains", "kind", "metric", "limit")}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "list_missing_resource_config", Description: "List regular Pod containers missing CPU or memory requests or limits, independently of Metrics API availability. Empty namespace searches all namespaces; selector and name filter apply to Pods. Explicit zero is distinct from an absent setting. Check count_complete and truncated.", Strict: true, Parameters: objectSchema(map[string]any{
+			"namespace": stringField(253), "label_selector": stringField(1024), "name_contains": stringField(253), "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems},
+		}, "namespace", "label_selector", "name_contains", "limit")}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "list_workloads", Description: "Query bounded Pod, Deployment, StatefulSet, and DaemonSet summaries from current Kubernetes API state. Empty namespace searches all namespaces. name_contains matches resource names and label values for product discovery. For pod counts, set kind=pod and include_items=false; pod_status can distinguish all, Running-phase, and Ready-condition counts, and matched_count is exact only when count_complete is true. For pending, currently restarting, failed, or not-ready Pods, set kind=pod, include_items=true, and pod_status; min_restarts plus restart_window_seconds switches restarting filters to a recent repeated-restart threshold, avoiding stale lifetime counts. Pod items include current container state plus last termination evidence. This tool does not provide CPU or memory usage.", Strict: true, Parameters: objectSchema(map[string]any{
 			"namespace": stringField(253), "kind": map[string]any{"type": "string", "enum": []string{"all", "pod", "deployment", "statefulset", "daemonset"}}, "label_selector": stringField(1024), "name_contains": stringField(253), "pod_status": map[string]any{"type": "string", "enum": []string{"all", "running", "ready", "pending", "restarting", "pending_or_restarting", "failed", "not_ready"}}, "min_restarts": map[string]any{"type": "integer", "minimum": 0, "maximum": 1000000}, "restart_window_seconds": map[string]any{"type": "integer", "minimum": 0, "maximum": 86400}, "include_items": map[string]any{"type": "boolean"}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": maxBytesField,
 		}, "namespace", "kind", "label_selector", "name_contains", "pod_status", "min_restarts", "restart_window_seconds", "include_items", "limit", "max_bytes")}},
@@ -92,6 +98,8 @@ type utilizationArgs struct {
 	NameContains  string `json:"name_contains"`
 	Limit         int    `json:"limit"`
 	MaxBytes      int    `json:"max_bytes"`
+	rankKind      string
+	rankMetric    string
 }
 
 type listArgs struct {
@@ -218,6 +226,38 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 			return "", err
 		}
 		return encodeResourceUtilizationOutput(value, args.MaxBytes)
+	case "rank_resource_usage":
+		var args resourceRankingArgs
+		if err := decodeStrict(raw, &args); err != nil {
+			return "", err
+		}
+		if err := validateResourceScope(&args.resourceScope); err != nil {
+			return "", err
+		}
+		if args.Kind != "pod" && args.Kind != "workload" {
+			return "", fmt.Errorf("kind must be pod or workload")
+		}
+		if args.Metric != "cpu" && args.Metric != "memory" {
+			return "", fmt.Errorf("metric must be cpu or memory")
+		}
+		value, err := c.getResourceUtilization(ctx, utilizationArgs{Namespace: args.Namespace, LabelSelector: args.LabelSelector, NameContains: args.NameContains, Limit: args.Limit, rankKind: args.Kind, rankMetric: args.Metric})
+		if err != nil {
+			return "", err
+		}
+		return encodeRankingOutput(*value.Ranking, min(c.maxToolBytes, maxResourceUtilizationBytes))
+	case "list_missing_resource_config":
+		var args resourceScope
+		if err := decodeStrict(raw, &args); err != nil {
+			return "", err
+		}
+		if err := validateResourceScope(&args); err != nil {
+			return "", err
+		}
+		value, err := c.listMissingResourceConfig(ctx, args)
+		if err != nil {
+			return "", err
+		}
+		return encodeMissingConfigOutput(value, min(c.maxToolBytes, maxResourceUtilizationBytes))
 	case "list_workloads":
 		var args listArgs
 		if err := decodeStrict(raw, &args); err != nil {
