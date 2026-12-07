@@ -707,3 +707,37 @@ func TestAgentLoopIncludesClassificationInTokenBudget(t *testing.T) {
 		t.Fatalf("classifier usage missing from fallback budget: %+v err=%v", got, err)
 	}
 }
+
+func TestAgentLoopAnswersSuppliedClickHouseWarningsWithoutLiveTools(t *testing.T) {
+	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
+	state := testAgentState(defaultTestBudget())
+	state.Classification = QueryClassification{Intent: QueryIntentAdvisory, Recognized: true, Usage: TokenUsage{TotalTokens: 300}, Attempts: 1}
+	req := Request{Source: SourceHTTPAsk, Question: "What should I do about ClickHouse warnings involving a mismatch between the process user and data directory owner, disabled rseq, and disabled Linux delay accounting?"}
+	modelStep := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
+		if round != 1 || len(request.Tools) != 0 || request.ToolChoice != "none" || !strings.Contains(request.Messages[0].Content, "no live tools") {
+			t.Fatalf("advice used live-tool planning: %+v", request)
+		}
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"If the reported owner mismatch is present, check the effective process UID/GID, volume ownership and security context before changing permissions. Disabled rseq is a performance optimization warning; disabled delay accounting limits I/O wait metrics. Neither alone proves an outage.","confidence":"medium","uncertainty":["Current state not verified."],"recommended_action":"Prioritize read-only ownership checks; change kernel settings only if the performance or telemetry benefit justifies it.","evidence_used":["http.ask"]}`}, Usage: TokenUsage{TotalTokens: 400}}, nil
+	}
+	reviewer := func(context.Context, int, QualityCandidate) (QualityReview, error) {
+		t.Fatal("optional reviewer should not review unverified advice")
+		return QualityReview{}, nil
+	}
+	got, err := service.runAgentLoopWithSteps(context.Background(), req, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: req.Question}, state, modelStep, nil, reviewer)
+	if err != nil || got.Budget.ExecutionMode != "advisory" || got.Budget.StopReason != "advisory_only" || got.Budget.Outcome != "inconclusive" || got.Confidence != "unknown" || got.Budget.RoundsUsed != 1 || got.Budget.ToolCallsUsed != 0 || got.Budget.TotalTokens != 700 || got.Budget.ValidationFailures != 0 || len(got.ToolsUsed) != 0 || !strings.Contains(got.Answer, "no live cluster verification") || !strings.Contains(got.Answer, "rseq") || !strings.Contains(got.RecommendedAction, "ownership") {
+		t.Fatalf("advice was lost or overstated: %+v err=%v", got, err)
+	}
+}
+
+func TestAgentLoopStillRejectsZeroToolLiveFinding(t *testing.T) {
+	service := &Service{tools: markerToolExecutor{}}
+	state := testAgentState(defaultTestBudget())
+	state.Classification = QueryClassification{Intent: QueryIntentUnknown}
+	modelStep := func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error) {
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The cluster is healthy.","confidence":"high","uncertainty":[],"recommended_action":"No changes.","evidence_used":["http.ask"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+	}
+	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Source: SourceHTTPAsk, Question: "Is the cluster healthy now?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, state, modelStep, nil)
+	if err != nil || got.Budget.Outcome == "answered" || got.Budget.ExecutionMode == "advisory" || got.Budget.ValidationFailures == 0 || !strings.Contains(got.Budget.LastValidationError, "successful investigation tool") || strings.Contains(got.Answer, "The cluster is healthy.") {
+		t.Fatalf("live-state evidence requirement weakened: %+v err=%v", got, err)
+	}
+}

@@ -432,6 +432,7 @@
       fact('Model finish reason', finding?.budget?.model_finish_reason || 'Not reported'),
       fact('Output truncations', finding?.budget?.output_truncations ?? 0),
       fact('Validation failures', finding?.budget?.validation_failures ?? 0),
+      fact('Last validation error', finding?.budget?.last_validation_error || 'Not recorded'),
       fact('Quality reviews', finding?.budget?.quality_reviews ?? 0),
       fact('Quality review failures', finding?.budget?.quality_review_failures ?? 0),
       fact('Quality rejections', finding?.budget?.quality_rejections ?? 0),
