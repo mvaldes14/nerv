@@ -394,17 +394,12 @@ func TestAgentLoopRejectsToolCallsDuringSynthesisRound(t *testing.T) {
 	}
 }
 
-func TestAgentLoopForcesEvaluationToolOnFirstRound(t *testing.T) {
+func TestAgentLoopUsesAutomaticToolChoiceOnFirstRound(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
 	modelStep := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
 		if round == 1 {
-			choice, ok := request.ToolChoice.(map[string]any)
-			if !ok {
-				t.Fatalf("tool choice = %#v, want forced function", request.ToolChoice)
-			}
-			function, _ := choice["function"].(map[string]any)
-			if function["name"] != "list_workloads" {
-				t.Fatalf("forced tool = %#v", choice)
+			if request.ToolChoice != "auto" || len(request.Tools) != 1 {
+				t.Fatalf("unexpected initial tool choice: %+v", request)
 			}
 			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "pods", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{}`}}}}, FinishReason: "tool_calls", Usage: TokenUsage{TotalTokens: 10}}, nil
 		}
@@ -414,7 +409,6 @@ func TestAgentLoopForcesEvaluationToolOnFirstRound(t *testing.T) {
 		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"matched_count":2,"count_complete":true}}`}), nil
 	}
 	state := testAgentState(defaultTestBudget())
-	state.InitialTool = "list_workloads"
 	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "How many nerv pods are running?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "count nerv pods"}, state, modelStep, toolStep)
 	if err != nil {
 		t.Fatal(err)
@@ -581,7 +575,7 @@ func TestAgentLoopStopsAtBudgets(t *testing.T) {
 	}
 }
 
-func TestAgentLoopBudgetStopReturnsRetainedResourceObservations(t *testing.T) {
+func TestAgentLoopRecommendationDoesNotForceAdditionalTool(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
 	state := testAgentState(defaultTestBudget())
 	state.Definitions = append(state.Definitions, ToolDefinition{Type: "function", Function: ToolFunction{Name: "get_resource_utilization"}})
@@ -603,13 +597,11 @@ func TestAgentLoopBudgetStopReturnsRetainedResourceObservations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if generation.Budget.StopReason != "token_limit_evidence_required" || generation.Budget.RequiredEvidenceTool != "get_resource_utilization" || generation.Budget.Outcome != "budget_exhausted" || generation.Confidence != "unknown" {
+	if generation.Budget.StopReason != "" || generation.Budget.Outcome != "answered" || generation.Budget.ToolCallsUsed != 1 || generation.Budget.ValidationFailures != 0 {
 		t.Fatalf("wrong stop: %+v", generation)
 	}
-	for _, want := range []string{"Retained observations", "4 matched records", "apps/api", "not a confirmed diagnosis"} {
-		if !strings.Contains(generation.Answer, want) {
-			t.Fatalf("missing %q: %s", want, generation.Answer)
-		}
+	if generation.Answer != "Four workload records were observed." || !strings.Contains(generation.RecommendedAction, "get_resource_utilization") {
+		t.Fatalf("valid conditional recommendation lost: %+v", generation)
 	}
 }
 
@@ -647,5 +639,71 @@ func TestRetainedObservationsSkipMalformedOrAbsentResult(t *testing.T) {
 		if got := renderRetainedObservations([]Evidence{{Source: "tool.list_workloads", Outcome: EvidenceSuccess, Summary: raw}}); got != "" {
 			t.Fatalf("invalid result became an observation: %s", got)
 		}
+	}
+}
+
+func TestAgentLoopPreservesLocallyValidatedCandidateOnOptionalReviewError(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		required, priorRejection bool
+		wantStop string
+	}{
+		{"operator", SourceHTTPAsk, false, false, "advisory_review_unavailable"},
+		{"cli", SourceCLI, false, false, "advisory_review_unavailable"},
+		{"required", SourceHTTPAsk, true, false, "quality_review_error"},
+		{"previously rejected", SourceHTTPAsk, false, true, "quality_review_error"},
+		{"alert", SourceHTTPAlert, false, false, "quality_review_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
+			state := testAgentState(defaultTestBudget())
+			state.Definitions[0].Function.Name = "list_warning_events"
+			modelStep := func(_ context.Context, round int, _ time.Duration, _ AgentRequest) (AgentResponse, error) {
+				if round == 1 {
+					return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "events", Type: "function", Function: ToolCallFunction{Name: "list_warning_events", Arguments: "{}"}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
+				}
+				if round == 2 {
+					return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"No retained warning event records were found in the current scan.","confidence":"medium","uncertainty":["Earlier warning events were not supplied."],"recommended_action":"Provide the earlier event records for advice.","evidence_used":["list_warning_events"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+				}
+				return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The earlier warning records are unavailable; the current scan returned no retained warning events.","confidence":"medium","uncertainty":["The previous warning details are unknown."],"recommended_action":"Provide the original event records.","evidence_used":["list_warning_events"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+			}
+			toolStep := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+				return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"matched_count":0,"returned_count":0,"count_complete":true,"truncated":false,"items":[]}}`}), nil
+			}
+			reviews := 0
+			reviewStep := func(_ context.Context, _ int, _ QualityCandidate) (QualityReview, error) {
+				reviews++
+				if tc.priorRejection && reviews == 1 {
+					return QualityReview{Accepted: false, Gap: "weak_action", Feedback: "Clarify the evidence gap."}, nil
+				}
+				return QualityReview{}, context.DeadlineExceeded
+			}
+			got, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "what do you suggest we do to those 3 warning events?", Source: tc.source}, Decision{Action: "investigate", ReviewRequired: tc.required}, Evidence{Source: tc.source, Summary: "operator question"}, state, modelStep, toolStep, reviewStep)
+			if err != nil || got.Budget.StopReason != tc.wantStop || got.Budget.QualityReviewFailures != 1 || len(got.Evidence) != 1 || got.Budget.ToolCallsUsed != 1 {
+				t.Fatalf("unexpected review failure handling: %+v err=%v", got, err)
+			}
+			if tc.wantStop == "advisory_review_unavailable" {
+				if got.Budget.Outcome != "inconclusive" || got.Budget.QualityReviews != 0 || got.Confidence != "low" || !strings.Contains(got.Answer, "No retained warning event records") || !strings.Contains(got.RecommendedAction, "earlier event records") || !strings.Contains(strings.Join(got.Uncertainty, " "), "has not been externally reviewed") {
+					t.Fatalf("locally validated candidate was lost or overstated: %+v", got)
+				}
+			} else if got.Budget.Outcome != "execution_failed" || strings.Contains(got.Answer, "No retained warning event records were found") {
+				t.Fatalf("required or rejected review was bypassed: %+v", got)
+			}
+		})
+	}
+}
+
+func TestAgentLoopIncludesClassificationInTokenBudget(t *testing.T) {
+	service := &Service{tools: markerToolExecutor{}}
+	state := testAgentState(defaultTestBudget())
+	state.Classification = QueryClassification{Usage: TokenUsage{InputTokens: 20, OutputTokens: 10, TotalTokens: 30}, Attempts: 1}
+	state.Budget.MaxTokens = 30
+	modelStep := func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error) {
+		t.Fatal("fallback model must not run after classifier exhausted budget")
+		return AgentResponse{}, nil
+	}
+	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Source: SourceHTTPAsk, Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, state, modelStep, nil)
+	if err != nil || got.Budget.StopReason != "token_limit" || got.Budget.TotalTokens != 30 || got.Budget.InputTokens != 20 || got.Budget.OutputTokens != 10 || got.Budget.ModelAttempts != 1 {
+		t.Fatalf("classifier usage missing from fallback budget: %+v err=%v", got, err)
 	}
 }

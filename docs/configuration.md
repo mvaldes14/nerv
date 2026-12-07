@@ -20,8 +20,6 @@ NERV reads configuration from YAML plus environment variables. Set `NERV_CONFIG_
 | `NERV_DECISION_VERSION` | `v1` | Alert-disposition decision contract version |
 | `NERV_QUALITY_DECISION_NAME` | empty | Optional investigation quality contract; set to `investigation-quality` to enable Decision Gateway review of each locally valid candidate |
 | `NERV_QUALITY_DECISION_VERSION` | `v1` | Investigation quality contract version; v3 lets quality review select exact next tool for evidence-related retries |
-| `NERV_TOOL_ROUTE_DECISION_NAME` | empty | Optional semantic first-tool routing contract; set to `investigation-tool-route` to replace model-only automatic first-tool selection |
-| `NERV_TOOL_ROUTE_DECISION_VERSION` | `v1` | Investigation tool-routing contract version |
 | `NERV_GOTIFY_URL` | empty | Gotify base URL; empty disables delivery |
 | `NERV_GOTIFY_TOKEN` | empty | Gotify application token |
 | `NERV_UI_URL` | empty | Public operator-console URL added as a Markdown link and Gotify notification click target |
@@ -216,3 +214,7 @@ A different cluster should patch these values instead of editing application cod
 NERV pins emitted telemetry to OpenTelemetry semantic conventions `1.37.0`. It exports traces plus the `gen_ai.client.token.usage` histogram, with `gen_ai.token.type=input|output`, through the configured OTLP gRPC endpoint.
 
 NERV emits GenAI operation metadata such as model names, token counts, finish reasons, and errors. Content capture is disabled in code: it does not export prompts, Kubernetes evidence, model responses, system instructions, or tool arguments/results. Any future content capture requires an explicit security review, opt-in configuration, redaction, and size limits before export.
+
+### Removed configuration
+
+`NERV_TOOL_ROUTE_DECISION_NAME` and `NERV_TOOL_ROUTE_DECISION_VERSION` are no longer read. Remove these legacy environment variables from deployment overlays. Initial tool choice is automatic. Drain in-flight investigations before upgrading from a release that enabled first-tool routing.

@@ -102,24 +102,6 @@ type QualityReviewer interface {
 	Review(context.Context, QualityCandidate) (QualityReview, error)
 }
 
-type ToolRouteRequest struct {
-	Question       string   `json:"question"`
-	Source         string   `json:"source"`
-	Action         string   `json:"action"`
-	Target         *Target  `json:"target,omitempty"`
-	AvailableTools []string `json:"available_tools"`
-}
-
-type ToolRoute struct {
-	ToolName  string `json:"tool_name"`
-	Provider  string `json:"provider,omitempty"`
-	RequestID string `json:"request_id,omitempty"`
-}
-
-type ToolRouter interface {
-	Route(context.Context, ToolRouteRequest) (ToolRoute, error)
-}
-
 type Finding struct {
 	ID                string         `json:"id"`
 	WorkflowID        string         `json:"workflow_id"`
@@ -300,7 +282,6 @@ type Dependencies struct {
 	AgentBudget      AgentBudget
 	Decision         DecisionEngine
 	QualityReviewer  QualityReviewer
-	ToolRouter       ToolRouter
 	QueryClassifier  QueryClassifier
 	Store            Store
 	Notifier         Notifier
@@ -318,7 +299,6 @@ type Service struct {
 	agentBudget      AgentBudget
 	decision         DecisionEngine
 	qualityReviewer  QualityReviewer
-	toolRouter       ToolRouter
 	queryClassifier  QueryClassifier
 	store            Store
 	notifier         Notifier
@@ -368,7 +348,6 @@ func NewService(deps Dependencies) (*Service, error) {
 		agentBudget:      budget,
 		decision:         decision,
 		qualityReviewer:  deps.QualityReviewer,
-		toolRouter:       deps.ToolRouter,
 		queryClassifier:  queryClassifier,
 		store:            deps.Store,
 		notifier:         notifier,
@@ -618,7 +597,10 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 		classification, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (QueryClassification, error) {
 			classified, classifyErr := s.queryClassifier.Classify(telemetry.WithSpan(stepCtx, agentCtx), req)
 			if classifyErr != nil {
-				return QueryClassification{Intent: QueryIntentUnknown, FailureReason: "classifier_error"}, nil
+				classified.Intent = QueryIntentUnknown
+				classified.Recognized = false
+				classified.FailureReason = "classifier_error"
+				return classified, nil
 			}
 			return classified, nil
 		}, dbos.WithStepName("classify-typed-query"), dbos.WithStepMaxRetries(2))
@@ -691,7 +673,7 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 			return Finding{}, err
 		}
 	} else if agentLLM, ok := s.llm.(AgentLLM); ok {
-		generation, err = s.runAgentLoop(ctx, agentCtx, agentLLM, req, decision, evidence[0])
+		generation, err = s.runAgentLoop(ctx, agentCtx, agentLLM, req, decision, evidence[0], classification)
 		if err != nil {
 			return Finding{}, err
 		}

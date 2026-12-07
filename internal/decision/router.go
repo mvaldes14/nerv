@@ -35,7 +35,11 @@ func (r *Router) Evaluate(ctx context.Context, req investigation.Request, eviden
 				Provider: localProvider,
 			}, nil
 		}
-		return r.remote.Evaluate(ctx, req, evidence)
+		decision, err := r.remote.Evaluate(ctx, req, evidence)
+		if err != nil {
+			return investigation.Decision{Action: "investigate", Reason: "Decision Gateway unavailable; default NERV policy", Provider: localProvider}, nil
+		}
+		return decision, nil
 	default:
 		return investigation.Decision{}, fmt.Errorf(
 			"unsupported investigation source %q; supported sources are %q, %q, %q, and %q",

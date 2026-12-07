@@ -703,3 +703,17 @@ func TestWarningEventListMarksUnscannedPagesIncomplete(t *testing.T) {
 		t.Fatalf("incomplete API scan was misclassified: %+v", result)
 	}
 }
+
+func TestLogValidationHintIsActionableAndSanitized(t *testing.T) {
+	client := NewWithClient(fake.NewClientset())
+	for _, tc := range []struct{ args, want string }{
+		{`{"namespace":"","name":"api","container":""}`, "nonempty namespace"},
+		{`{"namespace":"apps","name":"private token=secret","container":""}`, "exact valid Pod name"},
+		{`{"namespace":"apps","name":"api","container":"","unknown":"private"}`, "advertised tool schema"},
+	} {
+		got := client.Execute(context.Background(), investigation.ToolCall{ID: "logs", Function: investigation.ToolCallFunction{Name: "get_pod_logs", Arguments: tc.args}})
+		if got.Outcome != investigation.EvidenceInvalidArguments || !strings.Contains(got.Content, tc.want) || strings.Contains(got.Content, "secret") || strings.Contains(got.Content, "private") {
+			t.Fatalf("missing or unsafe validation hint: %+v", got)
+		}
+	}
+}

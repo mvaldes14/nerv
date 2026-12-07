@@ -437,3 +437,11 @@ func TestTypedRankingRejectsWrongMetricAndDuplicateOrMisorderedRows(t *testing.T
 		}
 	}
 }
+
+func TestInvalidClassifierOutputRetainsProviderUsage(t *testing.T) {
+	llm := &recordingQueryLLM{response: AgentResponse{Message: AgentMessage{Content: "invalid JSON"}, Provider: "test", Model: "model", Usage: TokenUsage{InputTokens: 20, OutputTokens: 10, TotalTokens: 30}, Attempts: 1}}
+	got, err := newLLMQueryClassifier(llm).Classify(context.Background(), Request{Question: "inspect", Source: SourceHTTPAsk})
+	if err == nil || got.Intent != QueryIntentUnknown || got.Recognized || got.Usage.TotalTokens != 30 || got.Attempts != 1 {
+		t.Fatalf("invalid classifier output lost usage: %+v err=%v", got, err)
+	}
+}

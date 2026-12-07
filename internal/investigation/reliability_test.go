@@ -87,7 +87,7 @@ func TestResourceQuestionRecoversAfterWrongFirstTool(t *testing.T) {
 }
 
 // Exercise complete loop transitions, not just parser acceptance.
-func TestRecommendedMetricsToolExecutesBeforeQualityReview(t *testing.T) {
+func TestExplicitReviewerRequestExecutesMetricsAfterConditionalFinding(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}}
 	state := testAgentState(defaultTestBudget())
 	state.Definitions = append(state.Definitions, ToolDefinition{Type: "function", Function: ToolFunction{Name: "get_resource_utilization", Description: "Measure current Pod CPU and memory usage"}})
@@ -125,8 +125,14 @@ func TestRecommendedMetricsToolExecutesBeforeQualityReview(t *testing.T) {
 	reviews := 0
 	review := func(_ context.Context, _ int, candidate QualityCandidate) (QualityReview, error) {
 		reviews++
+		if reviews == 1 {
+			if len(candidate.ToolsUsed) != 1 || !strings.Contains(candidate.RecommendedAction, "get_resource_utilization") {
+				t.Fatalf("conditional finding should reach reviewer without forcing tools: %+v", candidate)
+			}
+			return QualityReview{Accepted: false, Gap: "insufficient_evidence", RequiredTool: "get_resource_utilization", ToolSelectionProvided: true}, nil
+		}
 		if len(candidate.ToolsUsed) != 2 || len(candidate.Evidence) != 3 {
-			t.Fatalf("quality review ran before both workflow tools: %+v", candidate)
+			t.Fatalf("reviewer-requested evidence missing: %+v", candidate)
 		}
 		return QualityReview{Accepted: true, Gap: "none"}, nil
 	}
@@ -134,7 +140,7 @@ func TestRecommendedMetricsToolExecutesBeforeQualityReview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 4 || toolExecutions != 2 || reviews != 1 || len(got.Evidence) != 2 {
+	if got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 4 || toolExecutions != 2 || reviews != 2 || len(got.Evidence) != 2 {
 		t.Fatalf("resource workflow failed: finding=%+v tools=%d reviews=%d", got, toolExecutions, reviews)
 	}
 }
