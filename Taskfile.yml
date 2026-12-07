@@ -23,7 +23,23 @@ tasks:
   evals:live:
     desc: Run opt-in Agent Gateway evaluations against synthetic Kubernetes fixtures
     cmds:
-      - docker run --rm -v "${PWD}:/src" -w /src -e NERV_AGENTGATEWAY_URL -e NERV_AGENTGATEWAY_TOKEN -e NERV_LLM_PROVIDER -e NERV_LLM_MODEL -e NERV_LLM_FALLBACK_MODEL -e NERV_EVAL_OUTPUT golang:1.27-alpine go run ./cmd/nerv-eval
+      - |
+        set -eu
+        network="nerv-eval-$"
+        postgres="nerv-eval-postgres-$"
+        docker network create "$network" >/dev/null
+        trap 'docker rm -f "$postgres" >/dev/null 2>&1 || true; docker network rm "$network" >/dev/null 2>&1 || true' EXIT
+        docker run -d --name "$postgres" --network "$network" --network-alias postgres -e POSTGRES_DB=nerv_eval -e POSTGRES_USER=nerv -e POSTGRES_PASSWORD=nerv postgres:17-alpine >/dev/null
+        for i in $(seq 1 60); do
+          if docker exec "$postgres" pg_isready -U nerv -d nerv_eval >/dev/null 2>&1; then break; fi
+          if [ "$i" = 60 ]; then echo "Disposable evaluation database did not become ready" >&2; exit 1; fi
+          sleep 1
+        done
+        docker run --rm --network "$network" -v "${PWD}:/src" -w /src \
+          -e NERV_EVAL_DATABASE_URL='postgres://nerv:nerv@postgres:5432/nerv_eval?sslmode=disable' \
+          -e NERV_AGENTGATEWAY_URL -e NERV_AGENTGATEWAY_TOKEN -e NERV_LLM_PROVIDER -e NERV_LLM_MODEL -e NERV_LLM_FALLBACK_MODEL -e NERV_EVAL_OUTPUT \
+          -e NERV_AGENT_MAX_ROUNDS -e NERV_AGENT_MAX_TOOL_CALLS -e NERV_AGENT_MAX_TOKENS -e NERV_AGENT_TIMEOUT -e NERV_AGENT_MODEL_TIMEOUT -e NERV_AGENT_TOOL_TIMEOUT -e NERV_AGENT_TOOL_CONCURRENCY -e NERV_AGENT_MAX_EVIDENCE_BYTES -e NERV_AGENT_MAX_TOOL_OUTPUT_BYTES \
+          golang:1.27-alpine go run ./cmd/nerv-eval
 
   vet:
     desc: Run go vet in Docker

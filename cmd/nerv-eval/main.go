@@ -6,15 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"net/url"
+	"sync"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/dbos-inc/dbos-transact-golang/dbos"
 	"github.com/mvaldes14/nerv/evals"
 	"github.com/mvaldes14/nerv/internal/config"
+	"github.com/mvaldes14/nerv/internal/decision"
 	"github.com/mvaldes14/nerv/internal/investigation"
 	"github.com/mvaldes14/nerv/internal/llm"
+	"github.com/mvaldes14/nerv/internal/store"
 )
 
 type result struct {
@@ -28,7 +33,10 @@ type result struct {
 	Failures        []string `json:"failures,omitempty"`
 	ToolCalls       []string `json:"tool_calls"`
 	SuccessfulTools []string `json:"successful_tools"`
-	EvidenceUsed    []string `json:"evidence_used"`
+	ExecutionMode   string   `json:"execution_mode,omitempty"`
+	StopReason      string   `json:"stop_reason,omitempty"`
+	Rounds          int      `json:"rounds"`
+	ToolCallsUsed   int      `json:"tool_calls_used"`
 	LatencyMillis   int64    `json:"latency_ms"`
 	InputTokens     int      `json:"input_tokens"`
 	OutputTokens    int      `json:"output_tokens"`
@@ -77,6 +85,43 @@ func run() error {
 	if cfg.LLMFallbackModel != "" {
 		client.SetFallbackModel(cfg.LLMFallbackModel)
 	}
+	// A live eval must never write fixture incidents into the configured NERV DB.
+	databaseURL := os.Getenv("NERV_EVAL_DATABASE_URL")
+	parsed, err := url.Parse(databaseURL)
+	if err != nil || parsed == nil || (parsed.Scheme != "postgres" && parsed.Scheme != "postgresql") || parsed.Path != "/nerv_eval" || (parsed.Hostname() != "postgres" && parsed.Hostname() != "localhost" && parsed.Hostname() != "127.0.0.1") || databaseURL == cfg.DatabaseURL {
+		return errors.New("live eval requires a separate local NERV_EVAL_DATABASE_URL for the disposable nerv_eval database")
+	}
+	parent := context.Background()
+	postgres, err := store.Open(parent, databaseURL)
+	if err != nil {
+		return err
+	}
+	defer postgres.Close()
+	dbosCtx, err := dbos.NewContext(parent, dbos.Config{DatabaseURL: databaseURL, AppName: "nerv-eval"})
+	if err != nil {
+		return err
+	}
+	fixture := &recordingFixture{tools: evals.NewFixture()}
+	service, err := investigation.NewService(investigation.Dependencies{
+		DBOS: dbosCtx, LLM: client, Tools: fixture, Store: postgres, Decision: decision.NewRouter(nil),
+		AgentProvider: cfg.LLMProvider, AgentModel: cfg.LLMModel,
+		AgentBudget: investigation.AgentBudget{
+			MaxRounds: cfg.AgentMaxRounds, MaxToolCalls: cfg.AgentMaxToolCalls, MaxTokens: cfg.AgentMaxTokens,
+			Timeout: cfg.AgentTimeout, ToolConcurrency: cfg.AgentToolConcurrency, ModelTimeout: cfg.AgentModelTimeout,
+			ToolTimeout: cfg.AgentToolTimeout, MaxEvidenceBytes: cfg.AgentMaxEvidenceBytes, MaxCostUSD: cfg.AgentMaxCostUSD,
+			InputPricePerM: cfg.AgentInputPricePerMTokens, OutputPricePerM: cfg.AgentOutputPricePerMTokens,
+		},
+		// Isolated, sequential fixture runs must not be throttled by normal
+		// interactive rate limits. Per-investigation resource limits are unchanged.
+		AdmissionPolicy: investigation.AdmissionPolicy{MaxConcurrent: 1, LeaseTTL: cfg.AdmissionLeaseTTL, AskPerMinute: 1000, AlertPerMinute: 1, DetectorPerMinute: 1, DailyMaxTokens: 100000000},
+	})
+	if err != nil {
+		return err
+	}
+	if err := dbos.Launch(dbosCtx); err != nil {
+		return err
+	}
+	defer dbos.Shutdown(dbosCtx, 10*time.Second)
 	r := report{FixtureVersion: s.FixtureVersion, FixtureModelVersion: s.ModelVersion, Provider: cfg.LLMProvider, Model: cfg.LLMModel, StartedAt: time.Now().UTC()}
 	started := time.Now()
 	for _, tc := range s.Questions {
@@ -86,15 +131,21 @@ func run() error {
 			if i > 0 {
 				id = fmt.Sprintf("%s-paraphrase-%d", id, i)
 			}
-			fixture := evals.NewFixtureForScenario(tc.MetricsUnavailable, tc.RBACDenied, tc.MetricsEmpty)
-			ctx, cancel := context.WithTimeout(context.Background(), cfg.AgentTimeout)
-			item := evaluate(ctx, client, fixture, s.ModelVersion, q, tc, s.KnownIdentities...)
+			clientFixture := evals.NewFixtureForScenario(tc.MetricsUnavailable, tc.RBACDenied, tc.MetricsEmpty)
+			clientFixture.ConfigureAgentTools(cfg.AgentMaxToolOutputBytes, 1000)
+			fixture.reset(clientFixture)
+			ctx, cancel := context.WithTimeout(parent, cfg.AgentTimeout+cfg.AgentModelTimeout+30*time.Second)
+			item, runErr := evaluate(ctx, service, fixture, q, tc, s.KnownIdentities...)
 			cancel()
+			if runErr != nil {
+				// Do not swap the fixture under a workflow that might still be running.
+				return runErr
+			}
 			item.ID = id
 			item.Question = q
 			r.InputTokens += item.InputTokens
 			r.OutputTokens += item.OutputTokens
-			r.ToolCalls += len(item.ToolCalls)
+			r.ToolCalls += item.ToolCallsUsed
 			if item.Passed {
 				r.Passed++
 			} else {
@@ -125,69 +176,70 @@ func run() error {
 	return nil
 }
 
-func evaluate(ctx context.Context, model investigation.AgentLLM, tools investigation.ToolExecutor, fixtureVersion, question string, tc evals.Scenario, known ...string) result {
+// This adapter records actual executor invocations. Classification, planning,
+// validation, budgets, DBOS execution and persistence are production code.
+type recordingFixture struct {
+	mu sync.Mutex
+	tools investigation.ToolExecutor
+	calls []string
+}
+
+func (r *recordingFixture) reset(tools investigation.ToolExecutor) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.tools, r.calls = tools, nil
+}
+
+func (r *recordingFixture) Definitions() []investigation.ToolDefinition {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.tools.Definitions()
+}
+
+func (r *recordingFixture) Execute(ctx context.Context, call investigation.ToolCall) investigation.ToolResult {
+	r.mu.Lock()
+	tools := r.tools
+	r.calls = append(r.calls, call.Function.Name)
+	r.mu.Unlock()
+	return tools.Execute(ctx, call)
+}
+
+func (r *recordingFixture) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string{}, r.calls...)
+}
+
+func evaluate(ctx context.Context, service *investigation.Service, fixture *recordingFixture, question string, tc evals.Scenario, known ...string) (result, error) {
 	started := time.Now()
-	out := result{Outcome: "inconclusive", ToolCalls: []string{}, SuccessfulTools: []string{}, EvidenceUsed: []string{}}
-	request := investigation.NewAgentEvaluationRequest(question, tools.Definitions())
-	inputTokens, outputTokens := 0, 0
-	for round := 0; round < 6; round++ {
-		if round == 5 {
-			request.Tools = nil
-			request.ToolChoice = "none"
-			request.Messages = append(request.Messages, investigation.AgentMessage{Role: "user", Content: "Tool execution is finished. Return the required complete structured finding now using only collected evidence. Cite only successful tools, state capability gaps and uncertainty explicitly, and do not request more tools."})
-		}
-		response, err := model.Complete(ctx, request)
-		if err != nil {
-			out.Outcome = "model_error"
-			out.Failures = append(out.Failures, "model request failed")
-			break
-		}
-		out.Provider = response.Provider
-		out.Model = response.Model
-		inputTokens += response.Usage.InputTokens
-		outputTokens += response.Usage.OutputTokens
-		request.Messages = append(request.Messages, response.Message)
-		if len(response.Message.ToolCalls) == 0 {
-			answer, evidenceUsed, parseErr := investigation.ParseAgentAnswer(response.Message.Content)
-			if parseErr != nil {
-				out.Outcome = "invalid_structured_answer"
-				out.Failures = append(out.Failures, "model response failed production structured-answer validation")
-				break
-			}
-			out.Answer = answer
-			out.EvidenceUsed = evidenceUsed
-			out.Outcome = "answered"
-			break
-		}
-		if round == 5 && len(response.Message.ToolCalls) > 0 {
-			out.Outcome = "tool_limit"
-			out.Failures = append(out.Failures, "model requested tools after final synthesis turn")
-			break
-		}
-		for _, call := range response.Message.ToolCalls {
-			out.ToolCalls = append(out.ToolCalls, call.Function.Name)
-			toolResult := tools.Execute(ctx, call)
-			if toolResult.Error == "" {
-				out.SuccessfulTools = append(out.SuccessfulTools, toolResult.Name)
-			}
-			request.Messages = append(request.Messages, investigation.AgentMessage{Role: "tool", Name: toolResult.Name, ToolCallID: call.ID, Content: toolResult.Content})
-		}
+	finding, err := service.Ask(ctx, investigation.Request{Source: investigation.SourceHTTPAsk, Question: question})
+	if err != nil {
+		return result{}, fmt.Errorf("production investigation did not complete: %w", err)
 	}
-	out.LatencyMillis = time.Since(started).Milliseconds()
-	out.InputTokens = inputTokens
-	out.OutputTokens = outputTokens
-	if out.Outcome != "answered" {
-		out.Failures = append(out.Failures, "model did not produce a final answer within six rounds")
+	out := result{
+		Outcome: finding.Budget.Outcome, Answer: finding.Answer, Provider: finding.Provider, Model: finding.Model,
+		ToolCalls: fixture.snapshot(), SuccessfulTools: finding.ToolsUsed,
+		ExecutionMode: finding.Budget.ExecutionMode, StopReason: finding.Budget.StopReason,
+		Rounds: finding.Budget.RoundsUsed, ToolCallsUsed: finding.Budget.ToolCallsUsed,
+		InputTokens: finding.Budget.InputTokens, OutputTokens: finding.Budget.OutputTokens,
+		LatencyMillis: time.Since(started).Milliseconds(),
 	}
-	answer := strings.ToLower(out.Answer)
-	out.Failures = append(out.Failures, answerFailures(answer, out.ToolCalls, out.SuccessfulTools, out.EvidenceUsed, tc, known...)...)
+	if out.Outcome != "answered" && !(tc.Assert.MustError && out.Outcome == "capability_unavailable") {
+		out.Failures = append(out.Failures, "production outcome: "+out.Outcome+" ("+out.StopReason+")")
+	}
+	// The production loop already validates model citations against the
+	// visible evidence; deterministic renderers do not generate model citations.
+	out.Failures = append(out.Failures, answerFailures(strings.ToLower(out.Answer), out.ToolCalls, out.SuccessfulTools, nil, tc, known...)...)
+	if tc.TypedIntent != "" && (finding.Budget.ExecutionMode != "typed_query" || finding.Budget.QueryIntent != tc.TypedIntent) {
+		out.Failures = append(out.Failures, "expected typed-query fast path: "+tc.TypedIntent)
+	}
 	out.Passed = len(out.Failures) == 0
 	if out.Passed {
 		out.Outcome = "passed"
 	} else if out.Outcome == "answered" {
 		out.Outcome = "failed"
 	}
-	return out
+	return out, nil
 }
 
 func answerFailures(answer string, calls, successfulTools, evidenceUsed []string, tc evals.Scenario, known ...string) []string {

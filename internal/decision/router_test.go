@@ -2,6 +2,7 @@ package decision
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -12,12 +13,13 @@ type recordingDecisionEngine struct {
 	calls  int
 	req    investigation.Request
 	result investigation.Decision
+	err error
 }
 
 func (e *recordingDecisionEngine) Evaluate(_ context.Context, req investigation.Request, _ []investigation.Evidence) (investigation.Decision, error) {
 	e.calls++
 	e.req = req
-	return e.result, nil
+	return e.result, e.err
 }
 
 func TestRouterUsesLocalDecisionForOperatorIntent(t *testing.T) {
@@ -81,5 +83,15 @@ func TestRouterRejectsUnknownSource(t *testing.T) {
 	}
 	if remote.calls != 0 {
 		t.Fatalf("remote calls = %d, want 0", remote.calls)
+	}
+}
+
+func TestRouterInvestigatesWhenRemoteDispositionFails(t *testing.T) {
+	for _, source := range []string{investigation.SourceHTTPAlert, investigation.SourceKubernetesDetector} {
+		remote := &recordingDecisionEngine{err: errors.New("gateway unavailable: sensitive upstream details")}
+		got, err := NewRouter(remote).Evaluate(context.Background(), investigation.Request{Source: source}, nil)
+		if err != nil || remote.calls != 1 || got.Action != "investigate" || got.Provider != localProvider || strings.Contains(got.Reason, "sensitive") {
+			t.Fatalf("remote failure prevented native investigation: %+v err=%v", got, err)
+		}
 	}
 }
