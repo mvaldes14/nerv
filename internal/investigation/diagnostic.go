@@ -47,7 +47,7 @@ func prepareDiagnosticPlan(req Request, classification QueryClassification, tool
 			return diagnosticPlan{}, false
 		}
 		args := classification.Arguments
-		if args.NameContains != "" || args.LabelSelector != "" || args.PodState != "" || args.Resource != "" || args.WorkloadKind != "" {
+		if args.NameContains != "" || args.LabelSelector != "" || args.PodState != "" || args.Resource != "" || args.WorkloadKind != "" || args.RankLimit != 0 {
 			return diagnosticPlan{}, false
 		}
 		kind = args.DiagnosticKind

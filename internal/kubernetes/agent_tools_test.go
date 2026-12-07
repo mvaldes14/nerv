@@ -58,8 +58,8 @@ func TestNormalizeOptionalNamespace(t *testing.T) {
 
 func TestAgentToolDefinitionsAreStrict(t *testing.T) {
 	tools := NewWithClient(fake.NewClientset()).Definitions()
-	if len(tools) != 13 {
-		t.Fatalf("definitions = %d, want 13", len(tools))
+	if len(tools) != 15 {
+		t.Fatalf("definitions = %d, want 15", len(tools))
 	}
 	for _, tool := range tools {
 		if !tool.Function.Strict {

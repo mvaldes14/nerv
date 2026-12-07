@@ -405,3 +405,35 @@ func TestPartialCountQueriesNeverInferZeroFromMissingMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestTypedResourceRankingUsesOneToolAndQualifiesCoverage(t *testing.T) {
+	req := Request{Source: SourceHTTPAsk, Question: "Top 2 pods by CPU usage in apps"}
+	classification := QueryClassification{Intent: QueryIntentResourceRanking, Recognized: true, Arguments: QueryArguments{Namespace: "apps", WorkloadKind: "pod", Resource: "cpu", RankLimit: 2}}
+	tools := &recordingTypedQueryTools{result: ToolResult{Content: `{"ok":true,"result":{"kind":"pod","metric":"cpu","order":"descending","complete":false,"count_complete":false,"scan_complete":true,"eligible_pods":3,"measured_pods":2,"requested_limit":2,"observed_count":2,"returned_count":2,"truncated":false,"items":[{"kind":"Pod","namespace":"apps","name":"z","cpu_millicores":{"usage":90}},{"kind":"Pod","namespace":"apps","name":"a","cpu_millicores":{"usage":0}}]}}`}}
+	_, generation, outcome, ok := ExecuteTypedQuery(context.Background(), req, classification, tools, 8192)
+	if !ok || outcome != "recognized" || len(tools.calls) != 1 || tools.calls[0].Function.Name != "rank_resource_usage" || generation.Budget.Outcome != "answered" || generation.Budget.RoundsUsed != 0 {
+		t.Fatalf("typed ranking failed: %+v", generation)
+	}
+	for _, want := range []string{"apps/z", "90 millicores", "0 millicores", "2/3", "not guaranteed"} {
+		if !strings.Contains(generation.Answer, want) {
+			t.Fatalf("missing %q: %s", want, generation.Answer)
+		}
+	}
+}
+
+
+func TestTypedRankingRejectsWrongMetricAndDuplicateOrMisorderedRows(t *testing.T) {
+	classification := QueryClassification{Intent: QueryIntentResourceRanking, Recognized: true, Arguments: QueryArguments{Namespace: "apps", WorkloadKind: "pod", Resource: "memory", RankLimit: 2}}
+	prefix := `{"ok":true,"result":{"kind":"pod","metric":"memory","order":"descending","complete":true,"scan_complete":true,"eligible_pods":2,"measured_pods":2,"requested_limit":2,"observed_count":2,"returned_count":2,"truncated":false,"items":`
+	for _, rows := range []string{
+		`[{"kind":"Pod","namespace":"apps","name":"a","cpu_millicores":{"usage":90}},{"kind":"Pod","namespace":"apps","name":"b","cpu_millicores":{"usage":10}}]`,
+		`[{"kind":"Pod","namespace":"apps","name":"a","memory_bytes":{"usage":1}},{"kind":"Pod","namespace":"apps","name":"b","memory_bytes":{"usage":2}}]`,
+		`[{"kind":"Pod","namespace":"apps","name":"b","memory_bytes":{"usage":2}},{"kind":"Pod","namespace":"apps","name":"b","memory_bytes":{"usage":1}}]`,
+		`[{"kind":"Pod","namespace":"apps","name":"b","memory_bytes":{"usage":1}},{"kind":"Pod","namespace":"apps","name":"a","memory_bytes":{"usage":1}}]`,
+	} {
+		got := renderTypedQuery(classification, ToolResult{Name: "rank_resource_usage", Content: prefix+rows+"}}"})
+		if got.Budget.Outcome != "inconclusive" {
+			t.Fatalf("accepted malformed ranking: %+v", got)
+		}
+	}
+}
