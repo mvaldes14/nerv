@@ -136,6 +136,7 @@ type BudgetMetadata struct {
 	SynthesisCompactions   int      `json:"synthesis_compactions,omitempty"`
 	RequiredEvidenceTool   string   `json:"required_evidence_tool,omitempty"`
 	QualityReviews         int      `json:"quality_reviews,omitempty"`
+	QualityReviewFailures  int      `json:"quality_review_failures,omitempty"`
 	QualityRejections      int      `json:"quality_rejections,omitempty"`
 	QualityProvider        string   `json:"quality_provider,omitempty"`
 	QualityRequestID       string   `json:"quality_request_id,omitempty"`

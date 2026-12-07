@@ -381,7 +381,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("You recommended the available tool %q but have not executed it. Call that tool now and use its result before finalizing.", toolName)})
 				continue
 			}
-			if reviewStep != nil && (budget.QualityRejections > 0 || answer.Confidence != "high" || len(answer.Uncertainty) > 0 || len(toolsUsed) > 1) {
+			if reviewStep != nil && (decision.ReviewRequired || budget.QualityRejections > 0 || answer.Confidence != "high" || len(answer.Uncertainty) > 0 || len(toolsUsed) > 1) {
 				if budget.QualityReviews >= 2 {
 					return stop("quality_review_limit"), nil
 				}
@@ -399,7 +399,36 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				})
 				cancel()
 				if reviewErr != nil {
-					return stop("quality_review_error"), nil
+					budget.QualityReviewFailures++
+					// A failed optional reviewer is not a rejection. Preserve the
+					// locally validated candidate as explicitly inconclusive for
+					// operator queries, never for a required or previously rejected review.
+					if decision.ReviewRequired || budget.QualityRejections > 0 ||
+						(req.Source != SourceHTTPAsk && req.Source != SourceCLI) {
+						return stop("quality_review_error"), nil
+					}
+					cost, accounting := calculateCost(limits, budget.InputTokens, budget.OutputTokens)
+					budget.CostUSD, budget.CostAccounting = cost, accounting
+					budget.Outcome = "inconclusive"
+					budget.StopReason = "advisory_review_unavailable"
+					uncertainty := append(answer.Uncertainty[:min(len(answer.Uncertainty), 11)],
+						"Optional external quality review failed. This candidate passed local validation but has not been externally reviewed.")
+					confidence := answer.Confidence
+					if confidence == "high" || confidence == "medium" {
+						confidence = "low"
+					}
+					return Generation{
+						Answer:            answer.Answer,
+						Confidence:        confidence,
+						Uncertainty:       uncertainty,
+						RecommendedAction: answer.RecommendedAction,
+						ToolsUsed:         toolsUsed,
+						AttemptedTools:    attemptedTools,
+						Evidence:          evidence,
+						Provider:          lastProvider,
+						Model:             lastModel,
+						Budget:            budget,
+					}, nil
 				}
 				if time.Since(startedAt) >= limits.Timeout {
 					return stop("time_limit"), nil
