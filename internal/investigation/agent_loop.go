@@ -15,20 +15,21 @@ type agentLoopStart struct {
 	StartedAt          time.Time        `json:"started_at"`
 	Budget             AgentBudget      `json:"budget"`
 	Definitions        []ToolDefinition `json:"definitions"`
+	Classification     QueryClassification `json:"classification,omitempty"`
 }
 
 type agentModelStep func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error)
 type agentToolStep func(context.Context, int, time.Duration, ToolCall) (<-chan dbos.StepOutcome[ToolResult], error)
 type agentReviewStep func(context.Context, int, QualityCandidate) (QualityReview, error)
 
-func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, client AgentLLM, req Request, decision Decision, trigger Evidence) (Generation, error) {
+func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, client AgentLLM, req Request, decision Decision, trigger Evidence, classification QueryClassification) (Generation, error) {
 	configuredDefinitions := []ToolDefinition(nil)
 	if s.tools != nil {
 		configuredDefinitions = s.tools.Definitions()
 	}
 	state, err := dbos.RunAsStep(ctx, func(context.Context) (agentLoopStart, error) {
 		return agentLoopStart{
-			StartedAt: time.Now().UTC(), Budget: s.agentBudget, Definitions: configuredDefinitions,
+			StartedAt: time.Now().UTC(), Budget: s.agentBudget, Definitions: configuredDefinitions, Classification: classification,
 		}, nil
 	}, dbos.WithStepName("agent-budget-start"))
 	if err != nil {
@@ -92,6 +93,14 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		MaxTokens:          limits.MaxTokens,
 		TimeoutMillis:      limits.Timeout.Milliseconds(),
 		CostAccounting:     "unknown_disabled",
+		InputTokens:        state.Classification.Usage.InputTokens,
+		OutputTokens:       state.Classification.Usage.OutputTokens,
+		TotalTokens:        state.Classification.Usage.TotalTokens,
+		ModelAttempts:      state.Classification.Attempts,
+		FallbackUsed:       state.Classification.FallbackUsed,
+	}
+	if budget.TotalTokens <= 0 {
+		budget.TotalTokens = budget.InputTokens + budget.OutputTokens
 	}
 	defer func() {
 		agentSpan.AgentResult(budget.RoundsUsed, budget.ToolCallsUsed, budget.TotalTokens, budget.StopReason)

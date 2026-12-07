@@ -597,7 +597,10 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 		classification, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (QueryClassification, error) {
 			classified, classifyErr := s.queryClassifier.Classify(telemetry.WithSpan(stepCtx, agentCtx), req)
 			if classifyErr != nil {
-				return QueryClassification{Intent: QueryIntentUnknown, FailureReason: "classifier_error"}, nil
+				classified.Intent = QueryIntentUnknown
+				classified.Recognized = false
+				classified.FailureReason = "classifier_error"
+				return classified, nil
 			}
 			return classified, nil
 		}, dbos.WithStepName("classify-typed-query"), dbos.WithStepMaxRetries(2))
@@ -670,7 +673,7 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 			return Finding{}, err
 		}
 	} else if agentLLM, ok := s.llm.(AgentLLM); ok {
-		generation, err = s.runAgentLoop(ctx, agentCtx, agentLLM, req, decision, evidence[0])
+		generation, err = s.runAgentLoop(ctx, agentCtx, agentLLM, req, decision, evidence[0], classification)
 		if err != nil {
 			return Finding{}, err
 		}

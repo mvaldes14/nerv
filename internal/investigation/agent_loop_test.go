@@ -692,3 +692,18 @@ func TestAgentLoopPreservesLocallyValidatedCandidateOnOptionalReviewError(t *tes
 		})
 	}
 }
+
+func TestAgentLoopIncludesClassificationInTokenBudget(t *testing.T) {
+	service := &Service{tools: markerToolExecutor{}}
+	state := testAgentState(defaultTestBudget())
+	state.Classification = QueryClassification{Usage: TokenUsage{InputTokens: 20, OutputTokens: 10, TotalTokens: 30}, Attempts: 1}
+	state.Budget.MaxTokens = 30
+	modelStep := func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error) {
+		t.Fatal("fallback model must not run after classifier exhausted budget")
+		return AgentResponse{}, nil
+	}
+	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Source: SourceHTTPAsk, Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, state, modelStep, nil)
+	if err != nil || got.Budget.StopReason != "token_limit" || got.Budget.TotalTokens != 30 || got.Budget.InputTokens != 20 || got.Budget.OutputTokens != 10 || got.Budget.ModelAttempts != 1 {
+		t.Fatalf("classifier usage missing from fallback budget: %+v err=%v", got, err)
+	}
+}

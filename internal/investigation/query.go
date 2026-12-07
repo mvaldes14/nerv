@@ -81,7 +81,7 @@ func (c *llmQueryClassifier) Classify(ctx context.Context, req Request) (QueryCl
 	}
 	classification, err := parseQueryClassification(response.Message.Content)
 	if err != nil {
-		return QueryClassification{}, err
+		classification = QueryClassification{Intent: QueryIntentUnknown, FailureReason: "classifier_error"}
 	}
 	classification.Provider = response.Provider
 	classification.Model = response.Model
@@ -90,7 +90,7 @@ func (c *llmQueryClassifier) Classify(ctx context.Context, req Request) (QueryCl
 	classification.Attempts = response.Attempts
 	classification.FallbackUsed = response.FallbackUsed
 	classification.FinishReason = response.FinishReason
-	return classification, nil
+	return classification, err
 }
 
 func queryClassifierPrompt() string {

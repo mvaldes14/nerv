@@ -224,7 +224,18 @@ func evaluate(ctx context.Context, service *investigation.Service, fixture *reco
 		InputTokens: finding.Budget.InputTokens, OutputTokens: finding.Budget.OutputTokens,
 		LatencyMillis: time.Since(started).Milliseconds(),
 	}
-	if out.Outcome != "answered" && !(tc.Assert.MustError && out.Outcome == "capability_unavailable") {
+	// A declared capability-error case may correctly return an inconclusive
+	// finding. Require an actual failed tool observation, not just a stop.
+	expectedGap := false
+	if tc.Assert.MustError {
+		for _, item := range finding.Evidence {
+			if item.Source == "tool."+tc.Tool && (item.Outcome == investigation.EvidenceUnavailable || item.Outcome == investigation.EvidenceForbidden) {
+				expectedGap = true
+				break
+			}
+		}
+	}
+	if out.Outcome != "answered" && !(expectedGap && (out.Outcome == "capability_unavailable" || out.Outcome == "inconclusive")) {
 		out.Failures = append(out.Failures, "production outcome: "+out.Outcome+" ("+out.StopReason+")")
 	}
 	// The production loop already validates model citations against the
