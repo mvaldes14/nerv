@@ -16,9 +16,11 @@ func TestStructuredAnswerValidation(t *testing.T) {
 	}
 	for _, input := range []string{
 		`not json`,
+		`{"answer":"Unfinished JSON`,
+		`{"answer":"Complete finding.","confidence":"high","uncertainty":[],"recommended_action":" ","evidence_used":[]}`,
 		`{"answer":"x","confidence":"certain","uncertainty":[],"recommended_action":"x","evidence_used":[]}`,
 		`{"answer":"x","confidence":"high","uncertainty":[],"recommended_action":"x","evidence_used":[],"extra":true}`,
-		`{"answer":"Issues found:","confidence":"high","uncertainty":[],"recommended_action":"Inspect evidence.","evidence_used":[]}`,
+		`{"answer":"","confidence":"high","uncertainty":[],"recommended_action":"Inspect evidence.","evidence_used":[]}`,
 	} {
 		if _, err := parseStructuredAnswer(input); err == nil {
 			t.Fatalf("invalid answer accepted: %s", input)
@@ -207,5 +209,16 @@ func TestCostAccountingUnknownWithoutPrices(t *testing.T) {
 	cost, status := calculateCost(AgentBudget{}, 100, 50)
 	if cost != nil || status != "unknown_disabled" {
 		t.Fatalf("cost=%v status=%s", cost, status)
+	}
+}
+
+func TestStructuredAnswerDoesNotInferTruncationFromPunctuation(t *testing.T) {
+	for _, content := range []string{
+		`{"answer":"The supplied ownership warning warrants verification; disabled rseq affects profiling efficiency; delay accounting affects I/O wait metrics;","confidence":"unknown","uncertainty":["Live state not verified."],"recommended_action":"Check the actual process UID and volume owner.","evidence_used":["http.ask"]}`,
+		`{"answer":"Verify the ownership mismatch before changing the volume.","confidence":"unknown","uncertainty":["Live state not verified."],"recommended_action":"Example read-only shell check: id;","evidence_used":["http.ask"]}`,
+	} {
+		if _, err := parseStructuredAnswer(content); err != nil {
+			t.Fatalf("valid structured response rejected based on punctuation: %v", err)
+		}
 	}
 }

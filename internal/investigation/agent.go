@@ -211,9 +211,6 @@ func parseStructuredAnswer(content string) (structuredAnswer, error) {
 	if answer.Answer == "" || answer.RecommendedAction == "" {
 		return structuredAnswer{}, fmt.Errorf("invalid structured final answer: answer and recommended_action are required")
 	}
-	if hasIncompleteEnding(answer.Answer) || hasIncompleteEnding(answer.RecommendedAction) {
-		return structuredAnswer{}, fmt.Errorf("invalid structured final answer: answer appears incomplete")
-	}
 	if len([]rune(answer.Answer)) > 4000 || len([]rune(answer.RecommendedAction)) > 2000 {
 		return structuredAnswer{}, fmt.Errorf("invalid structured final answer: text exceeds size limit")
 	}
@@ -281,14 +278,6 @@ func boundedToolContent(content string, remaining int) (string, int) {
 		return `{"ok":false,"error":"evidence limit"}`, 0
 	}
 	return string(value), len(value)
-}
-
-func hasIncompleteEnding(value string) bool {
-	runes := []rune(strings.TrimSpace(value))
-	if len(runes) == 0 {
-		return false
-	}
-	return strings.ContainsRune(":,;–—-", runes[len(runes)-1])
 }
 
 func validateCandidateQuality(answer structuredAnswer, toolsUsed []string, requireExecutedEvidence bool) error {

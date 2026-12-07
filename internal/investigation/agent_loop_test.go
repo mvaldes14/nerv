@@ -717,7 +717,7 @@ func TestAgentLoopAnswersSuppliedClickHouseWarningsWithoutLiveTools(t *testing.T
 		if round != 1 || len(request.Tools) != 0 || request.ToolChoice != "none" || !strings.Contains(request.Messages[0].Content, "no live tools") {
 			t.Fatalf("advice used live-tool planning: %+v", request)
 		}
-		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"If the reported owner mismatch is present, check the effective process UID/GID, volume ownership and security context before changing permissions. Disabled rseq is a performance optimization warning; disabled delay accounting limits I/O wait metrics. Neither alone proves an outage.","confidence":"medium","uncertainty":["Current state not verified."],"recommended_action":"Prioritize read-only ownership checks; change kernel settings only if the performance or telemetry benefit justifies it.","evidence_used":["http.ask"]}`}, Usage: TokenUsage{TotalTokens: 400}}, nil
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"If the reported owner mismatch is present, check the effective process UID/GID, volume ownership and security context before changing permissions. Disabled rseq is a performance optimization warning; disabled delay accounting limits I/O wait metrics. Neither alone proves an outage;","confidence":"medium","uncertainty":["Current state not verified."],"recommended_action":"Prioritize read-only ownership checks; change kernel settings only if the performance or telemetry benefit justifies it.","evidence_used":["http.ask"]}`}, Usage: TokenUsage{TotalTokens: 400}}, nil
 	}
 	reviewer := func(context.Context, int, QualityCandidate) (QualityReview, error) {
 		t.Fatal("optional reviewer should not review unverified advice")
@@ -739,5 +739,20 @@ func TestAgentLoopStillRejectsZeroToolLiveFinding(t *testing.T) {
 	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Source: SourceHTTPAsk, Question: "Is the cluster healthy now?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, state, modelStep, nil)
 	if err != nil || got.Budget.Outcome == "answered" || got.Budget.ExecutionMode == "advisory" || got.Budget.ValidationFailures == 0 || !strings.Contains(got.Budget.LastValidationError, "successful investigation tool") || strings.Contains(got.Answer, "The cluster is healthy.") {
 		t.Fatalf("live-state evidence requirement weakened: %+v err=%v", got, err)
+	}
+}
+
+func TestAdvisoryRejectsProviderTruncationEvenWithValidJSON(t *testing.T) {
+	service := &Service{tools: markerToolExecutor{}}
+	state := testAgentState(defaultTestBudget())
+	state.Budget.MaxRounds = 1
+	state.Classification = QueryClassification{Intent: QueryIntentAdvisory, Recognized: true}
+	req := Request{Source: SourceHTTPAsk, Question: "What does the reported ownership mismatch mean?"}
+	modelStep := func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error) {
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Check the reported ownership mismatch;","confidence":"unknown","uncertainty":["Current state not verified."],"recommended_action":"Verify ownership.","evidence_used":["http.ask"]}`}, FinishReason: "length", Usage: TokenUsage{TotalTokens: 100}}, nil
+	}
+	got, err := service.runAgentLoopWithSteps(context.Background(), req, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: req.Question}, state, modelStep, nil)
+	if err != nil || got.Budget.StopReason != "model_output_limit" || got.Budget.OutputTruncations != 1 || strings.Contains(got.Answer, "Check the reported ownership mismatch") {
+		t.Fatalf("actual provider truncation was accepted: %+v err=%v", got, err)
 	}
 }

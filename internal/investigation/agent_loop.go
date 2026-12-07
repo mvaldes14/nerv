@@ -354,7 +354,11 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				budget.ValidationFailures++
 				budget.LastValidationError = boundedDiagnosticText(parseErr.Error(), 256)
 				lastRejectedCandidate, lastRejectedToolCount = candidateText, budget.ToolCallsUsed
-				messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("Previous response failed final-answer validation: %v. Return only a complete grounded structured finding or request approved tools.", parseErr)})
+				instruction := "Return only a complete grounded structured finding or request approved tools."
+				if advisory {
+					instruction = "Return a complete structured conditional answer to the supplied observations, with concrete next steps, no live-state claims and no tool calls. Cite only the operator trigger."
+				}
+				messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("Previous response failed final-answer validation: %v. %s", parseErr, instruction)})
 				continue
 			}
 			if !advisory && reviewStep != nil && (decision.ReviewRequired || budget.QualityRejections > 0 || answer.Confidence != "high" || len(answer.Uncertainty) > 0 || len(toolsUsed) > 1) {
