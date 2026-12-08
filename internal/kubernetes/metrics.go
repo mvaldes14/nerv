@@ -47,26 +47,51 @@ type podUsageLeaders struct {
 	MemoryTies   int                  `json:"memory_ties"`
 }
 
+type memoryLimitRisk struct {
+	Namespace      string  `json:"namespace"`
+	WorkloadKind   string  `json:"workload_kind"`
+	Workload       string  `json:"workload"`
+	Pod            string  `json:"pod"`
+	Container      string  `json:"container"`
+	Usage          int64   `json:"usage_bytes"`
+	Limit          int64   `json:"limit_bytes"`
+	UtilizationPct float64 `json:"utilization_pct"`
+}
+
+type memoryLimitRiskRanking struct {
+	EligibleContainers int               `json:"eligible_containers"`
+	MeasuredContainers int               `json:"measured_containers"`
+	RankedContainers   int               `json:"ranked_containers"`
+	ReturnedCount      int               `json:"returned_count"`
+	Truncated          bool              `json:"truncated"`
+	MissingLimitCount  int               `json:"missing_or_nonpositive_limit_count"`
+	UnmeasuredCount    int               `json:"unmeasured_count"`
+	InvalidSampleCount int               `json:"invalid_sample_count"`
+	Complete           bool              `json:"complete"`
+	Items              []memoryLimitRisk `json:"items"`
+}
+
 type resourceUtilizationResult struct {
 	Ranking                       *resourceRankingResult `json:"-"`
-	PodLeaders                    podUsageLeaders       `json:"pod_leaders"`
-	ObservedAt                    time.Time             `json:"observed_at"`
-	Complete                      bool                  `json:"complete"`
-	MetricsAvailable              bool                  `json:"metrics_available"`
-	State                         string                `json:"state"`
-	EmptyReason                   string                `json:"empty_reason,omitempty"`
-	MetricsPodCount               int                   `json:"metrics_pod_count"`
-	SelectedPodCount              int                   `json:"selected_pod_count"`
-	CorrelatedPodCount            int                   `json:"correlated_pod_count"`
-	PodsWithoutMetricsCount       int                   `json:"pods_without_metrics_count"`
-	UnmatchedMetricPodCount       int                   `json:"unmatched_metric_pod_count"`
-	UnmatchedMetricContainerCount int                   `json:"unmatched_metric_container_count"`
-	InvalidUsageCount             int                   `json:"invalid_usage_count"`
-	MatchedWorkloadCount          int                   `json:"matched_workload_count"`
-	ReturnedCount                 int                   `json:"returned_count"`
-	Truncated                     bool                  `json:"truncated"`
-	Workloads                     []workloadUtilization `json:"workloads"`
-	Limitations                   []string              `json:"limitations"`
+	PodLeaders                    podUsageLeaders        `json:"pod_leaders"`
+	MemoryLimitRisk               memoryLimitRiskRanking `json:"memory_limit_risk"`
+	ObservedAt                    time.Time              `json:"observed_at"`
+	Complete                      bool                   `json:"complete"`
+	MetricsAvailable              bool                   `json:"metrics_available"`
+	State                         string                 `json:"state"`
+	EmptyReason                   string                 `json:"empty_reason,omitempty"`
+	MetricsPodCount               int                    `json:"metrics_pod_count"`
+	SelectedPodCount              int                    `json:"selected_pod_count"`
+	CorrelatedPodCount            int                    `json:"correlated_pod_count"`
+	PodsWithoutMetricsCount       int                    `json:"pods_without_metrics_count"`
+	UnmatchedMetricPodCount       int                    `json:"unmatched_metric_pod_count"`
+	UnmatchedMetricContainerCount int                    `json:"unmatched_metric_container_count"`
+	InvalidUsageCount             int                    `json:"invalid_usage_count"`
+	MatchedWorkloadCount          int                    `json:"matched_workload_count"`
+	ReturnedCount                 int                    `json:"returned_count"`
+	Truncated                     bool                   `json:"truncated"`
+	Workloads                     []workloadUtilization  `json:"workloads"`
+	Limitations                   []string               `json:"limitations"`
 }
 
 type workloadIdentity struct {
@@ -146,6 +171,19 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 	for key := range selectedPods {
 		eligibleContainers += len(podByKey[key].Spec.Containers)
 	}
+	riskByContainer := make([]memoryLimitRisk, 0, eligibleContainers)
+	riskUnmeasured := map[string]bool{}
+	missingMemoryLimitCount := 0
+	for key := range selectedPods {
+		for _, container := range podByKey[key].Spec.Containers {
+			containerKey := key + "\x00" + container.Name
+			riskUnmeasured[containerKey] = true
+			limit := configuredQuantity(container.Resources.Limits, corev1.ResourceMemory)
+			if limit == nil || limit.Sign() <= 0 {
+				missingMemoryLimitCount++
+			}
+		}
+	}
 	sampleTimes := resourceSampleTimes{}
 	for i := range metrics.Items {
 		metric := &metrics.Items[i]
@@ -196,7 +234,19 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 				continue
 			}
 			seenContainers[containerKey] = true
+			delete(riskUnmeasured, containerKey)
 			metricMeasured = true
+			limit := configuredQuantity(resources.Limits, corev1.ResourceMemory)
+			if limit != nil && limit.Sign() > 0 {
+				limitBytes := limit.Value()
+				if limitBytes > 0 {
+					riskByContainer = append(riskByContainer, memoryLimitRisk{
+						Namespace: pod.Namespace, WorkloadKind: identity.Kind, Workload: identity.Name,
+						Pod: pod.Name, Container: name, Usage: memoryUsage, Limit: limitBytes,
+						UtilizationPct: float64(memoryUsage) / float64(limitBytes) * 100,
+					})
+				}
+			}
 			key := identity.Kind + "\x00" + identity.Namespace + "\x00" + identity.Name
 			aggregate := aggregates[key]
 			if aggregate == nil {
@@ -263,6 +313,27 @@ func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArg
 			"Metrics API values are a point-in-time sample and do not establish sustained utilization or capacity trends.",
 			"Recommendations must account for workload behavior, autoscaling, disruption tolerance, and historical peaks before changing resources.",
 		},
+	}
+	sort.Slice(riskByContainer, func(i, j int) bool {
+		a, b := riskByContainer[i], riskByContainer[j]
+		if a.UtilizationPct != b.UtilizationPct {
+			return a.UtilizationPct > b.UtilizationPct
+		}
+		if a.Namespace != b.Namespace {
+			return a.Namespace < b.Namespace
+		}
+		if a.Pod != b.Pod {
+			return a.Pod < b.Pod
+		}
+		return a.Container < b.Container
+	})
+	result.MemoryLimitRisk = memoryLimitRiskRanking{
+		EligibleContainers: eligibleContainers, MeasuredContainers: len(seenContainers),
+		RankedContainers: len(riskByContainer), ReturnedCount: min(len(riskByContainer), min(args.Limit, 5)),
+		Truncated: len(riskByContainer) > min(args.Limit, 5), MissingLimitCount: missingMemoryLimitCount,
+		UnmeasuredCount: len(riskUnmeasured), InvalidSampleCount: invalidUsageCount + unmatchedMetricContainerCount + unmatchedMetricPodCount,
+		Complete: result.Complete && len(riskUnmeasured) == 0 && missingMemoryLimitCount == 0 && invalidUsageCount == 0 && unmatchedMetricContainerCount == 0 && unmatchedMetricPodCount == 0,
+		Items:    riskByContainer[:min(len(riskByContainer), min(args.Limit, 5))],
 	}
 	result.PodLeaders = rankPodUsage(podAggregates)
 	result.PodLeaders.Complete = result.Complete && len(selectedPods) > 0 && len(podAggregates) == len(selectedPods) && invalidUsageCount == 0 && unmatchedMetricContainerCount == 0
