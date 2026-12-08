@@ -260,14 +260,15 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			tools = nil
 			toolChoice = "none"
 			outputLimit = 4096
-			if !advisory {
+			if !advisory && !synthesisLocked {
 				messages = append(messages, AgentMessage{Role: "user", Content: "Tool execution is finished. Return the required complete structured finding now using only collected evidence. Do not generate evidence provenance; state capability gaps and uncertainty explicitly, and do not request more tools."})
 			}
 		}
-		request := AgentRequest{Messages: messages, Tools: tools, ToolChoice: toolChoice, ResponseFormat: findingResponseFormat(advisory)}
-		if mustCollect {
-			// Do not request final JSON while requiring a native tool call.
-			request.ResponseFormat = nil
+		request := AgentRequest{Messages: messages, Tools: tools, ToolChoice: toolChoice}
+		if !toolsAvailable || advisory {
+			// Collection and final finding synthesis are separate provider-neutral
+			// phases. Never combine native tool definitions with final JSON schema.
+			request.ResponseFormat = findingResponseFormat(advisory)
 		}
 		inputEstimate := estimateRequestTokens(request)
 		if repairValidation != "" {
@@ -318,6 +319,21 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			outputBudget -= synthesisTokenReserve
 		}
 		maxOutputTokens := min(outputBudget, outputLimit)
+		if toolsAvailable && maxOutputTokens <= 256 {
+			// Avoid spending the synthesis reserve on a nearly empty collection
+			// response. The reserve is for the structured final call.
+			if mustCollect || needsEvidence {
+				return stop("token_limit_evidence_required"), nil
+			}
+			request, synthesisEvidence, synthesisTools = compactSynthesisRequest(req, decision, trigger, evidence, remainingTokens)
+			toolsAvailable = false
+			synthesisLocked = true
+			budget.SynthesisCompactions++
+			messages = request.Messages
+			inputEstimate = estimateRequestTokens(request)
+			budget.LastInputEstimate = inputEstimate
+			maxOutputTokens = min(remainingTokens-inputEstimate, 4096)
+		}
 		if maxOutputTokens <= 0 {
 			return stop("token_limit"), nil
 		}
@@ -371,6 +387,16 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		messages = append(messages, response.Message)
 
 		if len(response.Message.ToolCalls) == 0 {
+			if toolsAvailable && !mustCollect && !needsEvidence && !advisory && len(attemptedTools) > 0 && round < limits.MaxRounds {
+				// Collection response is not a finding, even when collection
+				// failed or yielded no usable evidence. Synthesize only retained
+				// observations and let validation report any capability gap.
+				request, synthesisEvidence, synthesisTools = compactSynthesisRequest(req, decision, trigger, evidence, limits.MaxTokens-budget.TotalTokens)
+				synthesisLocked = true
+				budget.SynthesisCompactions++
+				messages = request.Messages
+				continue
+			}
 			if mustCollect {
 				return stop("evidence_collection_not_started"), nil
 			}
@@ -505,6 +531,12 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 						needsEvidence = !review.ToolSelectionProvided || review.RequiredTool != ""
 						requiredEvidenceTool = review.RequiredTool
 						reviewerExhaustedTools = review.ToolSelectionProvided && review.RequiredTool == ""
+						if needsEvidence && requiredEvidenceTool != "" {
+							// A synthesized finding can be rejected for missing evidence.
+							// Re-enable collection for the explicitly requested tool;
+							// lock synthesis again after collecting it.
+							synthesisLocked = false
+						}
 					}
 					feedback := strings.TrimSpace(review.Feedback)
 					if feedback == "" {
@@ -604,6 +636,11 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 					seenAttempts[call.Function.Name] = true
 					attemptedTools = append(attemptedTools, call.Function.Name)
 				}
+				if mustCollect {
+					// Collection-only recovery permits one approved tool attempt;
+					// always synthesize in the following round, never collect again.
+					synthesisLocked = true
+				}
 				if s.tools == nil {
 					result := ToolResult{CallID: call.ID, Name: call.Function.Name, Error: "Kubernetes tools unavailable", Content: `{"ok":false,"error_class":"unavailable"}`, Outcome: EvidenceUnavailable, FailureStage: "execute", ErrorClass: "unavailable"}
 					batch = append(batch, pending{call: call, result: &result})
@@ -670,6 +707,12 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		}
 		if mustCollect && len(attemptedTools) == 0 {
 			return stop("evidence_collection_not_started"), nil
+		}
+		if mustCollect {
+			// The collection-only retry permanently disables further tools.
+			// Retain exactly its resulting evidence for the following synthesis.
+			synthesisEvidence = append([]Evidence(nil), evidence...)
+			synthesisTools = append([]string(nil), toolsUsed...)
 		}
 	}
 	return stop("round_limit"), nil
