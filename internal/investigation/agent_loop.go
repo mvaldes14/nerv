@@ -260,7 +260,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			tools = nil
 			toolChoice = "none"
 			outputLimit = 4096
-			if !advisory {
+			if !advisory && !synthesisLocked {
 				messages = append(messages, AgentMessage{Role: "user", Content: "Tool execution is finished. Return the required complete structured finding now using only collected evidence. Do not generate evidence provenance; state capability gaps and uncertainty explicitly, and do not request more tools."})
 			}
 		}
@@ -387,7 +387,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		messages = append(messages, response.Message)
 
 		if len(response.Message.ToolCalls) == 0 {
-			if toolsAvailable && !mustCollect && !needsEvidence && !advisory && round < limits.MaxRounds {
+			if toolsAvailable && !mustCollect && !needsEvidence && !advisory && len(attemptedTools) > 0 && round < limits.MaxRounds {
 				// Collection response is not a finding, even when collection
 				// failed or yielded no usable evidence. Synthesize only retained
 				// observations and let validation report any capability gap.
@@ -531,6 +531,12 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 						needsEvidence = !review.ToolSelectionProvided || review.RequiredTool != ""
 						requiredEvidenceTool = review.RequiredTool
 						reviewerExhaustedTools = review.ToolSelectionProvided && review.RequiredTool == ""
+						if needsEvidence && requiredEvidenceTool != "" {
+							// A synthesized finding can be rejected for missing evidence.
+							// Re-enable collection for the explicitly requested tool;
+							// lock synthesis again after collecting it.
+							synthesisLocked = false
+						}
 					}
 					feedback := strings.TrimSpace(review.Feedback)
 					if feedback == "" {
@@ -701,6 +707,12 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		}
 		if mustCollect && len(attemptedTools) == 0 {
 			return stop("evidence_collection_not_started"), nil
+		}
+		if mustCollect {
+			// The collection-only retry permanently disables further tools.
+			// Retain exactly its resulting evidence for the following synthesis.
+			synthesisEvidence = append([]Evidence(nil), evidence...)
+			synthesisTools = append([]string(nil), toolsUsed...)
 		}
 	}
 	return stop("round_limit"), nil

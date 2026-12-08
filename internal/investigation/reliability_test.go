@@ -31,6 +31,7 @@ func TestResourceQuestionRecoversAfterWrongFirstTool(t *testing.T) {
 		t.Run(map[bool]string{false: "recovers", true: "paraphrase_is_not_progress"}[ignoreEvidenceRequest], func(t *testing.T) {
 			service := &Service{tools: markerToolExecutor{}}
 			state := testAgentState(defaultTestBudget())
+			state.Budget.MaxRounds = 6
 			state.Definitions = append(state.Definitions, ToolDefinition{Type: "function", Function: ToolFunction{Name: "get_resource_utilization", Description: "Current CPU and memory metrics"}})
 			partial := `{"answer":"The cluster contains 144 Pods; utilization remains undetermined.","confidence":"unknown","uncertainty":["No metrics collected"],"recommended_action":"Collect utilization.","evidence_used":["list_workloads"]}`
 			model := func(_ context.Context, round int, _ time.Duration, req AgentRequest) (AgentResponse, error) {
@@ -39,8 +40,10 @@ func TestResourceQuestionRecoversAfterWrongFirstTool(t *testing.T) {
 				case 1:
 					message.ToolCalls = []ToolCall{{ID: "list", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{}`}}}
 				case 2:
-					message.Content = partial
+					message.Content = "Collection complete."
 				case 3:
+					message.Content = partial
+				case 4:
 					choice, ok := req.ToolChoice.(map[string]any)
 					function, functionOK := choice["function"].(map[string]any)
 					if !ok || !functionOK || function["name"] != "get_resource_utilization" {
@@ -51,7 +54,9 @@ func TestResourceQuestionRecoversAfterWrongFirstTool(t *testing.T) {
 					} else {
 						message.ToolCalls = []ToolCall{{ID: "metrics", Type: "function", Function: ToolCallFunction{Name: "get_resource_utilization", Arguments: `{}`}}}
 					}
-				case 4:
+				case 5:
+					message.Content = "Collection complete."
+				case 6:
 					message.Content = `{"answer":"Pod worker uses the most observed CPU: 500 millicores; memory: 128 MiB.","confidence":"high","uncertainty":["Point-in-time sample"],"recommended_action":"Monitor usage before changing requests.","evidence_used":["get_resource_utilization"]}`
 				default:
 					t.Fatal("exceeded round budget")
@@ -79,7 +84,7 @@ func TestResourceQuestionRecoversAfterWrongFirstTool(t *testing.T) {
 				if got.Budget.StopReason != "no_progress" || got.Budget.QualityReviews != 1 {
 					t.Fatalf("paraphrase bypassed evidence requirement: %+v", got.Budget)
 				}
-			} else if got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 4 || len(got.ToolsUsed) != 2 || got.Budget.QualityRejections != 1 {
+			} else if got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 6 || len(got.ToolsUsed) != 2 || got.Budget.QualityRejections != 1 {
 				t.Fatalf("recovery failed: %+v", got)
 			}
 		})
@@ -90,6 +95,7 @@ func TestResourceQuestionRecoversAfterWrongFirstTool(t *testing.T) {
 func TestExplicitReviewerRequestExecutesMetricsAfterConditionalFinding(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}}
 	state := testAgentState(defaultTestBudget())
+	state.Budget.MaxRounds = 6
 	state.Definitions = append(state.Definitions, ToolDefinition{Type: "function", Function: ToolFunction{Name: "get_resource_utilization", Description: "Measure current Pod CPU and memory usage"}})
 	var rounds []AgentRequest
 	model := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
@@ -98,15 +104,19 @@ func TestExplicitReviewerRequestExecutesMetricsAfterConditionalFinding(t *testin
 		case 1:
 			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "inventory", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		case 2:
-			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Workload count is not resource usage.","confidence":"medium","uncertainty":["CPU and memory have not been measured."],"recommended_action":"Use get_resource_utilization to measure current CPU and memory.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete."}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		case 3:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Workload count is not resource usage.","confidence":"medium","uncertainty":["CPU and memory have not been measured."],"recommended_action":"Use get_resource_utilization to measure current CPU and memory.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		case 4:
 			choice, ok := request.ToolChoice.(map[string]any)
 			function, functionOK := choice["function"].(map[string]any)
 			if !ok || !functionOK || function["name"] != "get_resource_utilization" {
 				t.Fatalf("tool choice=%v; require get_resource_utilization", request.ToolChoice)
 			}
 			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "metrics", Type: "function", Function: ToolCallFunction{Name: "get_resource_utilization", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
-		case 4:
+		case 5:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete."}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		case 6:
 			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The metrics sample identifies worker as the highest CPU consumer.","confidence":"high","uncertainty":["This is a point-in-time sample."],"recommended_action":"Review the workload's CPU requests before changing them.","evidence_used":["get_resource_utilization"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		default:
 			t.Fatalf("unexpected round %d", round)
@@ -140,7 +150,7 @@ func TestExplicitReviewerRequestExecutesMetricsAfterConditionalFinding(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 4 || toolExecutions != 2 || reviews != 2 || len(got.Evidence) != 2 {
+	if got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 6 || toolExecutions != 2 || reviews != 2 || len(got.Evidence) != 2 {
 		t.Fatalf("resource workflow failed: finding=%+v tools=%d reviews=%d", got, toolExecutions, reviews)
 	}
 }
@@ -148,6 +158,7 @@ func TestExplicitReviewerRequestExecutesMetricsAfterConditionalFinding(t *testin
 func TestResourceUsageRetryRejectsUnrelatedTool(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}}
 	state := testAgentState(defaultTestBudget())
+	state.Budget.MaxRounds = 6
 	state.Definitions = append(state.Definitions, ToolDefinition{Type: "function", Function: ToolFunction{Name: "get_resource_utilization", Description: "Current CPU and memory metrics"}})
 	toolExecutions := 0
 	model := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
@@ -155,8 +166,10 @@ func TestResourceUsageRetryRejectsUnrelatedTool(t *testing.T) {
 		case 1:
 			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "list", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		case 2:
-			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Workload count is unknown; usage was not measured.","confidence":"unknown","uncertainty":["No metrics collected"],"recommended_action":"Collect resource utilization.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete."}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		case 3:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Workload count is unknown; usage was not measured.","confidence":"unknown","uncertainty":["No metrics collected"],"recommended_action":"Collect resource utilization.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		case 4:
 			choice, ok := request.ToolChoice.(map[string]any)
 			function, functionOK := choice["function"].(map[string]any)
 			if !ok || !functionOK || function["name"] != "get_resource_utilization" {

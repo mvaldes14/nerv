@@ -139,6 +139,12 @@ func TestAgentLoopDiscoversWorkloadAndReturnsStructuredFinding(t *testing.T) {
 				Provider: "test", Model: "model", Attempts: 1, Usage: TokenUsage{InputTokens: 100, OutputTokens: 20, TotalTokens: 120},
 			}, nil
 		}
+		if round == 2 {
+			if len(request.Tools) != 1 || request.ResponseFormat != nil {
+				t.Fatalf("collection continuation mixed in synthesis schema: %#v", request)
+			}
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete; synthesize the observed result."}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		}
 		if len(request.Tools) != 0 || request.ResponseFormat == nil || request.ToolChoice != "none" {
 			t.Fatalf("expected synthesis request without tools: %#v", request)
 		}
@@ -167,7 +173,7 @@ func TestAgentLoopDiscoversWorkloadAndReturnsStructuredFinding(t *testing.T) {
 	if generation.Answer != "Vault is running." || generation.Confidence != "high" || toolCalls != 1 {
 		t.Fatalf("unexpected generation: %#v toolCalls=%d", generation, toolCalls)
 	}
-	if generation.Budget.RoundsUsed != 3 || generation.Budget.ToolCallsUsed != 1 || generation.Budget.TotalTokens != 320 {
+	if generation.Budget.RoundsUsed != 3 || generation.Budget.ToolCallsUsed != 1 || generation.Budget.TotalTokens != 310 {
 		t.Fatalf("unexpected budget: %#v", generation.Budget)
 	}
 	if len(generation.Evidence) != 1 || generation.ToolsUsed[0] != "list_workloads" {
@@ -320,8 +326,8 @@ func TestAgentLoopLaunchesToolsUpToConcurrencyCap(t *testing.T) {
 func TestAgentLoopReservesTokensForSynthesis(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
 	state := testAgentState(defaultTestBudget())
-	initial := AgentRequest{Messages: []AgentMessage{{Role: "system", Content: agentSystemPrompt()}, {Role: "user", Content: agentUserPrompt(Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Summary: "inspect"})}}, Tools: state.Definitions, ToolChoice: "auto", ResponseFormat: finalResponseFormat()}
-	state.Budget.MaxTokens = estimateRequestTokens(initial) + synthesisTokenReserve + 5
+	initial := AgentRequest{Messages: []AgentMessage{{Role: "system", Content: agentSystemPrompt()}, {Role: "user", Content: agentUserPrompt(Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Summary: "inspect"})}}, Tools: state.Definitions, ToolChoice: "auto"}
+	state.Budget.MaxTokens = estimateRequestTokens(initial) + synthesisTokenReserve + 300
 	calls := 0
 	modelStep := func(_ context.Context, _ int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
 		calls++
@@ -509,6 +515,11 @@ func TestAgentLoopRetriesDecisionGatewayRejectedFinding(t *testing.T) {
 		case 1:
 			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "pods", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		case 2:
+			if len(request.Tools) == 0 || request.ResponseFormat != nil {
+				t.Fatalf("expected collection phase without synthesis schema: %+v", request)
+			}
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete."}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		case 3:
 			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Pod state was checked.","confidence":"medium","uncertainty":[],"recommended_action":"Monitor it.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		default:
 			if !strings.Contains(request.Messages[len(request.Messages)-1].Content, "does not directly answer") {
@@ -669,7 +680,9 @@ func TestAgentLoopRecommendationDoesNotForceAdditionalTool(t *testing.T) {
 		case 1:
 			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "one", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: "{}"}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		case 2:
-			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Four workload records were observed.","confidence":"medium","uncertainty":[],"recommended_action":"Use get_resource_utilization.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: state.Budget.MaxTokens - 11}}, nil
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete."}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		case 3:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Four workload records were observed.","confidence":"medium","uncertainty":[],"recommended_action":"Use get_resource_utilization.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		default:
 			t.Fatal("model called beyond budget")
 			return AgentResponse{}, nil
@@ -747,9 +760,13 @@ func TestAgentLoopPreservesLocallyValidatedCandidateOnOptionalReviewError(t *tes
 					return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "events", Type: "function", Function: ToolCallFunction{Name: "list_warning_events", Arguments: "{}"}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
 				}
 				if round == 2 {
-					return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"No retained warning event records were found in the current scan.","confidence":"medium","uncertainty":["Earlier warning events were not supplied."],"recommended_action":"Provide the earlier event records for advice.","evidence_used":["list_warning_events"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+					return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete."}, Usage: TokenUsage{TotalTokens: 10}}, nil
 				}
-				return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The earlier warning records are unavailable; the current scan returned no retained warning events.","confidence":"medium","uncertainty":["The previous warning details are unknown."],"recommended_action":"Provide the original event records.","evidence_used":["list_warning_events"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+				answer := `{"answer":"No retained warning event records were found in the current scan.","confidence":"medium","uncertainty":["Earlier warning events were not supplied."],"recommended_action":"Provide the earlier event records for advice.","evidence_used":["list_warning_events"]}`
+				if round >= 4 {
+					answer = `{"answer":"The earlier warning records are unavailable; the current scan returned no retained warning events.","confidence":"medium","uncertainty":["The previous warning details are unknown."],"recommended_action":"Provide the original event records.","evidence_used":["list_warning_events"]}`
+				}
+				return AgentResponse{Message: AgentMessage{Role: "assistant", Content: answer}, Usage: TokenUsage{TotalTokens: 10}}, nil
 			}
 			toolStep := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
 				return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"matched_count":0,"returned_count":0,"count_complete":true,"truncated":false,"items":[]}}`}), nil
@@ -866,9 +883,9 @@ func TestAgentFallbackRecoversMissingEvidenceWithCollectionOnlyRetry(t *testing.
 			if request.ToolChoice != "none" || request.ResponseFormat == nil || len(request.Tools) != 0 {
 				t.Fatalf("collection recovery must lock next round to final synthesis: %+v", request)
 			}
-			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Observed Pod 'apps/api-0' has repeated restarts and a reported CrashLoopBackOff. The last termination was OOMKilled; memory pressure is a possible cause, but further investigation is needed.","confidence":"medium","uncertainty":["Root cause not independently verified."],"recommended_action":"Review memory limits and previous logs.","evidence_used":["list_workloads"]}`}, FinishReason: "stop", Usage: TokenUsage{TotalTokens: 100}}, nil
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"One observed Pod has repeated restarts and a reported CrashLoopBackOff. The last termination was OOMKilled; memory pressure is a possible cause, but further investigation is needed.","confidence":"medium","uncertainty":["Root cause not independently verified."],"recommended_action":"Review memory limits and previous logs.","evidence_used":["list_workloads"]}`}, FinishReason: "stop", Usage: TokenUsage{TotalTokens: 100}}, nil
 		default:
-			t.Fatalf("unexpected extra round %d", round)
+			t.Fatalf("unexpected extra round %d request=%+v", round, request)
 			return AgentResponse{}, nil
 		}
 	}
@@ -876,7 +893,7 @@ func TestAgentFallbackRecoversMissingEvidenceWithCollectionOnlyRetry(t *testing.
 		if call.Function.Name != "list_workloads" || !strings.Contains(call.Function.Arguments, `"pod_status":"restarting"`) {
 			t.Fatalf("unexpected tool: %+v", call)
 		}
-		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"matched_count":1,"count_complete":true,"items":[{"resource":{"namespace":"apps","name":"api-0","kind":"Pod"},"restart_count":5,"reason":"CrashLoopBackOff","last_termination_reason":"OOMKilled"}]}}`}), nil
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":[{"namespace":"apps","name":"api-0","kind":"Pod","restart_count":5,"reason":"CrashLoopBackOff","last_termination_reason":"OOMKilled"}]}`}), nil
 	}
 	got, err := service.runAgentLoopWithSteps(context.Background(), req, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: req.Question}, state, modelStep, toolStep)
 	if err != nil || got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 3 || got.Budget.ToolCallsUsed != 1 || got.Budget.ValidationFailures != 1 || !strings.Contains(got.Answer, "OOMKilled") {
@@ -899,7 +916,13 @@ func TestAgentLoopUsesStructuredPartialEvidenceWithoutModelCitations(t *testing.
 				if round == 1 {
 					return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "one", Type: "function", Function: ToolCallFunction{Name: tc.name, Arguments: "{}"}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
 				}
-				if round != 2 {
+				if round == 2 {
+					if request.ResponseFormat != nil || len(request.Tools) == 0 {
+						t.Fatalf("expected collection phase without synthesis schema: %+v", request)
+					}
+					return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete."}, Usage: TokenUsage{TotalTokens: 10}}, nil
+				}
+				if round != 3 {
 					t.Fatalf("unexpected synthesis retry: %d", round)
 				}
 				if request.ResponseFormat == nil {
@@ -917,7 +940,7 @@ func TestAgentLoopUsesStructuredPartialEvidenceWithoutModelCitations(t *testing.
 				return completedTool(ToolResult{CallID: call.ID, Name: tc.name, Content: tc.content}), nil
 			}
 			got, err := service.runAgentLoopWithSteps(context.Background(), Request{Source: SourceHTTPAsk, Question: tc.question}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: tc.question}, state, model, tool)
-			if err != nil || got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 2 || got.Budget.ToolCallsUsed != 1 || got.Budget.ValidationFailures != 0 || got.Confidence != "medium" || len(got.ToolsUsed) != 1 || got.ToolsUsed[0] != tc.name || len(got.Evidence) != 1 || got.Evidence[0].Outcome != EvidencePartial || !strings.Contains(strings.Join(got.Uncertainty, " "), "partial") {
+			if err != nil || got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 3 || got.Budget.ToolCallsUsed != 1 || got.Budget.ValidationFailures != 0 || got.Confidence != "medium" || len(got.ToolsUsed) != 1 || got.ToolsUsed[0] != tc.name || len(got.Evidence) != 1 || got.Evidence[0].Outcome != EvidencePartial || !strings.Contains(strings.Join(got.Uncertainty, " "), "partial") {
 				t.Fatalf("partial evidence was discarded or overstated: %+v err=%v", got, err)
 			}
 		})
@@ -931,7 +954,13 @@ func TestAgentLoopCompactsOneGroundingRepair(t *testing.T) {
 		if round == 1 {
 			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "one", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: "{}"}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		}
-		if round == 3 {
+		if round == 2 {
+			if len(request.Tools) == 0 || request.ResponseFormat != nil {
+				t.Fatalf("expected collection phase without synthesis schema: %+v", request)
+			}
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete."}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		}
+		if round == 4 {
 			if len(request.Tools) != 0 || request.ToolChoice != "none" || !strings.Contains(request.Messages[len(request.Messages)-1].Content, "unobserved resource") {
 				t.Fatalf("repair was not compact synthesis: %+v", request)
 			}
@@ -941,7 +970,7 @@ func TestAgentLoopCompactsOneGroundingRepair(t *testing.T) {
 				}
 			}
 		}
-		if round > 3 {
+		if round > 4 {
 			t.Fatal("unbounded final-answer repair")
 		}
 		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Pod 'apps/fake' failed in round ` + string(rune('0'+round)) + `.","confidence":"high","uncertainty":[],"recommended_action":"Inspect it."}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
@@ -950,7 +979,7 @@ func TestAgentLoopCompactsOneGroundingRepair(t *testing.T) {
 		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"items":[{"namespace":"apps","name":"real"}],"truncated":true}}`}), nil
 	}
 	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, state, model, tool)
-	if err != nil || got.Budget.Outcome == "answered" || got.Budget.StopReason != "no_progress" || got.Budget.SynthesisCompactions != 1 || got.Budget.ValidationFailures != 2 || got.Budget.RoundsUsed != 3 || strings.Contains(got.Answer, "apps/fake") {
+	if err != nil || got.Budget.Outcome == "answered" || got.Budget.StopReason != "no_progress" || got.Budget.SynthesisCompactions != 2 || got.Budget.ValidationFailures != 2 || got.Budget.RoundsUsed != 4 || strings.Contains(got.Answer, "apps/fake") {
 		t.Fatalf("invalid repair was accepted or retried: %+v err=%v", got, err)
 	}
 }
