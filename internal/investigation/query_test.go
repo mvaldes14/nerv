@@ -3,6 +3,7 @@ package investigation
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -508,5 +509,57 @@ func TestTypedClusterHealthPreservesCompleteCountsWithBoundedWarningDetails(t *t
 	broken := renderTypedQuery(QueryClassification{Intent: QueryIntentClusterHealth, Recognized: true}, ToolResult{Name: result.Name, Content: `{"ok":true,"truncated":true,"result":{}}`})
 	if broken.Budget.Outcome != "inconclusive" || strings.Contains(broken.Answer, "Nodes: 0") {
 		t.Fatalf("truncated envelope rendered as health: %+v", broken)
+	}
+}
+
+func TestMissingResourceConfigExactQuestionUsesTypedQuery(t *testing.T) {
+	req := Request{Source: SourceHTTPAsk, Question: "Which workloads are missing CPU or memory requests and limits?"}
+	llm := &recordingQueryLLM{response: AgentResponse{Message: AgentMessage{Content: `{"intent":"missing_resource_config","arguments":{"namespace":"","name_contains":"","label_selector":"","pod_state":"","resource":"","workload_kind":"","flux_kind":"","diagnostic_kind":"","target_name":"","target_container":"","rank_limit":0},"recognized":true,"ambiguous":false}`}, Usage: TokenUsage{TotalTokens: 350}}}
+	classification, err := newLLMQueryClassifier(llm).Classify(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reproduce the count/detail shape of the live report; identities are synthetic.
+	rows := make([]string, 38)
+	for i := range rows {
+		rows[i] = fmt.Sprintf(`{"namespace":"apps","pod":"api-%d","container":"main","missing_cpu_request":true,"missing_cpu_limit":false,"missing_memory_request":false,"missing_memory_limit":true}`, i)
+	}
+	content := `{"ok":true,"result":{"count_complete":true,"scanned_pods":140,"checked_containers":200,"matched_count":137,"returned_count":38,"truncated":true,"items":[` + strings.Join(rows, ",") + `]}}`
+	tools := &recordingTypedQueryTools{result: ToolResult{Content: content}}
+	_, got, outcome, ok := ExecuteTypedQuery(context.Background(), req, classification, tools, 8192)
+	if !ok || outcome != "recognized" || len(tools.calls) != 1 || tools.calls[0].Function.Name != "list_missing_resource_config" || got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 0 || got.Budget.TotalTokens != 350 || got.Budget.ValidationFailures != 0 || got.Confidence != "medium" || got.Evidence[0].Outcome != EvidencePartial {
+		t.Fatalf("configuration query failed: %+v outcome=%s ok=%v calls=%+v", got, outcome, ok, tools.calls)
+	}
+	for _, want := range []string{"137 regular Pod containers", "Showing 38 of 137", "not unique controllers", "apps/api-37", "missing CPU request, memory limit"} {
+		if !strings.Contains(got.Answer, want) {
+			t.Errorf("missing %q in answer: %s", want, got.Answer)
+		}
+	}
+}
+
+func TestMissingResourceConfigRejectsInvalidOrIncompleteResults(t *testing.T) {
+	classification := QueryClassification{Intent: QueryIntentMissingResourceConfig, Recognized: true, Arguments: QueryArguments{Namespace: "apps"}}
+	const zero = `{"ok":true,"result":{"count_complete":true,"scanned_pods":1,"checked_containers":1,"matched_count":0,"returned_count":0,"truncated":false,"items":[]}}`
+	got := renderTypedQuery(classification, ToolResult{Name: "list_missing_resource_config", Content: zero})
+	if got.Budget.Outcome != "answered" || !strings.Contains(got.Answer, "Found 0 regular Pod containers") {
+		t.Fatalf("complete empty scan failed: %+v", got)
+	}
+	for _, content := range []string{
+		strings.Replace(zero, `"count_complete":true`, `"count_complete":false`, 1),
+		strings.Replace(zero, `"matched_count":0,`, "", 1),
+		strings.Replace(zero, `"matched_count":0`, `"matched_count":2`, 1),
+		`{"ok":true,"truncated":true,"result":{}}`,
+		`{"ok":true,"result":{"count_complete":true,"scanned_pods":1,"checked_containers":1,"matched_count":1,"returned_count":1,"truncated":false,"items":[{"namespace":"other","pod":"api","container":"main","missing_cpu_request":true,"missing_cpu_limit":false,"missing_memory_request":false,"missing_memory_limit":false}]}}`,
+	} {
+		got := renderTypedQuery(classification, ToolResult{Name: "list_missing_resource_config", Content: content})
+		if got.Budget.Outcome != "inconclusive" || strings.Contains(got.Answer, "Found 0") {
+			t.Fatalf("invalid/incomplete evidence treated as exact: %+v", got)
+		}
+	}
+	for _, args := range []QueryArguments{{Resource:"cpu"}, {WorkloadKind:"deployment"}, {Namespace:"all"}, {PodState:"running"}} {
+		c := QueryClassification{Intent: QueryIntentMissingResourceConfig, Recognized: true, Arguments: args}
+		if _, _, _, ok := prepareTypedQuery(Request{Source: SourceHTTPAsk}, c, true, 8192); ok {
+			t.Fatalf("unsupported filter widened: %+v", args)
+		}
 	}
 }
