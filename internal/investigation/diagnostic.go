@@ -284,7 +284,10 @@ type diagnosticContainer struct {
 		Reason string `json:"reason"`
 	} `json:"termination"`
 	LastTermination *struct {
-		Reason string `json:"reason"`
+		Reason     string `json:"reason"`
+		Message    string `json:"message"`
+		ExitCode   *int32 `json:"exitCode"`
+		FinishedAt string `json:"finishedAt"`
 	} `json:"lastTermination"`
 }
 
@@ -296,8 +299,30 @@ func diagnosticText(value string, limit int) string {
 	return string(runes)
 }
 
+func diagnosticTailText(value string, limit int) string {
+	runes := []rune(strings.TrimSpace(value))
+	if len(runes) > limit {
+		return "…" + string(runes[len(runes)-limit:])
+	}
+	return string(runes)
+}
+
 func renderDiagnosticFinding(generation *Generation, plan diagnosticPlan, missing []string) {
 	target := plan.Target
+	// A scoped primary GET returning NotFound is stronger than an empty
+	// retained event list. Never reinterpret authorization or other errors
+	// as resource absence.
+	for _, evidence := range generation.Evidence {
+		if (evidence.Source == "tool.describe_resource" || evidence.Source == "tool.describe_flux_resource") && evidence.Outcome == EvidenceUnavailable && evidence.ErrorClass == "not_found" && evidence.HTTPStatus == 404 {
+			generation.Answer = fmt.Sprintf("%s '%s/%s' was not found by the Kubernetes API (HTTP 404). No current failure diagnosis is possible for this target.", target.Kind, target.Namespace, target.Name)
+			generation.Confidence = "medium"
+			generation.Uncertainty = []string{"The resource may have been deleted, renamed, or specified incorrectly. Retained events do not establish its current existence."}
+			generation.RecommendedAction = "Verify the resource name, kind and namespace before retrying."
+			generation.Budget.Outcome = "inconclusive"
+			generation.Budget.StopReason = "diagnostic_target_not_found"
+			return
+		}
+	}
 	lines := []string{fmt.Sprintf("Diagnostic observations for %s '%s/%s' (%s).", target.Kind, target.Namespace, target.Name, strings.ReplaceAll(plan.Kind, "_", " "))}
 	confirmedReportedReason := false
 	observed := false
@@ -382,8 +407,19 @@ func renderDiagnosticFinding(generation *Generation, plan diagnosticPlan, missin
 				if container.Termination != nil && container.Termination.Reason != "" {
 					line += "; current termination reason " + diagnosticText(container.Termination.Reason, 100)
 				}
-				if container.LastTermination != nil && container.LastTermination.Reason != "" {
-					line += "; previous termination reason " + diagnosticText(container.LastTermination.Reason, 100)
+				if previous := container.LastTermination; previous != nil {
+					if previous.Reason != "" {
+						line += "; previous termination reason " + diagnosticText(previous.Reason, 100)
+					}
+					if previous.ExitCode != nil {
+						line += fmt.Sprintf("; previous exit code %d", *previous.ExitCode)
+					}
+					if previous.FinishedAt != "" {
+						line += "; previous termination finished at " + diagnosticText(previous.FinishedAt, 80)
+					}
+					if previous.Message != "" {
+						line += fmt.Sprintf("; reported previous termination message (bounded tail): %q", diagnosticTailText(previous.Message, 600))
+					}
 				}
 				if evidence.Outcome == EvidenceSuccess && plan.Kind == "oom_killed" &&
 					((container.Termination != nil && container.Termination.Reason == "OOMKilled") || (container.LastTermination != nil && container.LastTermination.Reason == "OOMKilled")) {

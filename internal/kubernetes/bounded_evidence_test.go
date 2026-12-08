@@ -108,3 +108,43 @@ func TestEmptyLogAndPriorEventTruncation(t *testing.T) {
 		t.Fatalf("unbounded log read accepted: %v", err)
 	}
 }
+
+func TestLogTailRetainsFinalTerminationMessage(t *testing.T) {
+	const fatal = "Leader election lost, shutting down."
+	raw := strings.Repeat("startup message\n", 5000) + fatal
+	tail, clipped, err := readLogTail(strings.NewReader(raw), maxEvidenceBytes)
+	if err != nil || !clipped || len(tail) > maxEvidenceBytes || !strings.HasSuffix(tail, fatal) {
+		t.Fatalf("source log tail lost termination message: clipped=%v err=%v", clipped, err)
+	}
+	args := logArgs{Namespace: "apps", Name: "operator", Container: "app", TailLines: 100, MaxBytes: 512}
+	content, err := encodeLogSample(args, true, tail, clipped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output struct {
+		Result podLogSample `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(content), &output); err != nil {
+		t.Fatal(err)
+	}
+	if len(content) > args.MaxBytes || !output.Result.Truncated || !strings.HasSuffix(output.Result.Text, fatal) {
+		t.Fatalf("serialized log tail lost terminal event: %s", content)
+	}
+}
+
+func TestLogTailBufferMultipleWrites(t *testing.T) {
+	b := &logTailBuffer{limit: 5}
+	for _, chunk := range []string{"ab", "cd", "efg", "hijklm", "n"} {
+		n, err := b.Write([]byte(chunk))
+		if err != nil || n != len(chunk) || len(b.data) > 5 {
+			t.Fatalf("invalid write n=%d err=%v buffer=%q", n, err, b.data)
+		}
+	}
+	if string(b.data) != "jklmn" || !b.clipped {
+		t.Fatalf("expected bounded suffix, got %q clipped=%v", b.data, b.clipped)
+	}
+	text, clipped, err := readLogTail(strings.NewReader("abc"), 3)
+	if err != nil || clipped || text != "abc" {
+		t.Fatalf("exact-limit read incorrectly truncated: %q %v %v", text, clipped, err)
+	}
+}
