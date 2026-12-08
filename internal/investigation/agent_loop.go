@@ -146,6 +146,8 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 	requiredEvidenceTool := ""
 	reviewerExhaustedTools := false
 	synthesisLocked := false
+	repairValidation := ""
+	repairUsed := false
 	var synthesisEvidence []Evidence
 	var synthesisTools []string
 
@@ -246,7 +248,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			toolChoice = "none"
 			outputLimit = 4096
 			if !advisory {
-				messages = append(messages, AgentMessage{Role: "user", Content: "Tool execution is finished. Return the required complete structured finding now using only collected evidence. Cite only successful tools or trigger evidence, state capability gaps and uncertainty explicitly, and do not request more tools."})
+				messages = append(messages, AgentMessage{Role: "user", Content: "Tool execution is finished. Return the required complete structured finding now using only collected evidence. Do not generate evidence provenance; state capability gaps and uncertainty explicitly, and do not request more tools."})
 			}
 		}
 		request := AgentRequest{Messages: messages, Tools: tools, ToolChoice: toolChoice, ResponseFormat: findingResponseFormat(advisory)}
@@ -255,7 +257,22 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			request.ResponseFormat = nil
 		}
 		inputEstimate := estimateRequestTokens(request)
-		if toolsAvailable && remainingTokens <= inputEstimate+synthesisTokenReserve {
+		if repairValidation != "" {
+			// One concise final-answer repair, without the rejected transcript
+			// or tool schemas. A repair cannot trigger additional collection.
+			request, synthesisEvidence, synthesisTools = compactSynthesisRequest(req, decision, trigger, evidence, remainingTokens)
+			if len(synthesisTools) == 0 {
+				return stop("token_limit"), nil
+			}
+			request.Messages = append(request.Messages, AgentMessage{Role: "user", Content: "Previous finding failed validation: " + repairValidation + ". Return a concise grounded answer from the supplied observations only."})
+			synthesisLocked, repairUsed = true, true
+			repairValidation = ""
+			toolsAvailable = false
+			outputLimit = 2048
+			budget.SynthesisCompactions++
+			messages = request.Messages
+			inputEstimate = estimateRequestTokens(request)
+		} else if toolsAvailable && remainingTokens <= inputEstimate+synthesisTokenReserve {
 			// Stop gathering evidence while enough budget remains for a final finding.
 			if needsEvidence || mustCollect {
 				return stop("token_limit_evidence_required"), nil
@@ -320,7 +337,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		}
 		if finishReasonTruncated(response.FinishReason) {
 			budget.OutputTruncations++
-			if mustCollect {
+			if mustCollect || repairUsed {
 				return stop("model_output_limit"), nil
 			}
 			if round == limits.MaxRounds {
@@ -349,9 +366,10 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			}
 			answer, parseErr := parseFinding(response.Message.Content, advisory)
 			if parseErr == nil && !advisory {
-				// Never silently trim an unsupported citation: that could leave
-				// the corresponding unsupported claim intact.
-				parseErr = validateEvidenceReferences(answer.EvidenceUsed, visibleTools, trigger.Source)
+				// Provenance records the observations supplied to the model,
+				// not a claim-by-claim citation chosen by the model. Discard
+				// legacy metadata from providers that still emit the old field.
+				answer.EvidenceUsed = append([]string(nil), visibleTools...)
 			}
 			if parseErr == nil {
 				parseErr = validateGroundedResourceReferences(answer.Answer, answer.RecommendedAction, visibleEvidence, req.Target)
@@ -363,13 +381,31 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			if parseErr == nil {
 				parseErr = validateCandidateQuality(answer, visibleTools, requireExecutedEvidence && len(attemptedTools) == 0)
 			}
-			if parseErr == nil && len(visibleTools) == 0 && len(attemptedTools) > 0 {
+			if parseErr == nil && !advisory && len(visibleTools) == 0 {
 				parseErr = validateCapabilityGapFinding(answer)
+			}
+			if parseErr == nil && !advisory {
+				for _, item := range visibleEvidence {
+					if item.Outcome == EvidencePartial && usableAgentEvidence(item.Outcome, item.Summary) {
+						if answer.Confidence == "high" {
+							answer.Confidence = "medium"
+						}
+						answer.Uncertainty = append(answer.Uncertainty[:min(len(answer.Uncertainty), 11)], "Some observations are partial. Conclusions cover only retained rows and independently complete counts, not unobserved resources.")
+						break
+					}
+				}
 			}
 			if parseErr != nil {
 				budget.ValidationFailures++
 				budget.LastValidationError = boundedDiagnosticText(parseErr.Error(), 256)
 				lastRejectedCandidate, lastRejectedToolCount = candidateText, budget.ToolCallsUsed
+				if repairUsed {
+					return stop("no_progress"), nil
+				}
+				if !advisory && reviewStep == nil && !decision.ReviewRequired && len(visibleTools) > 0 && round < limits.MaxRounds {
+					repairValidation = budget.LastValidationError
+					continue
+				}
 				instruction := "Return only a complete grounded structured finding or request approved tools."
 				if requireExecutedEvidence && len(attemptedTools) == 0 && toolsAvailable && !collectionRetry {
 					collectionRetry = true
@@ -595,12 +631,14 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 					evidenceBytes += usedBytes
 					evidence = append(evidence, Evidence{Source: "tool." + result.Name, Summary: evidenceContent, Outcome: result.Outcome, FailureStage: result.FailureStage, ErrorClass: result.ErrorClass, HTTPStatus: result.HTTPStatus})
 				}
-				if result.Outcome == EvidenceSuccess && result.Error == "" && usedBytes > 0 && evidenceContent == result.Content {
+				if result.Error == "" && usedBytes > 0 && evidenceContent == result.Content && usableAgentEvidence(result.Outcome, evidenceContent) {
 					if !seenTools[result.Name] {
 						seenTools[result.Name] = true
 						toolsUsed = append(toolsUsed, result.Name)
 					}
-					if !needsEvidence || requiredEvidenceTool == "" || result.Name == requiredEvidenceTool {
+					// Partial observations are useful, but cannot satisfy an
+					// explicit reviewer demand for additional complete evidence.
+					if result.Outcome == EvidenceSuccess && (!needsEvidence || requiredEvidenceTool == "" || result.Name == requiredEvidenceTool) {
 						needsEvidence = false
 						requiredEvidenceTool = ""
 						reviewerExhaustedTools = false

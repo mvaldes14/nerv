@@ -246,7 +246,25 @@ func TestAdvisoryMetadataIsServerOwned(t *testing.T) {
 	}
 	format := finalResponseFormat()["json_schema"].(map[string]any)["schema"].(map[string]any)
 	properties := format["properties"].(map[string]any)
-	if len(properties) != 5 || properties["confidence"] == nil || properties["evidence_used"] == nil {
-		t.Fatalf("live finding schema weakened: %+v", properties)
+	if len(properties) != 4 || properties["confidence"] == nil || properties["evidence_used"] != nil {
+		t.Fatalf("live finding schema must use server-owned provenance: %+v", properties)
+	}
+}
+
+func TestUsablePartialEvidenceRejectsFailedOrMissingPayloads(t *testing.T) {
+	for _, content := range []string{
+		`{"ok":false,"result":{"matched_count":137}}`,
+		`{"ok":true,"truncated":true,"result":{"matched_count":137}}`,
+		`{"ok":true,"result":null}`,
+		`{"ok":true}`,
+		`{"ok":true,"preview":"sample"}`,
+		`not JSON`,
+	} {
+		if usableAgentEvidence(EvidencePartial, content) {
+			t.Fatalf("invalid partial evidence accepted: %s",content)
+		}
+	}
+	if !usableAgentEvidence(EvidencePartial,`{"ok":true,"result":{"matched_count":137,"returned_count":38,"truncated":true}}`) {
+		t.Fatal("valid bounded structured result rejected")
 	}
 }
