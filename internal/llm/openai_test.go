@@ -89,6 +89,31 @@ func TestOpenAICompatibleGenerate(t *testing.T) {
 			t.Errorf("attribute %s = %#v, want %#v", key, got, want)
 		}
 	}
+	if _, exists := attrs["gen_ai.request.temperature"]; exists {
+		t.Errorf("chat span reports an omitted temperature: %#v", attrs["gen_ai.request.temperature"])
+	}
+}
+
+func TestOpenAICompatibleOmitsTemperatureFromSerializedRequest(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		if _, exists := request["temperature"]; exists {
+			t.Errorf("serialized request contains temperature: %s", request["temperature"])
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"no-temperature","model":"primary","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{}}`))
+	}))
+	defer server.Close()
+
+	client := NewOpenAICompatible(server.URL, "", "agentgateway", "primary", time.Second)
+	if _, err := client.Complete(context.Background(), investigation.AgentRequest{
+		Messages: []investigation.AgentMessage{{Role: "user", Content: "test"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestOpenAICompatibleCompleteSupportsToolsAndStructuredResponse(t *testing.T) {
