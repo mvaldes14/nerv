@@ -39,7 +39,7 @@ func compactSynthesisRequest(req Request, decision Decision, trigger Evidence, e
 		},
 		ToolChoice: "none", ResponseFormat: finalResponseFormat(),
 	}
-	finalInstruction := "Tool execution is finished due to token budget. Return a complete structured finding about the supplied observations, explicitly qualifying missing evidence."
+	finalInstruction := "Tool execution is finished within the available token budget. Return a complete structured finding about the supplied observations, explicitly qualifying missing evidence."
 	var included []Evidence
 	var tools []string
 	seen := map[string]bool{}

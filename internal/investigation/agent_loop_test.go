@@ -52,6 +52,43 @@ func completedTool(result ToolResult) <-chan dbos.StepOutcome[ToolResult] {
 	return ch
 }
 
+func TestAgentLoopSeparatesNativeCollectionFromStructuredSynthesis(t *testing.T) {
+	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
+	state := testAgentState(defaultTestBudget())
+	state.Definitions = append(state.Definitions, ToolDefinition{Type: "function", Function: ToolFunction{Name: "get_cluster_health", Parameters: map[string]any{"type": "object", "additionalProperties": false}}})
+	var requests []AgentRequest
+	model := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
+		requests = append(requests, request)
+		if round <= 2 {
+			if request.ResponseFormat != nil || len(request.Tools) == 0 || request.ToolChoice == "none" {
+				t.Fatalf("collection request mixed synthesis schema or disabled tools: %+v", request)
+			}
+			name := []string{"list_workloads", "get_cluster_health"}[round-1]
+			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: name, Type: "function", Function: ToolCallFunction{Name: name, Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		}
+		if round == 3 {
+			if request.ResponseFormat != nil || len(request.Tools) == 0 {
+				t.Fatalf("continuing collection request has wrong contract: %+v", request)
+			}
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"untrusted premature answer"}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		}
+		if len(request.Tools) != 0 || request.ToolChoice != "none" || request.ResponseFormat == nil {
+			t.Fatalf("synthesis request has wrong contract: %+v", request)
+		}
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Observed workloads and cluster health.","confidence":"medium","uncertainty":["The observation is limited to collected results."],"recommended_action":"Review collected details.","evidence_used":[]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+	}
+	tool := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"items":[]}}`}), nil
+	}
+	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, state, model, tool)
+	if err != nil || got.Budget.Outcome != "answered" || len(requests) != 4 || got.Budget.ToolCallsUsed != 2 {
+		t.Fatalf("separated collection and synthesis failed: generation=%+v requests=%d err=%v", got, len(requests), err)
+	}
+	if strings.Contains(got.Answer, "untrusted premature") {
+		t.Fatalf("collection content became final finding: %q", got.Answer)
+	}
+}
+
 func TestAgentLoopRecordsUnavailableExecutorAsAttempted(t *testing.T) {
 	service := &Service{agentProvider: "test", agentModel: "model"}
 	modelStep := func(_ context.Context, round int, _ time.Duration, _ AgentRequest) (AgentResponse, error) {
@@ -80,7 +117,7 @@ func TestAgentLoopDiscoversWorkloadAndReturnsStructuredFinding(t *testing.T) {
 	round := 0
 	modelStep := func(_ context.Context, _ int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
 		round++
-		if request.MaxOutputTokens <= 0 || len(request.Tools) != 1 {
+		if request.MaxOutputTokens <= 0 {
 			t.Fatalf("missing bounded model request: %#v", request)
 		}
 		if round == 1 {
@@ -102,9 +139,12 @@ func TestAgentLoopDiscoversWorkloadAndReturnsStructuredFinding(t *testing.T) {
 				Provider: "test", Model: "model", Attempts: 1, Usage: TokenUsage{InputTokens: 100, OutputTokens: 20, TotalTokens: 120},
 			}, nil
 		}
+		if len(request.Tools) != 0 || request.ResponseFormat == nil || request.ToolChoice != "none" {
+			t.Fatalf("expected synthesis request without tools: %#v", request)
+		}
 		last := request.Messages[len(request.Messages)-1]
-		if last.Role != "tool" || !strings.Contains(last.Content, "vault-0") {
-			t.Fatalf("tool evidence not returned to model: %#v", last)
+		if last.Role != "user" || !strings.Contains(last.Content, "supplied observations") {
+			t.Fatalf("synthesis instruction missing: %#v", last)
 		}
 		return AgentResponse{
 			Message:  AgentMessage{Role: "assistant", Content: `{"answer":"Vault is running.","confidence":"high","uncertainty":[],"recommended_action":"Continue monitoring.","evidence_used":["list_workloads"]}`},
@@ -127,7 +167,7 @@ func TestAgentLoopDiscoversWorkloadAndReturnsStructuredFinding(t *testing.T) {
 	if generation.Answer != "Vault is running." || generation.Confidence != "high" || toolCalls != 1 {
 		t.Fatalf("unexpected generation: %#v toolCalls=%d", generation, toolCalls)
 	}
-	if generation.Budget.RoundsUsed != 2 || generation.Budget.ToolCallsUsed != 1 || generation.Budget.TotalTokens != 300 {
+	if generation.Budget.RoundsUsed != 3 || generation.Budget.ToolCallsUsed != 1 || generation.Budget.TotalTokens != 320 {
 		t.Fatalf("unexpected budget: %#v", generation.Budget)
 	}
 	if len(generation.Evidence) != 1 || generation.ToolsUsed[0] != "list_workloads" {
@@ -166,8 +206,14 @@ func TestAgentLoopRejectsDuplicateCallsWithoutReexecution(t *testing.T) {
 			function := ToolCallFunction{Name: "list_workloads", Arguments: `{}`}
 			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "one", Type: "function", Function: function}, {ID: "two", Type: "function", Function: function}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		}
-		if !strings.Contains(request.Messages[len(request.Messages)-1].Content, "duplicate tool call rejected") {
-			t.Fatalf("duplicate rejection missing from conversation: %#v", request.Messages)
+		if round == 2 {
+			if !strings.Contains(request.Messages[len(request.Messages)-1].Content, "duplicate tool call rejected") {
+				t.Fatalf("duplicate rejection missing from conversation: %#v", request.Messages)
+			}
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `not a final finding`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		}
+		if len(request.Tools) != 0 || request.ResponseFormat == nil {
+			t.Fatalf("expected structured synthesis request: %#v", request)
 		}
 		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"done","confidence":"medium","uncertainty":[],"recommended_action":"none","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 	}
@@ -817,8 +863,8 @@ func TestAgentFallbackRecoversMissingEvidenceWithCollectionOnlyRetry(t *testing.
 			}
 			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "restart-discovery", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{"kind":"pod","pod_status":"restarting","min_restarts":2,"restart_window_seconds":600,"include_items":true}`}}}}, FinishReason: "tool_calls", Usage: TokenUsage{TotalTokens: 100}}, nil
 		case 3:
-			if request.ToolChoice != "auto" || request.ResponseFormat == nil {
-				t.Fatalf("normal synthesis not restored after collection: %+v", request)
+			if request.ToolChoice != "none" || request.ResponseFormat == nil || len(request.Tools) != 0 {
+				t.Fatalf("collection recovery must lock next round to final synthesis: %+v", request)
 			}
 			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Observed Pod 'apps/api-0' has repeated restarts and a reported CrashLoopBackOff. The last termination was OOMKilled; memory pressure is a possible cause, but further investigation is needed.","confidence":"medium","uncertainty":["Root cause not independently verified."],"recommended_action":"Review memory limits and previous logs.","evidence_used":["list_workloads"]}`}, FinishReason: "stop", Usage: TokenUsage{TotalTokens: 100}}, nil
 		default:
@@ -855,6 +901,9 @@ func TestAgentLoopUsesStructuredPartialEvidenceWithoutModelCitations(t *testing.
 				}
 				if round != 2 {
 					t.Fatalf("unexpected synthesis retry: %d", round)
+				}
+				if request.ResponseFormat == nil {
+					t.Fatal("synthesis response format is nil")
 				}
 				schema := request.ResponseFormat.(map[string]any)["json_schema"].(map[string]any)["schema"].(map[string]any)
 				if schema["properties"].(map[string]any)["evidence_used"] != nil {
