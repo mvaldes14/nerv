@@ -58,6 +58,7 @@ type TokenUsage struct {
 
 type AgentModelFailure struct {
 	Category              string `json:"category"`
+	ProviderErrorType     string `json:"provider_error_type,omitempty"`
 	HTTPStatus            int    `json:"http_status,omitempty"`
 	RequestID             string `json:"request_id,omitempty"`
 	Phase                 string `json:"phase"`

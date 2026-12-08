@@ -249,6 +249,41 @@ func TestOpenAICompatibleFailureIsSanitizedAndClassified(t *testing.T) {
 	}
 }
 
+func TestOpenAICompatibleRecognizesProviderValidationTypes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"unsupported parameter code", `{"error":{"message":"private details","type":"invalid_request_error","code":"unsupported_parameter"}}`, "unsupported_parameter"},
+		{"invalid schema type", `{"error":{"message":"private details","type":"invalid_schema"}}`, "invalid_schema"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("x-request-id", "req-safe-123")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			client := NewOpenAICompatible(server.URL, "", "agentgateway", "primary", time.Second)
+			_, err := client.Complete(context.Background(), investigation.AgentRequest{})
+			var diagnostic interface {
+				ModelFailure() *investigation.AgentModelFailure
+			}
+			if !errors.As(err, &diagnostic) {
+				t.Fatalf("error does not expose safe diagnostic: %v", err)
+			}
+			failure := diagnostic.ModelFailure()
+			if failure.Category != "provider_validation" || failure.ProviderErrorType != tc.want || failure.HTTPStatus != http.StatusBadRequest || failure.RequestID != "req-safe-123" {
+				t.Fatalf("unexpected provider failure: %#v", failure)
+			}
+			if strings.Contains(err.Error(), "private details") {
+				t.Fatalf("error leaked provider response message: %v", err)
+			}
+		})
+	}
+}
+
 func TestOpenAICompatibleGenerateRecordsHTTPError(t *testing.T) {
 	recorder := tracetest.NewSpanRecorder()
 	tracerProvider := sdktrace.NewTracerProvider()

@@ -67,6 +67,8 @@ type chatResponse struct {
 	} `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    string `json:"code"`
 	} `json:"error,omitempty"`
 }
 
@@ -90,6 +92,26 @@ func providerRequestID(resp *http.Response) string {
 		}
 	}
 	return ""
+}
+
+func safeProviderErrorType(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "invalid_schema", "unsupported_parameter":
+		return strings.ToLower(strings.TrimSpace(value))
+	default:
+		return ""
+	}
+}
+
+func providerErrorType(body []byte) string {
+	var result chatResponse
+	if err := json.Unmarshal(body, &result); err != nil || result.Error == nil {
+		return ""
+	}
+	if value := safeProviderErrorType(result.Error.Code); value != "" {
+		return value
+	}
+	return safeProviderErrorType(result.Error.Type)
 }
 
 func (p *OpenAICompatible) Complete(ctx context.Context, request investigation.AgentRequest) (investigation.AgentResponse, error) {
@@ -184,7 +206,8 @@ func (p *OpenAICompatible) completeModel(ctx context.Context, request investigat
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		requestFailure.ProviderErrorType = providerErrorType(body)
 		category := "provider_error"
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests:
@@ -204,7 +227,15 @@ func (p *OpenAICompatible) completeModel(ctx context.Context, request investigat
 		return fail(fmt.Errorf("decode Agentgateway response: %w", err), "malformed_response", resp.StatusCode, providerRequestID(resp), false)
 	}
 	if result.Error != nil {
-		return fail(fmt.Errorf("Agentgateway returned provider error"), "provider_error", resp.StatusCode, providerRequestID(resp), true)
+		requestFailure.ProviderErrorType = safeProviderErrorType(result.Error.Code)
+		if requestFailure.ProviderErrorType == "" {
+			requestFailure.ProviderErrorType = safeProviderErrorType(result.Error.Type)
+		}
+		category := "provider_error"
+		if requestFailure.ProviderErrorType != "" {
+			category = "provider_validation"
+		}
+		return fail(fmt.Errorf("Agentgateway returned provider error"), category, resp.StatusCode, providerRequestID(resp), category == "provider_error")
 	}
 	if len(result.Choices) == 0 {
 		return fail(fmt.Errorf("Agentgateway returned no completion"), "malformed_response", resp.StatusCode, providerRequestID(resp), false)
