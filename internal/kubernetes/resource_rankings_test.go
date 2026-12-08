@@ -52,13 +52,73 @@ func TestResourceRankingRanksBeforeLimit(t *testing.T) {
 	}
 }
 
+func TestMemoryLimitRiskRanksContainersBeforeWorkloadBounds(t *testing.T) {
+	controller := true
+	pods := []runtime.Object{}
+	metrics := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{podMetricsGVR: "PodMetricsList"})
+	for _, item := range []struct {
+		pod, workload, usage, limit string
+	}{
+		{"a-pod", "alpha", "20Mi", "100Mi"},
+		{"z-pod", "zeta", "90Mi", "100Mi"},
+		{"tie-pod", "tie", "90Mi", "100Mi"},
+		{"missing-limit", "omega", "10Mi", ""},
+		{"unmeasured", "unmeasured", "", "100Mi"},
+	} {
+		container := corev1.Container{Name: "app"}
+		if item.limit != "" {
+			container.Resources.Limits = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse(item.limit)}
+		}
+		pods = append(pods, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: item.pod, Namespace: "apps", OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: item.workload, Controller: &controller}}},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{container}},
+		})
+		if item.usage == "" {
+			continue
+		}
+		metric := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "metrics.k8s.io/v1beta1", "kind": "PodMetrics", "metadata": map[string]any{"name": item.pod, "namespace": "apps"},
+			"containers": []any{map[string]any{"name": "app", "usage": map[string]any{"cpu": "1m", "memory": item.usage}}},
+		}}
+		if err := metrics.Tracker().Create(podMetricsGVR, metric, "apps"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	client := NewWithClients(fake.NewClientset(pods...), metrics)
+	got, err := client.getResourceUtilization(context.Background(), utilizationArgs{Namespace: "apps", Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	risk := got.MemoryLimitRisk
+	if risk.Complete || risk.EligibleContainers != 5 || risk.MeasuredContainers != 4 || risk.RankedContainers != 3 || risk.MissingLimitCount != 1 || risk.UnmeasuredCount != 1 || len(risk.Items) != 1 {
+		t.Fatalf("incorrect risk coverage: %+v", risk)
+	}
+	first := risk.Items[0]
+	if first.Pod != "tie-pod" || first.Workload != "tie" || first.Container != "app" || first.Usage != 90*1024*1024 || first.Limit != 100*1024*1024 || first.UtilizationPct != 90 {
+		t.Fatalf("high-risk identity or ratio lost: %+v", first)
+	}
+	encoded, err := encodeResourceUtilizationOutput(got, 8192)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output struct {
+		Result resourceUtilizationResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(encoded), &output); err != nil {
+		t.Fatal(err)
+	}
+	if len(output.Result.Workloads) != 1 || output.Result.Workloads[0].Name != "alpha" || len(output.Result.MemoryLimitRisk.Items) != 1 || output.Result.MemoryLimitRisk.Items[0].Pod != "tie-pod" {
+		t.Fatalf("bounded workload output dropped independent risk ranking: %s", encoded)
+	}
+}
+
 func TestMissingResourceConfigDoesNotNeedMetricsAndDistinguishesZero(t *testing.T) {
 	zero := resource.MustParse("0")
 	client := NewWithClient(fake.NewClientset(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "apps"},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Resources: corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{corev1.ResourceCPU: zero},
-			Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Mi")},
+			Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Mi")},
 		}}}},
 	}))
 	result := client.Execute(context.Background(), investigation.ToolCall{ID: "config", Function: investigation.ToolCallFunction{Name: "list_missing_resource_config", Arguments: `{"namespace":"apps","label_selector":"","name_contains":"api","limit":10}`}})
@@ -84,7 +144,6 @@ func TestMissingResourceConfigDoesNotNeedMetricsAndDistinguishesZero(t *testing.
 		t.Fatalf("zero configuration conflated with absence: %+v", usage)
 	}
 }
-
 
 func TestRankingRejectsConflictingDuplicateSamplesAndNegativeUsage(t *testing.T) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "apps"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "duplicate"}, {Name: "negative"}, {Name: "valid"}}}}

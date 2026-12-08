@@ -45,7 +45,7 @@ func (c *Client) Definitions() []investigation.ToolDefinition {
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_cluster_health", Description: "Summarize current cluster-wide Kubernetes API state with independent coverage outcomes for nodes, Pods, Deployments, StatefulSets, DaemonSets, and Warning events. Includes complete counts plus bounded named unhealthy details, separates completed and terminating Pods, and preserves successful sections when another section is forbidden or unavailable. Check each section's coverage.complete before treating its counts as complete. Does not provide live CPU, memory, control-plane health, or capacity metrics.", Strict: true, Parameters: objectSchema(map[string]any{
 			"warning_limit": map[string]any{"type": "integer", "minimum": 0, "maximum": 50}, "max_bytes": maxBytesField,
 		}, "warning_limit", "max_bytes")}},
-		{Type: "function", Function: investigation.ToolFunction{Name: "get_resource_utilization", Description: "Read current Pod CPU and memory usage from the optional Kubernetes Metrics API, join it with Pod requests and limits, aggregate by owning workload, and report individual Pod leaders separately for CPU and memory. Pod leaders are computed before workload output limits; check pod_leaders.complete before claiming a global maximum. Empty namespace searches all namespaces; name_contains matches Pod, workload, and label values. Use for potential overprovisioning, underprovisioning, and current resource bottleneck questions. Results are a point-in-time sample, not historical capacity analysis. If metrics.k8s.io is unavailable, report that capability gap.", Strict: true, Parameters: objectSchema(map[string]any{
+		{Type: "function", Function: investigation.ToolFunction{Name: "get_resource_utilization", Description: "Read current Pod CPU and memory usage from the optional Kubernetes Metrics API, join it with Pod requests and limits, aggregate by owning workload, and report individual Pod leaders separately for CPU and memory. Also rank up to five measured containers by current memory usage divided by positive configured memory limit, before workload output limits; check memory_limit_risk.complete and its coverage counts before claiming global absence or safety. This is observed utilization, not a forecast. Empty namespace searches all namespaces; name_contains matches Pod, workload, and label values. Use for potential overprovisioning, underprovisioning, and current resource bottleneck questions. Results are a point-in-time sample, not historical capacity analysis. If metrics.k8s.io is unavailable, report that capability gap.", Strict: true, Parameters: objectSchema(map[string]any{
 			"namespace": stringField(253), "label_selector": stringField(1024), "name_contains": stringField(253), "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": utilizationMaxBytesField,
 		}, "namespace", "label_selector", "name_contains", "limit", "max_bytes")}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "rank_resource_usage", Description: "Rank current observed Pod or owning-workload CPU or memory usage, highest first. Empty namespace searches all namespaces. Check complete and scan_complete before claiming a global maximum. Point-in-time samples, not historical capacity trends.", Strict: true, Parameters: objectSchema(map[string]any{
@@ -727,29 +727,35 @@ func encodeWorkloadOutput(value workloadListResult, maxBytes int) (string, error
 
 func encodeResourceUtilizationOutput(value resourceUtilizationResult, maxBytes int) (string, error) {
 	allWorkloads := value.Workloads
-	low, high := 0, len(allWorkloads)
-	var best []byte
-	for low <= high {
-		middle := low + (high-low)/2
-		candidate := value
-		candidate.Workloads = allWorkloads[:middle]
-		candidate.ReturnedCount = middle
-		candidate.Truncated = value.Truncated || middle < len(allWorkloads)
-		data, err := json.Marshal(map[string]any{"ok": true, "result": candidate})
-		if err != nil {
-			return "", err
+	allRisks := value.MemoryLimitRisk.Items
+	for riskCount := len(allRisks); riskCount >= 0; riskCount-- {
+		low, high := 0, len(allWorkloads)
+		var best []byte
+		for low <= high {
+			middle := low + (high-low)/2
+			candidate := value
+			candidate.Workloads = allWorkloads[:middle]
+			candidate.ReturnedCount = middle
+			candidate.Truncated = value.Truncated || middle < len(allWorkloads)
+			candidate.MemoryLimitRisk.Items = allRisks[:riskCount]
+			candidate.MemoryLimitRisk.ReturnedCount = riskCount
+			candidate.MemoryLimitRisk.Truncated = value.MemoryLimitRisk.Truncated || riskCount < len(allRisks)
+			data, err := json.Marshal(map[string]any{"ok": true, "result": candidate})
+			if err != nil {
+				return "", err
+			}
+			if len(data) <= maxBytes {
+				best = data
+				low = middle + 1
+			} else {
+				high = middle - 1
+			}
 		}
-		if len(data) <= maxBytes {
-			best = data
-			low = middle + 1
-		} else {
-			high = middle - 1
+		if len(best) > 0 {
+			return string(best), nil
 		}
 	}
-	if len(best) == 0 {
-		return "", fmt.Errorf("max_bytes too small for resource utilization metadata")
-	}
-	return string(best), nil
+	return "", fmt.Errorf("max_bytes too small for resource utilization metadata")
 }
 
 // Bound detail rows without replacing the structured warning metadata with a preview.
