@@ -1,7 +1,6 @@
 package kubernetes
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -155,17 +154,44 @@ func (c *Client) getPodLogSample(ctx context.Context, namespace, name, container
 		return "", false, err
 	}
 	defer stream.Close()
-	var buf bytes.Buffer
-	if _, err := io.CopyN(&buf, stream, maxEvidenceBytes+1); err != nil && err != io.EOF {
+	return readLogTail(stream, maxEvidenceBytes)
+}
+
+// Keep the latest bytes of the requested finite, non-follow log sample.
+// The Kubernetes request context bounds the read duration. Storage stays
+// bounded even if individual lines exceed the byte budget.
+func readLogTail(reader io.Reader, limit int) (string, bool, error) {
+	if limit <= 0 {
+		return "", false, fmt.Errorf("log byte limit must be positive")
+	}
+	tail := &logTailBuffer{limit: limit}
+	if _, err := io.Copy(tail, reader); err != nil {
 		return "", false, err
 	}
-	clipped := buf.Len() > maxEvidenceBytes
-	data := buf.Bytes()
-	if clipped {
-		data = data[:maxEvidenceBytes]
+	text := strings.ToValidUTF8(string(tail.data), "�")
+	return text, tail.clipped || text != string(tail.data), nil
+}
+
+type logTailBuffer struct {
+	data    []byte
+	limit   int
+	clipped bool
+}
+
+func (b *logTailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if n >= b.limit {
+		b.clipped = b.clipped || len(b.data) > 0 || n > b.limit
+		b.data = append(b.data[:0], p[n-b.limit:]...)
+		return n, nil
 	}
-	text := strings.ToValidUTF8(string(data), "�")
-	return text, clipped || text != string(data), nil
+	if drop := len(b.data) + n - b.limit; drop > 0 {
+		b.clipped = true
+		copy(b.data, b.data[drop:])
+		b.data = b.data[:len(b.data)-drop]
+	}
+	b.data = append(b.data, p...)
+	return n, nil
 }
 
 func (c *Client) DescribeResource(ctx context.Context, namespace, kind, name string) (string, error) {

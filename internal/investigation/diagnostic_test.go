@@ -148,3 +148,39 @@ func TestFluxDiagnosticRequiresCurrentGeneration(t *testing.T) {
 		}
 	}
 }
+
+func TestDiagnosticSurfacesPreviousTerminationEvidence(t *testing.T) {
+	generation := Generation{Confidence: "low", Budget: BudgetMetadata{Outcome: "inconclusive"}, Evidence: []Evidence{
+		{Source: "tool.describe_resource", Outcome: EvidenceSuccess, Summary: `{"ok":true,"result":{"namespace":"apps","name":"operator","phase":"Running","containers":[{"name":"app","state":"running","restartCount":18,"lastTermination":{"reason":"Error","exitCode":255,"finishedAt":"2026-12-08T13:33:01Z","message":"` + strings.Repeat("startup ", 100) + `Failed to renew lease; context deadline exceeded. Leader election lost, shutting down."}}]}}`},
+	}}
+	renderDiagnosticFinding(&generation, diagnosticPlan{Kind: "crash_loop", Target: Target{Kind: "Pod", Namespace: "apps", Name: "operator", Container: "app"}}, nil)
+	for _, want := range []string{"previous exit code 255", "Leader election lost, shutting down.", "context deadline exceeded", "root cause has not been established"} {
+		if !strings.Contains(generation.Answer, want) {
+			t.Fatalf("missing %q: %s", want, generation.Answer)
+		}
+	}
+	if generation.Budget.Outcome != "inconclusive" {
+		t.Fatal("termination message alone was treated as proof of underlying root cause")
+	}
+}
+
+func TestDiagnosticExplicitNotFoundOnlyForPrimaryGet(t *testing.T) {
+	for _, tc := range []struct {
+		source, class string
+		status int
+		want bool
+	}{
+		{"tool.describe_resource", "not_found", 404, true},
+		{"tool.describe_resource", "forbidden", 403, false},
+		{"tool.list_events", "not_found", 404, false},
+		{"tool.describe_resource", "unavailable", 503, false},
+	} {
+		generation := Generation{Confidence: "low", Budget: BudgetMetadata{Outcome: "inconclusive"}, Evidence: []Evidence{
+			{Source: tc.source, Outcome: EvidenceUnavailable, ErrorClass: tc.class, HTTPStatus: tc.status, Summary: `{"ok":false}`},
+		}}
+		renderDiagnosticFinding(&generation, diagnosticPlan{Kind: "deployment_rollout", Target: Target{Kind: "Deployment", Namespace: "apps", Name: "missing"}}, []string{"primary unavailable"})
+		if (generation.Budget.StopReason == "diagnostic_target_not_found") != tc.want || strings.Contains(generation.Answer, "was not found") != tc.want || generation.Budget.Outcome != "inconclusive" {
+			t.Fatalf("incorrect not-found diagnosis: %+v", generation)
+		}
+	}
+}

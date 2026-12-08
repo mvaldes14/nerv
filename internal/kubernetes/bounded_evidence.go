@@ -128,7 +128,7 @@ func encodeLogSample(args logArgs, previous bool, text string, sourceClipped boo
 	return encodeBoundedDetailRows(args.MaxBytes, len(runes), func(n int) any {
 		return podLogSample{
 			Namespace: args.Namespace, Name: args.Name, Container: args.Container,
-			Previous: previous, TailLines: args.TailLines, Text: string(runes[:n]),
+			Previous: previous, TailLines: args.TailLines, Text: string(runes[len(runes)-n:]),
 			Truncated: sourceClipped || normalized != text || n < len(runes),
 		}
 	})
