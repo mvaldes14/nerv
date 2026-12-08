@@ -141,12 +141,11 @@ func (s *OperationSpan) End(err error, errorType string) {
 	s.span.End()
 }
 
-func StartChat(ctx context.Context, provider, model, endpoint string, temperature float64) (context.Context, *ChatSpan) {
+func StartChat(ctx context.Context, provider, model, endpoint string) (context.Context, *ChatSpan) {
 	attrs := []attribute.KeyValue{
 		attribute.String("gen_ai.operation.name", "chat"),
 		attribute.String("gen_ai.provider.name", provider),
 		attribute.String("gen_ai.request.model", model),
-		attribute.Float64("gen_ai.request.temperature", temperature),
 	}
 	if parsed, err := url.Parse(endpoint); err == nil {
 		if parsed.Hostname() != "" {

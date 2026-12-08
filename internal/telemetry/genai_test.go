@@ -96,7 +96,7 @@ func TestChatRecordsTokenMetricsWithoutContent(t *testing.T) {
 	defer otel.SetTracerProvider(previousTracerProvider)
 	defer otel.SetMeterProvider(previousMeterProvider)
 
-	_, chat := StartChat(context.Background(), "agentgateway", "openai/gpt-5-mini", "http://agentgateway", 0)
+	_, chat := StartChat(context.Background(), "agentgateway", "openai/gpt-5-mini", "http://agentgateway")
 	chat.Success("openai/gpt-5-mini", "response-1", []string{"stop"}, 42, 7)
 
 	var metrics metricdata.ResourceMetrics

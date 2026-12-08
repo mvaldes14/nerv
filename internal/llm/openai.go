@@ -46,7 +46,6 @@ func (p *OpenAICompatible) SetFallbackModel(model string) { p.fallbackModel = st
 type chatRequest struct {
 	Model               string                         `json:"model"`
 	Messages            []investigation.AgentMessage   `json:"messages"`
-	Temperature         float64                        `json:"temperature"`
 	Tools               []investigation.ToolDefinition `json:"tools,omitempty"`
 	ToolChoice          any                            `json:"tool_choice,omitempty"`
 	ResponseFormat      any                            `json:"response_format,omitempty"`
@@ -109,7 +108,7 @@ func (p *OpenAICompatible) Complete(ctx context.Context, request investigation.A
 
 func (p *OpenAICompatible) completeModel(ctx context.Context, request investigation.AgentRequest, model string) (investigation.AgentResponse, error) {
 	endpoint := p.baseURL + "/v1/chat/completions"
-	ctx, chatSpan := telemetry.StartChat(ctx, p.provider, model, endpoint, 0.1)
+	ctx, chatSpan := telemetry.StartChat(ctx, p.provider, model, endpoint)
 	fail := func(err error, errorType string, retryable bool) (investigation.AgentResponse, error) {
 		chatSpan.Failure(err, errorType)
 		return investigation.AgentResponse{}, &providerError{err: err, retryable: retryable}
@@ -118,7 +117,6 @@ func (p *OpenAICompatible) completeModel(ctx context.Context, request investigat
 	payload := chatRequest{
 		Model:               model,
 		Messages:            request.Messages,
-		Temperature:         0.1,
 		Tools:               request.Tools,
 		ToolChoice:          request.ToolChoice,
 		ResponseFormat:      request.ResponseFormat,
