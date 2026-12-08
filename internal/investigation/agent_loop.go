@@ -337,7 +337,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		}
 		if finishReasonTruncated(response.FinishReason) {
 			budget.OutputTruncations++
-			if mustCollect {
+			if mustCollect || repairUsed {
 				return stop("model_output_limit"), nil
 			}
 			if round == limits.MaxRounds {
