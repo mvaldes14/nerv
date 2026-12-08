@@ -2,6 +2,7 @@ package investigation
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -520,6 +521,33 @@ func TestAgentLoopRetriesTruncatedModelResponse(t *testing.T) {
 	}
 }
 
+func TestAgentLoopRetainsDurableModelFailureDetails(t *testing.T) {
+	service := &Service{agentProvider: "test", agentModel: "model"}
+	failure := &AgentModelFailure{Category: "provider_validation", HTTPStatus: 400, RequestID: "req-123", Phase: "provider_request", OutputLimit: 2048, ToolChoicePresent: true, ResponseFormatPresent: true, Attempt: 2}
+	modelStep := func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error) {
+		return AgentResponse{Failure: failure}, nil
+	}
+	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "test"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "test"}, testAgentState(defaultTestBudget()), modelStep, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := generation.Budget.ModelFailure
+	if generation.Budget.StopReason != "model_error" || generation.Budget.ModelAttempts != 2 || got == nil || got.Category != failure.Category || got.HTTPStatus != 400 || got.RequestID != failure.RequestID || got.Attempt != 2 {
+		t.Fatalf("failure diagnostics not retained: %#v", generation.Budget)
+	}
+	encoded, err := json.Marshal(generation.Budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recovered BudgetMetadata
+	if err := json.Unmarshal(encoded, &recovered); err != nil {
+		t.Fatal(err)
+	}
+	if recovered.ModelFailure == nil || recovered.ModelFailure.Category != "provider_validation" || recovered.ModelFailure.RequestID != "req-123" {
+		t.Fatalf("durable diagnostics did not survive JSON recovery: %s", encoded)
+	}
+}
+
 func TestAgentLoopStopsWhenFinalRoundIsTruncated(t *testing.T) {
 	service := &Service{agentProvider: "test", agentModel: "model"}
 	budget := defaultTestBudget()
@@ -627,7 +655,6 @@ func TestCompactSynthesisDropsToolSchemasAndRetainsWholeRecords(t *testing.T) {
 	}
 }
 
-
 func TestCompactSynthesisRejectsOmittedEvidenceCitations(t *testing.T) {
 	evidence := []Evidence{
 		{Source: "tool.list_workloads", Outcome: EvidenceSuccess, Summary: `{"ok":true,"result":{"matched_count":2}}`},
@@ -655,9 +682,9 @@ func TestRetainedObservationsSkipMalformedOrAbsentResult(t *testing.T) {
 
 func TestAgentLoopPreservesLocallyValidatedCandidateOnOptionalReviewError(t *testing.T) {
 	for _, tc := range []struct {
-		name, source string
+		name, source             string
 		required, priorRejection bool
-		wantStop string
+		wantStop                 string
 	}{
 		{"operator", SourceHTTPAsk, false, false, "advisory_review_unavailable"},
 		{"cli", SourceCLI, false, false, "advisory_review_unavailable"},
@@ -824,7 +851,7 @@ func TestAgentLoopUsesStructuredPartialEvidenceWithoutModelCitations(t *testing.
 			state.Definitions[0].Function.Name = tc.name
 			model := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
 				if round == 1 {
-					return AgentResponse{Message: AgentMessage{Role:"assistant", ToolCalls: []ToolCall{{ID:"one", Type:"function", Function:ToolCallFunction{Name:tc.name, Arguments:"{}"}}}}, Usage:TokenUsage{TotalTokens:10}}, nil
+					return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "one", Type: "function", Function: ToolCallFunction{Name: tc.name, Arguments: "{}"}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
 				}
 				if round != 2 {
 					t.Fatalf("unexpected synthesis retry: %d", round)
@@ -835,12 +862,12 @@ func TestAgentLoopUsesStructuredPartialEvidenceWithoutModelCitations(t *testing.
 				}
 				// Legacy metadata is deliberately incorrect. Go owns the actual
 				// observed-tool record; the answer still has to pass grounding.
-				return AgentResponse{Message:AgentMessage{Role:"assistant", Content:`{"answer":"`+tc.answer+`","confidence":"high","uncertainty":[],"recommended_action":"Inspect observed configuration.","evidence_used":["Trigger evidence: '`+tc.question+`'"]}`}, Usage:TokenUsage{TotalTokens:10}}, nil
+				return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"` + tc.answer + `","confidence":"high","uncertainty":[],"recommended_action":"Inspect observed configuration.","evidence_used":["Trigger evidence: '` + tc.question + `'"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 			}
 			tool := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
-				return completedTool(ToolResult{CallID:call.ID, Name:tc.name, Content:tc.content}), nil
+				return completedTool(ToolResult{CallID: call.ID, Name: tc.name, Content: tc.content}), nil
 			}
-			got, err := service.runAgentLoopWithSteps(context.Background(), Request{Source:SourceHTTPAsk,Question:tc.question}, Decision{Action:"investigate"}, Evidence{Source:SourceHTTPAsk,Summary:tc.question}, state, model, tool)
+			got, err := service.runAgentLoopWithSteps(context.Background(), Request{Source: SourceHTTPAsk, Question: tc.question}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: tc.question}, state, model, tool)
 			if err != nil || got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 2 || got.Budget.ToolCallsUsed != 1 || got.Budget.ValidationFailures != 0 || got.Confidence != "medium" || len(got.ToolsUsed) != 1 || got.ToolsUsed[0] != tc.name || len(got.Evidence) != 1 || got.Evidence[0].Outcome != EvidencePartial || !strings.Contains(strings.Join(got.Uncertainty, " "), "partial") {
 				t.Fatalf("partial evidence was discarded or overstated: %+v err=%v", got, err)
 			}
@@ -849,32 +876,32 @@ func TestAgentLoopUsesStructuredPartialEvidenceWithoutModelCitations(t *testing.
 }
 
 func TestAgentLoopCompactsOneGroundingRepair(t *testing.T) {
-	service := &Service{tools:markerToolExecutor{}}
+	service := &Service{tools: markerToolExecutor{}}
 	state := testAgentState(defaultTestBudget())
 	model := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
 		if round == 1 {
-			return AgentResponse{Message:AgentMessage{Role:"assistant", ToolCalls:[]ToolCall{{ID:"one",Type:"function",Function:ToolCallFunction{Name:"list_workloads",Arguments:"{}"}}}},Usage:TokenUsage{TotalTokens:10}},nil
+			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "one", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: "{}"}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		}
 		if round == 3 {
-			if len(request.Tools) != 0 || request.ToolChoice != "none" || !strings.Contains(request.Messages[len(request.Messages)-1].Content,"unobserved resource") {
-				t.Fatalf("repair was not compact synthesis: %+v",request)
+			if len(request.Tools) != 0 || request.ToolChoice != "none" || !strings.Contains(request.Messages[len(request.Messages)-1].Content, "unobserved resource") {
+				t.Fatalf("repair was not compact synthesis: %+v", request)
 			}
 			for _, message := range request.Messages {
 				if message.Role == "assistant" || message.Role == "tool" {
-					t.Fatalf("rejected transcript retained: %+v",request)
+					t.Fatalf("rejected transcript retained: %+v", request)
 				}
 			}
 		}
 		if round > 3 {
 			t.Fatal("unbounded final-answer repair")
 		}
-		return AgentResponse{Message:AgentMessage{Role:"assistant",Content:`{"answer":"Pod 'apps/fake' failed in round `+string(rune('0'+round))+`.","confidence":"high","uncertainty":[],"recommended_action":"Inspect it."}`},Usage:TokenUsage{TotalTokens:10}},nil
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Pod 'apps/fake' failed in round ` + string(rune('0'+round)) + `.","confidence":"high","uncertainty":[],"recommended_action":"Inspect it."}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 	}
-	tool := func(_ context.Context,_ int,_ time.Duration,call ToolCall)(<-chan dbos.StepOutcome[ToolResult],error){
-		return completedTool(ToolResult{CallID:call.ID,Name:call.Function.Name,Content:`{"ok":true,"result":{"items":[{"namespace":"apps","name":"real"}],"truncated":true}}`}),nil
+	tool := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"items":[{"namespace":"apps","name":"real"}],"truncated":true}}`}), nil
 	}
-	got,err:=service.runAgentLoopWithSteps(context.Background(),Request{Question:"inspect"},Decision{Action:"investigate"},Evidence{Source:SourceHTTPAsk},state,model,tool)
-	if err!=nil || got.Budget.Outcome=="answered" || got.Budget.StopReason!="no_progress" || got.Budget.SynthesisCompactions!=1 || got.Budget.ValidationFailures!=2 || got.Budget.RoundsUsed!=3 || strings.Contains(got.Answer,"apps/fake"){
-		t.Fatalf("invalid repair was accepted or retried: %+v err=%v",got,err)
+	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, state, model, tool)
+	if err != nil || got.Budget.Outcome == "answered" || got.Budget.StopReason != "no_progress" || got.Budget.SynthesisCompactions != 1 || got.Budget.ValidationFailures != 2 || got.Budget.RoundsUsed != 3 || strings.Contains(got.Answer, "apps/fake") {
+		t.Fatalf("invalid repair was accepted or retried: %+v err=%v", got, err)
 	}
 }

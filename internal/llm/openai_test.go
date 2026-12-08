@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -219,6 +220,67 @@ func TestOpenAICompatibleDoesNotFallbackOnInvalidResponse(t *testing.T) {
 	_, err := client.Complete(context.Background(), investigation.AgentRequest{Messages: []investigation.AgentMessage{{Role: "user", Content: "test"}}})
 	if err == nil || calls != 1 {
 		t.Fatalf("err=%v calls=%d", err, calls)
+	}
+}
+
+func TestOpenAICompatibleFailureIsSanitizedAndClassified(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("x-request-id", "req-safe-123")
+		http.Error(w, `{"error":"invalid schema secret=do-not-log"}`, http.StatusBadRequest)
+	}))
+	defer server.Close()
+	client := NewOpenAICompatible(server.URL, "", "agentgateway", "primary", time.Second)
+	_, err := client.Complete(context.Background(), investigation.AgentRequest{
+		Messages:   []investigation.AgentMessage{{Role: "user", Content: "private prompt"}},
+		ToolChoice: "required", ResponseFormat: map[string]any{"type": "json_schema"}, MaxOutputTokens: 77,
+	})
+	var diagnostic interface {
+		ModelFailure() *investigation.AgentModelFailure
+	}
+	if !errors.As(err, &diagnostic) {
+		t.Fatalf("error does not expose safe diagnostic: %v", err)
+	}
+	failure := diagnostic.ModelFailure()
+	if failure.Category != "provider_validation" || failure.HTTPStatus != http.StatusBadRequest || failure.RequestID != "req-safe-123" || failure.Phase != "provider_request" || failure.Attempt != 1 || failure.OutputLimit != 77 || !failure.ToolChoicePresent || !failure.ResponseFormatPresent {
+		t.Fatalf("unexpected failure metadata: %#v", failure)
+	}
+	if strings.Contains(err.Error(), "do-not-log") || strings.Contains(err.Error(), "private prompt") {
+		t.Fatalf("error leaked sensitive data: %v", err)
+	}
+}
+
+func TestOpenAICompatibleRecognizesProviderValidationTypes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"unsupported parameter code", `{"error":{"message":"private details","type":"invalid_request_error","code":"unsupported_parameter"}}`, "unsupported_parameter"},
+		{"invalid schema type", `{"error":{"message":"private details","type":"invalid_schema"}}`, "invalid_schema"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("x-request-id", "req-safe-123")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			client := NewOpenAICompatible(server.URL, "", "agentgateway", "primary", time.Second)
+			_, err := client.Complete(context.Background(), investigation.AgentRequest{})
+			var diagnostic interface {
+				ModelFailure() *investigation.AgentModelFailure
+			}
+			if !errors.As(err, &diagnostic) {
+				t.Fatalf("error does not expose safe diagnostic: %v", err)
+			}
+			failure := diagnostic.ModelFailure()
+			if failure.Category != "provider_validation" || failure.ProviderErrorType != tc.want || failure.HTTPStatus != http.StatusBadRequest || failure.RequestID != "req-safe-123" {
+				t.Fatalf("unexpected provider failure: %#v", failure)
+			}
+			if strings.Contains(err.Error(), "private details") {
+				t.Fatalf("error leaked provider response message: %v", err)
+			}
+		})
 	}
 }
 

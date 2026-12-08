@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -66,16 +67,52 @@ type chatResponse struct {
 	} `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    string `json:"code"`
 	} `json:"error,omitempty"`
 }
 
 type providerError struct {
 	err       error
 	retryable bool
+	failure   investigation.AgentModelFailure
 }
 
 func (e *providerError) Error() string { return e.err.Error() }
 func (e *providerError) Unwrap() error { return e.err }
+func (e *providerError) ModelFailure() *investigation.AgentModelFailure {
+	failure := e.failure
+	return &failure
+}
+
+func providerRequestID(resp *http.Response) string {
+	for _, name := range []string{"x-request-id", "request-id"} {
+		if value := strings.TrimSpace(resp.Header.Get(name)); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func safeProviderErrorType(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "invalid_schema", "unsupported_parameter":
+		return strings.ToLower(strings.TrimSpace(value))
+	default:
+		return ""
+	}
+}
+
+func providerErrorType(body []byte) string {
+	var result chatResponse
+	if err := json.Unmarshal(body, &result); err != nil || result.Error == nil {
+		return ""
+	}
+	if value := safeProviderErrorType(result.Error.Code); value != "" {
+		return value
+	}
+	return safeProviderErrorType(result.Error.Type)
+}
 
 func (p *OpenAICompatible) Complete(ctx context.Context, request investigation.AgentRequest) (investigation.AgentResponse, error) {
 	if p.baseURL == "" || p.model == "" {
@@ -90,6 +127,9 @@ func (p *OpenAICompatible) Complete(ctx context.Context, request investigation.A
 		}
 		last = err
 		var providerErr *providerError
+		if errors.As(err, &providerErr) {
+			providerErr.failure.Attempt = attempt + 1
+		}
 		if !errors.As(err, &providerErr) || !providerErr.retryable {
 			return investigation.AgentResponse{}, err
 		}
@@ -99,6 +139,10 @@ func (p *OpenAICompatible) Complete(ctx context.Context, request investigation.A
 	}
 	response, err := p.completeModel(ctx, request, p.fallbackModel)
 	if err != nil {
+		var providerErr *providerError
+		if errors.As(err, &providerErr) {
+			providerErr.failure.Attempt = primaryAttempts + 1
+		}
 		return investigation.AgentResponse{}, err
 	}
 	response.Attempts = primaryAttempts + 1
@@ -109,9 +153,22 @@ func (p *OpenAICompatible) Complete(ctx context.Context, request investigation.A
 func (p *OpenAICompatible) completeModel(ctx context.Context, request investigation.AgentRequest, model string) (investigation.AgentResponse, error) {
 	endpoint := p.baseURL + "/v1/chat/completions"
 	ctx, chatSpan := telemetry.StartChat(ctx, p.provider, model, endpoint)
-	fail := func(err error, errorType string, retryable bool) (investigation.AgentResponse, error) {
+	requestFailure := investigation.AgentModelFailure{
+		Phase:                 "provider_request",
+		OutputLimit:           request.MaxOutputTokens,
+		ToolChoicePresent:     request.ToolChoice != nil,
+		ResponseFormatPresent: request.ResponseFormat != nil,
+	}
+	fail := func(err error, category string, status int, requestID string, retryable bool) (investigation.AgentResponse, error) {
+		requestFailure.Category = category
+		requestFailure.HTTPStatus = status
+		requestFailure.RequestID = requestID
+		errorType := category
+		if status > 0 {
+			errorType = strconv.Itoa(status)
+		}
 		chatSpan.Failure(err, errorType)
-		return investigation.AgentResponse{}, &providerError{err: err, retryable: retryable}
+		return investigation.AgentResponse{}, &providerError{err: err, retryable: retryable, failure: requestFailure}
 	}
 
 	payload := chatRequest{
@@ -124,11 +181,11 @@ func (p *OpenAICompatible) completeModel(ctx context.Context, request investigat
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return fail(fmt.Errorf("encode chat request: %w", err), "invalid_request", false)
+		return fail(fmt.Errorf("encode chat request: %w", err), "local_request_validation", 0, "", false)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return fail(fmt.Errorf("create chat request: %w", err), "invalid_request", false)
+		return fail(fmt.Errorf("create chat request: %w", err), "local_request_validation", 0, "", false)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if p.apiKey != "" {
@@ -136,27 +193,56 @@ func (p *OpenAICompatible) completeModel(ctx context.Context, request investigat
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return fail(fmt.Errorf("call Agentgateway: %w", err), "", true)
+		category := "transport_failure"
+		if errors.Is(err, context.DeadlineExceeded) {
+			category = "deadline"
+		} else {
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				category = "deadline"
+			}
+		}
+		return fail(fmt.Errorf("call Agentgateway: %w", err), category, 0, "", true)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		message, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		requestFailure.ProviderErrorType = providerErrorType(body)
+		category := "provider_error"
+		switch {
+		case resp.StatusCode == http.StatusTooManyRequests:
+			category = "throttling"
+		case resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusGatewayTimeout:
+			category = "deadline"
+		case resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity:
+			category = "provider_validation"
+		case resp.StatusCode >= 500:
+			category = "provider_server"
+		}
 		retryable := resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
-		return fail(fmt.Errorf("Agentgateway returned %s: %s", resp.Status, strings.TrimSpace(string(message))), strconv.Itoa(resp.StatusCode), retryable)
+		return fail(fmt.Errorf("Agentgateway returned HTTP %d", resp.StatusCode), category, resp.StatusCode, providerRequestID(resp), retryable)
 	}
 	var result chatResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&result); err != nil {
-		return fail(fmt.Errorf("decode Agentgateway response: %w", err), "invalid_response", false)
+		return fail(fmt.Errorf("decode Agentgateway response: %w", err), "malformed_response", resp.StatusCode, providerRequestID(resp), false)
 	}
 	if result.Error != nil {
-		return fail(fmt.Errorf("Agentgateway error: %s", result.Error.Message), "provider_error", true)
+		requestFailure.ProviderErrorType = safeProviderErrorType(result.Error.Code)
+		if requestFailure.ProviderErrorType == "" {
+			requestFailure.ProviderErrorType = safeProviderErrorType(result.Error.Type)
+		}
+		category := "provider_error"
+		if requestFailure.ProviderErrorType != "" {
+			category = "provider_validation"
+		}
+		return fail(fmt.Errorf("Agentgateway returned provider error"), category, resp.StatusCode, providerRequestID(resp), category == "provider_error")
 	}
 	if len(result.Choices) == 0 {
-		return fail(fmt.Errorf("Agentgateway returned no completion"), "invalid_response", false)
+		return fail(fmt.Errorf("Agentgateway returned no completion"), "malformed_response", resp.StatusCode, providerRequestID(resp), false)
 	}
 	message := result.Choices[0].Message
 	if strings.TrimSpace(message.Content) == "" && len(message.ToolCalls) == 0 {
-		return fail(fmt.Errorf("Agentgateway returned empty completion"), "invalid_response", false)
+		return fail(fmt.Errorf("Agentgateway returned empty completion"), "malformed_response", resp.StatusCode, providerRequestID(resp), false)
 	}
 	responseModel := result.Model
 	if responseModel == "" {
