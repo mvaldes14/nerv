@@ -3,6 +3,7 @@ package investigation
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -12,10 +13,10 @@ import (
 )
 
 type agentLoopStart struct {
-	StartedAt          time.Time        `json:"started_at"`
-	Budget             AgentBudget      `json:"budget"`
-	Definitions        []ToolDefinition `json:"definitions"`
-	Classification     QueryClassification `json:"classification,omitempty"`
+	StartedAt      time.Time           `json:"started_at"`
+	Budget         AgentBudget         `json:"budget"`
+	Definitions    []ToolDefinition    `json:"definitions"`
+	Classification QueryClassification `json:"classification,omitempty"`
 }
 
 type agentModelStep func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error)
@@ -39,7 +40,19 @@ func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, c
 		return dbos.RunAsStep(ctx, func(stepCtx context.Context) (AgentResponse, error) {
 			modelCtx, cancel := context.WithTimeout(telemetry.WithSpan(stepCtx, parent), timeout)
 			defer cancel()
-			return client.Complete(modelCtx, request)
+			response, err := client.Complete(modelCtx, request)
+			if err == nil {
+				return response, nil
+			}
+			var diagnostic interface {
+				ModelFailure() *AgentModelFailure
+			}
+			if errors.As(err, &diagnostic) {
+				response.Failure = diagnostic.ModelFailure()
+			} else {
+				response.Failure = &AgentModelFailure{Category: "model_error", Phase: "model_request", OutputLimit: request.MaxOutputTokens, ToolChoicePresent: request.ToolChoice != nil, ResponseFormatPresent: request.ResponseFormat != nil, Attempt: 1}
+			}
+			return response, nil
 		}, dbos.WithStepName(fmt.Sprintf("agent-model-round-%02d", round)))
 	}
 	toolStep := func(parent context.Context, ordinal int, timeout time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
@@ -98,16 +111,16 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		{Role: "user", Content: agentUserPrompt(req, decision, trigger)},
 	}
 	budget := BudgetMetadata{
-		MaxRounds:          limits.MaxRounds,
-		MaxToolCalls:       limits.MaxToolCalls,
-		MaxTokens:          limits.MaxTokens,
-		TimeoutMillis:      limits.Timeout.Milliseconds(),
-		CostAccounting:     "unknown_disabled",
-		InputTokens:        state.Classification.Usage.InputTokens,
-		OutputTokens:       state.Classification.Usage.OutputTokens,
-		TotalTokens:        state.Classification.Usage.TotalTokens,
-		ModelAttempts:      state.Classification.Attempts,
-		FallbackUsed:       state.Classification.FallbackUsed,
+		MaxRounds:      limits.MaxRounds,
+		MaxToolCalls:   limits.MaxToolCalls,
+		MaxTokens:      limits.MaxTokens,
+		TimeoutMillis:  limits.Timeout.Milliseconds(),
+		CostAccounting: "unknown_disabled",
+		InputTokens:    state.Classification.Usage.InputTokens,
+		OutputTokens:   state.Classification.Usage.OutputTokens,
+		TotalTokens:    state.Classification.Usage.TotalTokens,
+		ModelAttempts:  state.Classification.Attempts,
+		FallbackUsed:   state.Classification.FallbackUsed,
 	}
 	if budget.TotalTokens <= 0 {
 		budget.TotalTokens = budget.InputTokens + budget.OutputTokens
@@ -311,6 +324,15 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		request.MaxOutputTokens = maxOutputTokens
 		response, err := modelStep(agentCtx, round, callTimeout, request)
 		if err != nil {
+			return stop("model_error"), nil
+		}
+		if response.Failure != nil {
+			failure := *response.Failure
+			if failure.Attempt <= 0 {
+				failure.Attempt = max(response.Attempts, 1)
+			}
+			budget.ModelFailure = &failure
+			budget.ModelAttempts += failure.Attempt
 			return stop("model_error"), nil
 		}
 		budget.RoundsUsed = round

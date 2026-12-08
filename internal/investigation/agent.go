@@ -56,15 +56,28 @@ type TokenUsage struct {
 	TotalTokens  int `json:"total_tokens"`
 }
 
+type AgentModelFailure struct {
+	Category              string `json:"category"`
+	HTTPStatus            int    `json:"http_status,omitempty"`
+	RequestID             string `json:"request_id,omitempty"`
+	Phase                 string `json:"phase"`
+	FinishReason          string `json:"finish_reason,omitempty"`
+	OutputLimit           int    `json:"output_limit,omitempty"`
+	ToolChoicePresent     bool   `json:"tool_choice_present"`
+	ResponseFormatPresent bool   `json:"response_format_present"`
+	Attempt               int    `json:"attempt"`
+}
+
 type AgentResponse struct {
-	Message      AgentMessage `json:"message"`
-	Provider     string       `json:"provider"`
-	Model        string       `json:"model"`
-	ResponseID   string       `json:"response_id,omitempty"`
-	FinishReason string       `json:"finish_reason,omitempty"`
-	Usage        TokenUsage   `json:"usage"`
-	Attempts     int          `json:"attempts"`
-	FallbackUsed bool         `json:"fallback_used,omitempty"`
+	Message      AgentMessage       `json:"message"`
+	Failure      *AgentModelFailure `json:"failure,omitempty"`
+	Provider     string             `json:"provider"`
+	Model        string             `json:"model"`
+	ResponseID   string             `json:"response_id,omitempty"`
+	FinishReason string             `json:"finish_reason,omitempty"`
+	Usage        TokenUsage         `json:"usage"`
+	Attempts     int                `json:"attempts"`
+	FallbackUsed bool               `json:"fallback_used,omitempty"`
 }
 
 type AgentLLM interface {
@@ -114,46 +127,47 @@ type AgentBudget struct {
 }
 
 type BudgetMetadata struct {
-	Outcome                string   `json:"outcome,omitempty"`
-	MaxRounds              int      `json:"max_rounds"`
-	RoundsUsed             int      `json:"rounds_used"`
-	MaxToolCalls           int      `json:"max_tool_calls"`
-	ToolCallsUsed          int      `json:"tool_calls_used"`
-	MaxTokens              int      `json:"max_tokens"`
-	InputTokens            int      `json:"input_tokens"`
-	OutputTokens           int      `json:"output_tokens"`
-	TotalTokens            int      `json:"total_tokens"`
-	TimeoutMillis          int64    `json:"timeout_millis"`
-	CostUSD                *float64 `json:"cost_usd,omitempty"`
-	CostAccounting         string   `json:"cost_accounting"`
-	FallbackUsed           bool     `json:"fallback_used"`
-	ModelAttempts          int      `json:"model_attempts"`
-	ModelFinishReason      string   `json:"model_finish_reason,omitempty"`
-	OutputTruncations      int      `json:"output_truncations,omitempty"`
-	ValidationFailures     int      `json:"validation_failures,omitempty"`
-	LastValidationError    string   `json:"last_validation_error,omitempty"`
-	LastInputEstimate      int      `json:"last_input_estimate,omitempty"`
-	SynthesisCompactions   int      `json:"synthesis_compactions,omitempty"`
-	RequiredEvidenceTool   string   `json:"required_evidence_tool,omitempty"`
-	QualityReviews         int      `json:"quality_reviews,omitempty"`
-	QualityReviewFailures  int      `json:"quality_review_failures,omitempty"`
-	QualityRejections      int      `json:"quality_rejections,omitempty"`
-	QualityProvider        string   `json:"quality_provider,omitempty"`
-	QualityRequestID       string   `json:"quality_request_id,omitempty"`
-	InitialTool            string   `json:"initial_tool,omitempty"`
-	ToolRouteProvider      string   `json:"tool_route_provider,omitempty"`
-	ToolRouteRequestID     string   `json:"tool_route_request_id,omitempty"`
-	ExecutionMode          string   `json:"execution_mode,omitempty"`
-	QueryIntent            string   `json:"query_intent,omitempty"`
-	QueryTool              string   `json:"query_tool,omitempty"`
-	DiagnosticWorkflow     string   `json:"diagnostic_workflow,omitempty"`
-	ClassificationCalls    int      `json:"classification_calls,omitempty"`
-	ClassificationOutcome  string   `json:"classification_outcome,omitempty"`
-	ClassifierProvider     string   `json:"classifier_provider,omitempty"`
-	ClassifierModel        string   `json:"classifier_model,omitempty"`
-	ClassifierRequestID    string   `json:"classifier_request_id,omitempty"`
-	ClassifierFallbackUsed bool     `json:"classifier_fallback_used,omitempty"`
-	StopReason             string   `json:"stop_reason,omitempty"`
+	Outcome                string             `json:"outcome,omitempty"`
+	ModelFailure           *AgentModelFailure `json:"model_failure,omitempty"`
+	MaxRounds              int                `json:"max_rounds"`
+	RoundsUsed             int                `json:"rounds_used"`
+	MaxToolCalls           int                `json:"max_tool_calls"`
+	ToolCallsUsed          int                `json:"tool_calls_used"`
+	MaxTokens              int                `json:"max_tokens"`
+	InputTokens            int                `json:"input_tokens"`
+	OutputTokens           int                `json:"output_tokens"`
+	TotalTokens            int                `json:"total_tokens"`
+	TimeoutMillis          int64              `json:"timeout_millis"`
+	CostUSD                *float64           `json:"cost_usd,omitempty"`
+	CostAccounting         string             `json:"cost_accounting"`
+	FallbackUsed           bool               `json:"fallback_used"`
+	ModelAttempts          int                `json:"model_attempts"`
+	ModelFinishReason      string             `json:"model_finish_reason,omitempty"`
+	OutputTruncations      int                `json:"output_truncations,omitempty"`
+	ValidationFailures     int                `json:"validation_failures,omitempty"`
+	LastValidationError    string             `json:"last_validation_error,omitempty"`
+	LastInputEstimate      int                `json:"last_input_estimate,omitempty"`
+	SynthesisCompactions   int                `json:"synthesis_compactions,omitempty"`
+	RequiredEvidenceTool   string             `json:"required_evidence_tool,omitempty"`
+	QualityReviews         int                `json:"quality_reviews,omitempty"`
+	QualityReviewFailures  int                `json:"quality_review_failures,omitempty"`
+	QualityRejections      int                `json:"quality_rejections,omitempty"`
+	QualityProvider        string             `json:"quality_provider,omitempty"`
+	QualityRequestID       string             `json:"quality_request_id,omitempty"`
+	InitialTool            string             `json:"initial_tool,omitempty"`
+	ToolRouteProvider      string             `json:"tool_route_provider,omitempty"`
+	ToolRouteRequestID     string             `json:"tool_route_request_id,omitempty"`
+	ExecutionMode          string             `json:"execution_mode,omitempty"`
+	QueryIntent            string             `json:"query_intent,omitempty"`
+	QueryTool              string             `json:"query_tool,omitempty"`
+	DiagnosticWorkflow     string             `json:"diagnostic_workflow,omitempty"`
+	ClassificationCalls    int                `json:"classification_calls,omitempty"`
+	ClassificationOutcome  string             `json:"classification_outcome,omitempty"`
+	ClassifierProvider     string             `json:"classifier_provider,omitempty"`
+	ClassifierModel        string             `json:"classifier_model,omitempty"`
+	ClassifierRequestID    string             `json:"classifier_request_id,omitempty"`
+	ClassifierFallbackUsed bool               `json:"classifier_fallback_used,omitempty"`
+	StopReason             string             `json:"stop_reason,omitempty"`
 }
 
 type structuredAnswer struct {
@@ -186,13 +200,13 @@ func findingResponseFormat(advisory bool) map[string]any {
 	return map[string]any{
 		"type": "json_schema",
 		"json_schema": map[string]any{
-			"name": name,
+			"name":   name,
 			"strict": true,
 			"schema": map[string]any{
-				"type": "object",
+				"type":                 "object",
 				"additionalProperties": false,
-				"properties": properties,
-				"required": required,
+				"properties":           properties,
+				"required":             required,
 			},
 		},
 	}
