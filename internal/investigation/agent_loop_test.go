@@ -195,6 +195,14 @@ func TestAgentLoopRejectsUnapprovedToolBeforeExecutor(t *testing.T) {
 		if round == 2 && !strings.Contains(request.Messages[len(request.Messages)-1].Content, "unapproved tool rejected") {
 			t.Fatalf("unsafe rejection missing: %#v", request.Messages)
 		}
+		if round == 3 {
+			if request.ToolChoice != "required" || request.ResponseFormat != nil || len(request.Tools) != 1 || request.Tools[0].Function.Name != "list_workloads" {
+				t.Fatalf("recovery must require only approved tools: %#v", request)
+			}
+		}
+		if round > 3 {
+			t.Fatalf("unexpected retry after collection-only recovery: %d", round)
+		}
 		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"rejected","confidence":"high","uncertainty":[],"recommended_action":"none","evidence_used":[]}`}, Usage: TokenUsage{TotalTokens: 1}}, nil
 	}
 	toolStep := func(context.Context, int, time.Duration, ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
@@ -205,8 +213,11 @@ func TestAgentLoopRejectsUnapprovedToolBeforeExecutor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if generation.Budget.ToolCallsUsed != 1 || len(generation.ToolsUsed) != 0 || generation.Budget.StopReason != "no_progress" {
+	if generation.Budget.ToolCallsUsed != 1 || len(generation.ToolsUsed) != 0 || len(generation.AttemptedTools) != 0 || generation.Budget.StopReason != "evidence_collection_not_started" || generation.Budget.RoundsUsed != 3 || generation.Budget.ValidationFailures != 1 || generation.Budget.Outcome != "inconclusive" {
 		t.Fatalf("unexpected generation: %#v", generation)
+	}
+	if len(generation.Evidence) != 1 || generation.Evidence[0].Source != "tool.exec" || generation.Evidence[0].Outcome != EvidenceExecutionError || !strings.Contains(generation.Evidence[0].Summary, "unapproved tool rejected") {
+		t.Fatalf("unapproved tool rejection was not retained as failed evidence: %#v", generation.Evidence)
 	}
 }
 
