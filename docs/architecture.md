@@ -36,6 +36,12 @@ NERV is a Go service that runs inside Kubernetes. It uses DBOS for durable execu
 
 Completed model and tool steps replay from DBOS state after recovery instead of repeating external calls. Before upgrading from a release with external first-tool routing, drain active investigations: removing that durable step changes the workflow execution sequence. Historical finding metadata remains readable.
 
+## Deployment verification
+
+Before comparing live evaluation results, verify the running image corresponds to the intended source revision. A merged pull request does not by itself establish that the fix is deployed.
+
+The CI workflow publishes images on pushes to main and version tags, after Go tests succeed. Pull request checks and manual workflow dispatches do not publish images under the current workflow condition. Confirm that the main-branch image build succeeded and that GitOps reconciliation updated the Deployment and running Pods before repeating a regression test.
+
 ## GenAI telemetry
 
 Agentgateway inference emits OpenTelemetry GenAI semantic-convention spans. Each OpenAI-compatible request creates a `chat <model>` client span with operation, provider, requested and returned model, response ID, finish reasons, token usage, server address, and low-cardinality error type when available. The underlying HTTP request is also instrumented for propagation and transport diagnostics.
