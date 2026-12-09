@@ -84,6 +84,27 @@ func TestDiagnosticPendingAndOOMReasonsRequireObservedStatus(t *testing.T) {
 	}
 }
 
+func TestDiagnosticSynthesisUsesBoundedModelStepAndFallsBackDeterministically(t *testing.T) {
+	plan := diagnosticPlan{Kind: "crash_loop", Target: Target{Namespace: "apps", Kind: "Pod", Name: "api"}, Calls: []ToolCall{{ID: "one", Function: ToolCallFunction{Name: "describe_resource"}}}}
+	definitions := []ToolDefinition{{Function: ToolFunction{Name: "describe_resource"}}}
+	step := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+		return completedTool(ToolResult{Name: call.Function.Name, Content: `{"ok":true,"result":{"namespace":"apps","name":"api","phase":"Running"}}`}), nil
+	}
+	modelCalls := 0
+	model := func(_ context.Context, ordinal int, timeout time.Duration, request AgentRequest) (AgentResponse, error) {
+		modelCalls++
+		if ordinal != 1 || timeout <= 0 || request.MaxOutputTokens <= 0 || len(request.Tools) != 0 || request.ToolChoice != "none" {
+			t.Fatalf("unbounded diagnostic synthesis: ordinal=%d timeout=%s request=%+v", ordinal, timeout, request)
+		}
+		return AgentResponse{}, context.DeadlineExceeded
+	}
+	limits := defaultTestBudget()
+	got, err := executeDiagnosticPlan(context.Background(), plan, QueryClassification{}, limits, time.Now(), definitions, step, model)
+	if err != nil || modelCalls != 1 || got.Budget.RoundsUsed != 1 || got.Budget.Outcome != "inconclusive" || !strings.Contains(got.Answer, "A root cause has not been established") {
+		t.Fatalf("model failure did not retain deterministic fallback: generation=%+v err=%v calls=%d", got, err, modelCalls)
+	}
+}
+
 func TestDiagnosticMissingEvidenceCannotConfirmCause(t *testing.T) {
 	plan := diagnosticPlan{Kind: "service_unavailable", Target: Target{Namespace: "apps", Kind: "Service", Name: "api"}, Calls: []ToolCall{{Function: ToolCallFunction{Name: "get_service_dependencies"}}}}
 	definitions := []ToolDefinition{{Function: ToolFunction{Name: "get_service_dependencies"}}}
@@ -96,11 +117,10 @@ func TestDiagnosticMissingEvidenceCannotConfirmCause(t *testing.T) {
 	}
 }
 
-
 func TestDiagnosticLiteralExactNamesWithPunctuation(t *testing.T) {
 	for _, tc := range []struct {
 		question, name string
-		want bool
+		want           bool
 	}{
 		{"Container app.", "app", true},
 		{"Pod apps/api.v2.", "api.v2", true},
@@ -126,7 +146,7 @@ func TestDiagnosticRejectsUnsupportedKind(t *testing.T) {
 
 func TestDiagnosticRequiresExplicitFalseSchedulingStatus(t *testing.T) {
 	for _, status := range []string{"", "Unknown", "True", "False"} {
-		generation := Generation{Confidence: "low", Budget: BudgetMetadata{Outcome: "inconclusive"}, Evidence: []Evidence{{Source: "tool.describe_resource", Outcome: EvidenceSuccess, Summary: `{"ok":true,"result":{"namespace":"apps","name":"api","phase":"Pending","conditions":[{"type":"PodScheduled","status":"`+status+`","reason":"Unschedulable"}]}}`}}}
+		generation := Generation{Confidence: "low", Budget: BudgetMetadata{Outcome: "inconclusive"}, Evidence: []Evidence{{Source: "tool.describe_resource", Outcome: EvidenceSuccess, Summary: `{"ok":true,"result":{"namespace":"apps","name":"api","phase":"Pending","conditions":[{"type":"PodScheduled","status":"` + status + `","reason":"Unschedulable"}]}}`}}}
 		renderDiagnosticFinding(&generation, diagnosticPlan{Kind: "pending_pod", Target: Target{Kind: "Pod", Namespace: "apps", Name: "api"}}, nil)
 		if (generation.Budget.Outcome == "answered") != (status == "False") {
 			t.Fatalf("unexpected outcome for status %q: %+v", status, generation)
@@ -135,13 +155,16 @@ func TestDiagnosticRequiresExplicitFalseSchedulingStatus(t *testing.T) {
 }
 
 func TestFluxDiagnosticRequiresCurrentGeneration(t *testing.T) {
-	for _, tc := range []struct{ fields string; confirmed bool }{
+	for _, tc := range []struct {
+		fields    string
+		confirmed bool
+	}{
 		{`"observed_generation":2,`, false},
 		{`"generation":2,`, false},
 		{`"generation":2,"observed_generation":1,`, false},
 		{`"generation":2,"observed_generation":2,`, true},
 	} {
-		generation := Generation{Confidence: "low", Budget: BudgetMetadata{Outcome: "inconclusive"}, Evidence: []Evidence{{Source: "tool.describe_flux_resource", Outcome: EvidenceSuccess, Summary: `{"ok":true,"result":{"namespace":"apps","name":"api",`+tc.fields+`"conditions":[{"type":"Ready","status":"False","reason":"BuildFailed"}]}}`}}}
+		generation := Generation{Confidence: "low", Budget: BudgetMetadata{Outcome: "inconclusive"}, Evidence: []Evidence{{Source: "tool.describe_flux_resource", Outcome: EvidenceSuccess, Summary: `{"ok":true,"result":{"namespace":"apps","name":"api",` + tc.fields + `"conditions":[{"type":"Ready","status":"False","reason":"BuildFailed"}]}}`}}}
 		renderDiagnosticFinding(&generation, diagnosticPlan{Kind: "flux_reconciliation", Target: Target{Kind: "Kustomization", Namespace: "apps", Name: "api"}}, nil)
 		if (generation.Budget.Outcome == "answered") != tc.confirmed {
 			t.Fatalf("unexpected generation evidence: %+v", generation)
@@ -167,8 +190,8 @@ func TestDiagnosticSurfacesPreviousTerminationEvidence(t *testing.T) {
 func TestDiagnosticExplicitNotFoundOnlyForPrimaryGet(t *testing.T) {
 	for _, tc := range []struct {
 		source, class string
-		status int
-		want bool
+		status        int
+		want          bool
 	}{
 		{"tool.describe_resource", "not_found", 404, true},
 		{"tool.describe_resource", "forbidden", 403, false},
