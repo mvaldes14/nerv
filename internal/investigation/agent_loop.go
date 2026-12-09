@@ -396,6 +396,9 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			if parseErr == nil {
 				parseErr = validateGroundedResourceReferences(answer.Answer, answer.RecommendedAction, visibleEvidence, req.Target)
 			}
+			if parseErr == nil && !advisory {
+				parseErr = validateEvidenceAdequacy(req, answer, visibleEvidence)
+			}
 			if parseErr == nil && synthesisLocked && len(synthesisEvidence) != len(evidence) {
 				answer.Confidence = "low"
 				answer.Uncertainty = append(answer.Uncertainty[:min(len(answer.Uncertainty), 11)], "Some retained evidence did not fit the final synthesis request; the finding covers only the supplied observations.")

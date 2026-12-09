@@ -21,6 +21,8 @@ func TestStructuredAnswerValidation(t *testing.T) {
 		`{"answer":"x","confidence":"certain","uncertainty":[],"recommended_action":"x","evidence_used":[]}`,
 		`{"answer":"x","confidence":"high","uncertainty":[],"recommended_action":"x","evidence_used":[],"extra":true}`,
 		`{"answer":"","confidence":"high","uncertainty":[],"recommended_action":"Inspect evidence.","evidence_used":[]}`,
+		`{"answer":"Risk replacement �","confidence":"low","uncertainty":[],"recommended_action":"Inspect."}`,
+		`{"answer":"Finding","confidence":"low","uncertainty":["uncertain �"],"recommended_action":"Inspect."}`,
 	} {
 		if _, err := parseStructuredAnswer(input); err == nil {
 			t.Fatalf("invalid answer accepted: %s", input)
@@ -64,6 +66,32 @@ func TestCapabilityGapFindingRequiresUnknownAndNoStateClaims(t *testing.T) {
 		if err := validateCapabilityGapFinding(answer); err == nil {
 			t.Errorf("unsupported capability-gap finding accepted: %+v", answer)
 		}
+	}
+}
+
+func TestEvidenceAdequacyRequiresRelevantMetricsAndHistoricalGaps(t *testing.T) {
+	question := Request{Question: "Which workloads are at risk of exceeding their memory limit?"}
+	answer := structuredAnswer{Answer: "Memory risk is high.", Confidence: "high", RecommendedAction: "Scale workloads."}
+	unrelated := []Evidence{{Source: "tool.get_cluster_health", Outcome: EvidenceSuccess, Summary: `{"ok":true,"result":{"status":"healthy"}}`}}
+	if err := validateEvidenceAdequacy(question, answer, unrelated); err == nil {
+		t.Fatal("unrelated cluster-health evidence accepted for memory-limit risk")
+	}
+	gap := structuredAnswer{Answer: "Memory utilization could not be collected because Metrics API is unavailable.", Confidence: "unknown", Uncertainty: []string{"Current risk cannot be determined."}, RecommendedAction: "Restore Metrics API access."}
+	if err := validateEvidenceAdequacy(question, gap, []Evidence{{Source: "tool.get_resource_utilization", Outcome: EvidenceUnavailable, Summary: `{"ok":false,"error":"Metrics API unavailable"}`}}); err != nil {
+		t.Fatalf("observed metrics capability gap rejected: %v", err)
+	}
+	if err := validateEvidenceAdequacy(question, gap, nil); err == nil {
+		t.Fatal("unverified Metrics API failure claim accepted")
+	}
+
+	historical := Request{Question: "Rank workloads by restart count over the last seven days."}
+	finding := structuredAnswer{Answer: "No workload had repeated restarts.", Confidence: "high", RecommendedAction: "No action."}
+	if err := validateEvidenceAdequacy(historical, finding, []Evidence{{Source: "tool.list_warning_events", Outcome: EvidenceSuccess, Summary: `{"ok":true,"result":[]}`}}); err == nil {
+		t.Fatal("historical restart claim accepted from warning events")
+	}
+	gap.Answer = "A seven-day restart ranking cannot be determined from current snapshots; historical counter changes are not available."
+	if err := validateEvidenceAdequacy(historical, gap, unrelated); err != nil {
+		t.Fatalf("qualified historical capability gap rejected: %v", err)
 	}
 }
 
@@ -261,10 +289,10 @@ func TestUsablePartialEvidenceRejectsFailedOrMissingPayloads(t *testing.T) {
 		`not JSON`,
 	} {
 		if usableAgentEvidence(EvidencePartial, content) {
-			t.Fatalf("invalid partial evidence accepted: %s",content)
+			t.Fatalf("invalid partial evidence accepted: %s", content)
 		}
 	}
-	if !usableAgentEvidence(EvidencePartial,`{"ok":true,"result":{"matched_count":137,"returned_count":38,"truncated":true}}`) {
+	if !usableAgentEvidence(EvidencePartial, `{"ok":true,"result":{"matched_count":137,"returned_count":38,"truncated":true}}`) {
 		t.Fatal("valid bounded structured result rejected")
 	}
 }
