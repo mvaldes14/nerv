@@ -349,8 +349,8 @@ func validateCandidateQuality(answer structuredAnswer, toolsUsed []string, requi
 func validateEvidenceAdequacy(req Request, answer structuredAnswer, evidence []Evidence) error {
 	question := strings.ToLower(req.Question)
 	if asksHistoricalRestartCount(question) {
-		if answer.Confidence != "unknown" || !statesCapabilityGap(answer) {
-			return fmt.Errorf("historical restart counts require an explicit capability-gap finding")
+		if answer.Confidence != "unknown" || !statesCapabilityGap(answer) || !hasUncertainty(answer) {
+			return fmt.Errorf("historical restart counts require an explicit capability-gap finding with uncertainty")
 		}
 	}
 	if asksMemoryLimitRisk(question) {
@@ -365,8 +365,8 @@ func validateEvidenceAdequacy(req Request, answer structuredAnswer, evidence []E
 			}
 		}
 		if !observed {
-			if !attempted || answer.Confidence != "unknown" || !statesCapabilityGap(answer) {
-				return fmt.Errorf("memory-limit risk requires usable utilization evidence or an observed utilization capability gap")
+			if !attempted || answer.Confidence != "unknown" || !statesCapabilityGap(answer) || !hasUncertainty(answer) {
+				return fmt.Errorf("memory-limit risk requires usable utilization evidence or an observed utilization capability gap with uncertainty")
 			}
 			if regexp.MustCompile(`\b[0-9]+\b`).MatchString(answer.Answer) || containsUnsupportedRiskConclusion(answer.Answer) {
 				return fmt.Errorf("memory-limit capability gap contains an unsupported risk conclusion")
@@ -395,6 +395,15 @@ func containsUnsupportedRiskConclusion(answer string) bool {
 	text := strings.ToLower(answer)
 	for _, phrase := range []string{"at risk", "high risk", "low risk", "risk is", "exceeding the limit", "near the limit", "approaching the limit"} {
 		if strings.Contains(text, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUncertainty(answer structuredAnswer) bool {
+	for _, item := range answer.Uncertainty {
+		if strings.TrimSpace(item) != "" {
 			return true
 		}
 	}

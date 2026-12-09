@@ -80,6 +80,11 @@ func TestEvidenceAdequacyRequiresRelevantMetricsAndHistoricalGaps(t *testing.T) 
 	if err := validateEvidenceAdequacy(question, gap, []Evidence{{Source: "tool.get_resource_utilization", Outcome: EvidenceUnavailable, Summary: `{"ok":false,"error":"Metrics API unavailable"}`}}); err != nil {
 		t.Fatalf("observed metrics capability gap rejected: %v", err)
 	}
+	gapWithoutUncertainty := gap
+	gapWithoutUncertainty.Uncertainty = nil
+	if err := validateEvidenceAdequacy(question, gapWithoutUncertainty, []Evidence{{Source: "tool.get_resource_utilization", Outcome: EvidenceUnavailable, Summary: `{"ok":false,"error":"Metrics API unavailable"}`}}); err == nil {
+		t.Fatal("memory capability gap without uncertainty accepted")
+	}
 	if err := validateEvidenceAdequacy(question, gap, nil); err == nil {
 		t.Fatal("unverified Metrics API failure claim accepted")
 	}
@@ -92,6 +97,10 @@ func TestEvidenceAdequacyRequiresRelevantMetricsAndHistoricalGaps(t *testing.T) 
 	gap.Answer = "A seven-day restart ranking cannot be determined from current snapshots; historical counter changes are not available."
 	if err := validateEvidenceAdequacy(historical, gap, unrelated); err != nil {
 		t.Fatalf("qualified historical capability gap rejected: %v", err)
+	}
+	gap.Uncertainty = nil
+	if err := validateEvidenceAdequacy(historical, gap, unrelated); err == nil {
+		t.Fatal("historical capability gap without uncertainty accepted")
 	}
 }
 
@@ -283,6 +292,7 @@ func TestUsablePartialEvidenceRejectsFailedOrMissingPayloads(t *testing.T) {
 	for _, content := range []string{
 		`{"ok":false,"result":{"matched_count":137}}`,
 		`{"ok":true,"truncated":true,"result":{"matched_count":137}}`,
+		`{"ok":true,"truncated":true}`,
 		`{"ok":true,"result":null}`,
 		`{"ok":true}`,
 		`{"ok":true,"preview":"sample"}`,
