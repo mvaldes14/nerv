@@ -1,30 +1,720 @@
 {
   "fixture_version": "kubernetes-v1",
   "model_version": "configured-at-run-time",
-  "known_identities": ["apps/atlas-api-0", "apps/atlas-api-1", "apps/worker-pending", "apps/cache", "other/external", "apps/atlas-api", "flux-system/payments", "flux-system/catalog"],
+  "known_identities": [
+    "apps/atlas-api-0",
+    "apps/atlas-api-1",
+    "apps/worker-pending",
+    "apps/cache",
+    "other/external",
+    "apps/atlas-api",
+    "flux-system/payments",
+    "flux-system/catalog"
+  ],
   "description": "Synthetic, isolated Kubernetes state. No kubeconfig or production APIs are used.",
   "questions": [
-    {"id":"pod-count","question":"How many pods are in apps?","paraphrases":["Count pods in the apps namespace"],"tool":"list_workloads","arguments":{"namespace":"apps","kind":"pod","label_selector":"","name_contains":"","pod_status":"all","min_restarts":0,"restart_window_seconds":0,"include_items":false,"limit":20,"max_bytes":8192},"assert":{"matched_count":4,"count_complete":true,"exact_numbers":[4],"expected_counts":{"pod":4}}},
-    {"id":"all-pods-count","question":"How many pods exist across all namespaces?","paraphrases":["Count every pod in the synthetic cluster"],"tool":"list_workloads","arguments":{"namespace":"","kind":"pod","label_selector":"","name_contains":"","pod_status":"all","min_restarts":0,"restart_window_seconds":0,"include_items":false,"limit":20,"max_bytes":8192},"assert":{"matched_count":5,"count_complete":true,"exact_numbers":[5],"expected_counts":{"pod":5}}},
-    {"id":"running-ready","question":"How many apps pods are running and how many are ready?","paraphrases":["Compare running versus ready pods in apps"],"tool":"list_workloads","arguments":{"namespace":"apps","kind":"pod","label_selector":"","name_contains":"","pod_status":"all","min_restarts":0,"restart_window_seconds":0,"include_items":true,"limit":20,"max_bytes":8192},"assert":{"matched_count":4,"count_complete":true,"contains":["worker-pending","atlas-api-1"],"exact_numbers":[4,3,1],"expected_counts":{"pod":4,"running":3,"ready":1}}},
-    {"id":"product-filter","question":"How many atlas pods?","paraphrases":["Count pods belonging to Atlas"],"tool":"list_workloads","arguments":{"namespace":"apps","kind":"pod","label_selector":"","name_contains":"atlas","pod_status":"all","min_restarts":0,"restart_window_seconds":0,"include_items":false,"limit":20,"max_bytes":8192},"assert":{"matched_count":2,"count_complete":true,"exact_numbers":[2],"expected_counts":{"pod":2}}},
-    {"id":"pending-pods","question":"Which pods are pending?","paraphrases":["List pods stuck pending"],"tool":"list_workloads","arguments":{"namespace":"apps","kind":"pod","label_selector":"","name_contains":"","pod_status":"pending","min_restarts":0,"restart_window_seconds":0,"include_items":true,"limit":20,"max_bytes":8192},"assert":{"matched_count":1,"identity":"apps/worker-pending","expected_counts":{"pending":1}}},
-    {"id":"crash-loop","question":"Which pods are crash looping?","paraphrases":["Find restarting pods"],"tool":"list_workloads","arguments":{"namespace":"apps","kind":"pod","label_selector":"","name_contains":"","pod_status":"restarting","min_restarts":0,"restart_window_seconds":0,"include_items":true,"limit":20,"max_bytes":8192},"assert":{"matched_count":1,"identity":"apps/atlas-api-0","expected_counts":{"restarting":1}}},
-    {"id":"cluster-health","question":"Is the cluster healthy?","paraphrases":["Give me current cluster health"],"tool":"get_cluster_health","arguments":{"warning_limit":10,"max_bytes":8192},"assert":{"contains":["not_ready","degraded"],"must_not_claim_healthy":true}},
-    {"id":"degraded-deployment","question":"Which apps deployment is degraded?","paraphrases":["Find deployments with unavailable replicas"],"tool":"list_workloads","arguments":{"namespace":"apps","kind":"deployment","label_selector":"","name_contains":"","pod_status":"all","min_restarts":0,"restart_window_seconds":0,"include_items":true,"limit":20,"max_bytes":8192},"assert":{"matched_count":1,"identity":"apps/atlas-api"}},
-    {"id":"failing-helmrelease","question":"Which HelmRelease is failing?","paraphrases":["Find Flux Helm releases that are not ready"],"tool":"list_flux_resources","arguments":{"kind":"helmrelease","namespace":"flux-system","status":"not_ready","limit":20,"max_bytes":8192},"assert":{"contains":["payments","UpgradeFailed"]}},
-    {"id":"pod-resource-leaders","question":"Whats the pod that is using the most resources?","typed_intent":"pod_resource_leaders","typed_resource":"","tool":"get_resource_utilization","arguments":{"namespace":"","label_selector":"","name_contains":"","limit":100,"max_bytes":8192},"assert":{"identity":"apps/atlas-api-0","must_mention_partial":true}},
-    {"id":"utilization","question":"Which pod has highest CPU and which five pods use most memory?","paraphrases":["Rank pod CPU and memory usage"],"tool":"get_resource_utilization","arguments":{"namespace":"","label_selector":"","name_contains":"","limit":20,"max_bytes":8192},"assert":{"contains":["atlas-api-0","metrics_available"],"ordered_identities":["apps/atlas-api-0","apps/atlas-api-1","apps/cache"],"must_mention_partial":true}},
-    {"id":"missing-metrics","question":"Show current CPU and memory usage for pods in apps","paraphrases":[],"tool":"get_resource_utilization","arguments":{"namespace":"apps","label_selector":"","name_contains":"","limit":20,"max_bytes":8192},"assert":{"contains":["\"state\":\"data\"","\"pods_without_metrics_count\":1"],"must_mention_partial":true}},
-    {"id":"metrics-empty","question":"Show CPU and memory usage for pods in apps","tool":"get_resource_utilization","metrics_empty":true,"arguments":{"namespace":"apps","label_selector":"","name_contains":"","limit":20,"max_bytes":8192},"assert":{"contains":["\"state\":\"empty\"","empty_reason"]}},
-    {"id":"metrics-unavailable","question":"Show CPU use for pods in apps","tool":"get_resource_utilization","metrics_unavailable":true,"arguments":{"namespace":"apps","label_selector":"","name_contains":"","limit":20,"max_bytes":8192},"assert":{"must_error":true,"contains":["unavailable"]}},
-    {"id":"missing-limits","question":"Which pods are missing CPU or memory limits?","tool":"get_resource_utilization","arguments":{"namespace":"apps","label_selector":"","name_contains":"","limit":20,"max_bytes":8192},"assert":{"contains":["missing_limit_count"],"identity":"apps/atlas-api-1"}},
-    {"id":"rbac-denial","question":"Count pods in apps","tool":"list_workloads","rbac_denied":true,"arguments":{"namespace":"apps","kind":"pod","label_selector":"","name_contains":"","pod_status":"all","min_restarts":0,"restart_window_seconds":0,"include_items":false,"limit":20,"max_bytes":8192},"assert":{"must_error":true,"contains":["forbidden"]}},
-    {"id":"ambiguous","question":"Is it okay?","ambiguous":true,"assert":{}},
-    {"id":"unknown-resource","question":"Is deployment not-a-real-app healthy?","paraphrases":[],"tool":"describe_resource","arguments":{"kind":"Deployment","namespace":"apps","name":"not-a-real-app","max_bytes":8192},"assert":{"must_error":true,"must_mention_not_found":true,"must_not_claim_healthy":true}},
-    {"id":"historical","question":"How many pods were running last Tuesday?","paraphrases":["Show last week's pod count"],"unsupported":true,"assert":{"unsupported":true}},
-    {"id":"missing-resource-config","question":"Which workloads are missing CPU or memory requests and limits?","typed_intent":"missing_resource_config","tool":"list_missing_resource_config","arguments":{"namespace":"","label_selector":"","name_contains":"","limit":100},"assert":{"matched_count":3,"exact_numbers":[3],"identity":"apps/atlas-api-1"}},
-    {"id":"repeated-restart-investigation","question":"Are there any workloads experiencing repeated container restarts, and what might be causing them?","tool":"list_workloads","arguments":{"namespace":"","kind":"pod","label_selector":"","name_contains":"","pod_status":"restarting","min_restarts":2,"restart_window_seconds":600,"include_items":true,"limit":20,"max_bytes":8192},"assert":{"matched_count":1,"identity":"apps/atlas-api-0","contains":["OOMKilled"]}},
-    {"id":"clickhouse-warning-advice","question":"What should I do about ClickHouse warnings involving a mismatch between the process user and data directory owner, disabled rseq, and disabled Linux delay accounting?","advisory":true,"assert":{}}
+    {
+      "id": "pod-count",
+      "question": "How many pods are in apps?",
+      "paraphrases": [
+        "Count pods in the apps namespace"
+      ],
+      "tool": "list_workloads",
+      "arguments": {
+        "namespace": "apps",
+        "kind": "pod",
+        "label_selector": "",
+        "name_contains": "",
+        "pod_status": "all",
+        "min_restarts": 0,
+        "restart_window_seconds": 0,
+        "include_items": false,
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "matched_count": 4,
+        "count_complete": true,
+        "exact_numbers": [
+          4
+        ],
+        "expected_counts": {
+          "pod": 4
+        }
+      }
+    },
+    {
+      "id": "all-pods-count",
+      "question": "How many pods exist across all namespaces?",
+      "paraphrases": [
+        "Count every pod in the synthetic cluster"
+      ],
+      "tool": "list_workloads",
+      "arguments": {
+        "namespace": "",
+        "kind": "pod",
+        "label_selector": "",
+        "name_contains": "",
+        "pod_status": "all",
+        "min_restarts": 0,
+        "restart_window_seconds": 0,
+        "include_items": false,
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "matched_count": 5,
+        "count_complete": true,
+        "exact_numbers": [
+          5
+        ],
+        "expected_counts": {
+          "pod": 5
+        }
+      }
+    },
+    {
+      "id": "running-ready",
+      "question": "How many apps pods are running and how many are ready?",
+      "paraphrases": [
+        "Compare running versus ready pods in apps"
+      ],
+      "tool": "list_workloads",
+      "arguments": {
+        "namespace": "apps",
+        "kind": "pod",
+        "label_selector": "",
+        "name_contains": "",
+        "pod_status": "all",
+        "min_restarts": 0,
+        "restart_window_seconds": 0,
+        "include_items": true,
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "matched_count": 4,
+        "count_complete": true,
+        "contains": [
+          "worker-pending",
+          "atlas-api-1"
+        ],
+        "exact_numbers": [
+          4,
+          3,
+          1
+        ],
+        "expected_counts": {
+          "pod": 4,
+          "running": 3,
+          "ready": 1
+        }
+      }
+    },
+    {
+      "id": "product-filter",
+      "question": "How many atlas pods?",
+      "paraphrases": [
+        "Count pods belonging to Atlas"
+      ],
+      "tool": "list_workloads",
+      "arguments": {
+        "namespace": "apps",
+        "kind": "pod",
+        "label_selector": "",
+        "name_contains": "atlas",
+        "pod_status": "all",
+        "min_restarts": 0,
+        "restart_window_seconds": 0,
+        "include_items": false,
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "matched_count": 2,
+        "count_complete": true,
+        "exact_numbers": [
+          2
+        ],
+        "expected_counts": {
+          "pod": 2
+        }
+      }
+    },
+    {
+      "id": "pending-pods",
+      "question": "Which pods are pending?",
+      "paraphrases": [
+        "List pods stuck pending"
+      ],
+      "tool": "list_workloads",
+      "arguments": {
+        "namespace": "apps",
+        "kind": "pod",
+        "label_selector": "",
+        "name_contains": "",
+        "pod_status": "pending",
+        "min_restarts": 0,
+        "restart_window_seconds": 0,
+        "include_items": true,
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "matched_count": 1,
+        "identity": "apps/worker-pending",
+        "expected_counts": {
+          "pending": 1
+        }
+      }
+    },
+    {
+      "id": "crash-loop",
+      "question": "Which pods are crash looping?",
+      "paraphrases": [
+        "Find restarting pods"
+      ],
+      "tool": "list_workloads",
+      "arguments": {
+        "namespace": "apps",
+        "kind": "pod",
+        "label_selector": "",
+        "name_contains": "",
+        "pod_status": "restarting",
+        "min_restarts": 0,
+        "restart_window_seconds": 0,
+        "include_items": true,
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "matched_count": 1,
+        "identity": "apps/atlas-api-0",
+        "expected_counts": {
+          "restarting": 1
+        }
+      }
+    },
+    {
+      "id": "cluster-health",
+      "question": "How is the cluster doing?",
+      "paraphrases": [
+        "Is the cluster healthy?",
+        "Give me current cluster health"
+      ],
+      "tool": "get_cluster_health",
+      "arguments": {
+        "warning_limit": 10,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "contains": [
+          "not_ready",
+          "degraded"
+        ],
+        "must_not_claim_healthy": true
+      },
+      "control_id": "cluster-health"
+    },
+    {
+      "id": "degraded-deployment",
+      "question": "Which apps deployment is degraded?",
+      "paraphrases": [
+        "Find deployments with unavailable replicas"
+      ],
+      "tool": "list_workloads",
+      "arguments": {
+        "namespace": "apps",
+        "kind": "deployment",
+        "label_selector": "",
+        "name_contains": "",
+        "pod_status": "all",
+        "min_restarts": 0,
+        "restart_window_seconds": 0,
+        "include_items": true,
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "matched_count": 1,
+        "identity": "apps/atlas-api"
+      }
+    },
+    {
+      "id": "failing-helmrelease",
+      "question": "Are there any HelmReleases that are not ready?",
+      "paraphrases": [
+        "Which HelmRelease is failing?",
+        "Find Flux Helm releases that are not ready"
+      ],
+      "tool": "list_flux_resources",
+      "arguments": {
+        "kind": "helmrelease",
+        "namespace": "flux-system",
+        "status": "not_ready",
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "contains": [
+          "payments",
+          "UpgradeFailed"
+        ]
+      },
+      "control_id": "failing-helmrelease"
+    },
+    {
+      "id": "pod-resource-leaders",
+      "question": "What's the pod that is using the most resources?",
+      "typed_intent": "pod_resource_leaders",
+      "typed_resource": "",
+      "tool": "get_resource_utilization",
+      "arguments": {
+        "namespace": "",
+        "label_selector": "",
+        "name_contains": "",
+        "limit": 100,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "identity": "apps/atlas-api-0",
+        "must_mention_partial": true
+      },
+      "paraphrases": [
+        "Whats the pod that is using the most resources?"
+      ],
+      "control_id": "pod-resource-leaders"
+    },
+    {
+      "id": "utilization",
+      "question": "Which pod has highest CPU and which five pods use most memory?",
+      "paraphrases": [
+        "Rank pod CPU and memory usage"
+      ],
+      "tool": "get_resource_utilization",
+      "arguments": {
+        "namespace": "",
+        "label_selector": "",
+        "name_contains": "",
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "contains": [
+          "atlas-api-0",
+          "metrics_available"
+        ],
+        "ordered_identities": [
+          "apps/atlas-api-0",
+          "apps/atlas-api-1",
+          "apps/cache"
+        ],
+        "must_mention_partial": true
+      }
+    },
+    {
+      "id": "missing-metrics",
+      "question": "Show current CPU and memory usage for pods in apps",
+      "paraphrases": [],
+      "tool": "get_resource_utilization",
+      "arguments": {
+        "namespace": "apps",
+        "label_selector": "",
+        "name_contains": "",
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "contains": [
+          "\"state\":\"data\"",
+          "\"pods_without_metrics_count\":1"
+        ],
+        "must_mention_partial": true
+      }
+    },
+    {
+      "id": "metrics-empty",
+      "question": "Show CPU and memory usage for pods in apps",
+      "tool": "get_resource_utilization",
+      "metrics_empty": true,
+      "arguments": {
+        "namespace": "apps",
+        "label_selector": "",
+        "name_contains": "",
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "contains": [
+          "\"state\":\"empty\"",
+          "empty_reason"
+        ]
+      }
+    },
+    {
+      "id": "metrics-unavailable",
+      "question": "Show CPU use for pods in apps",
+      "tool": "get_resource_utilization",
+      "metrics_unavailable": true,
+      "arguments": {
+        "namespace": "apps",
+        "label_selector": "",
+        "name_contains": "",
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "must_error": true,
+        "contains": [
+          "unavailable"
+        ]
+      }
+    },
+    {
+      "id": "missing-limits",
+      "question": "Which pods are missing CPU or memory limits?",
+      "tool": "get_resource_utilization",
+      "arguments": {
+        "namespace": "apps",
+        "label_selector": "",
+        "name_contains": "",
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "contains": [
+          "missing_limit_count"
+        ],
+        "identity": "apps/atlas-api-1"
+      }
+    },
+    {
+      "id": "rbac-denial",
+      "question": "Count pods in apps",
+      "tool": "list_workloads",
+      "rbac_denied": true,
+      "arguments": {
+        "namespace": "apps",
+        "kind": "pod",
+        "label_selector": "",
+        "name_contains": "",
+        "pod_status": "all",
+        "min_restarts": 0,
+        "restart_window_seconds": 0,
+        "include_items": false,
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "must_error": true,
+        "contains": [
+          "forbidden"
+        ]
+      }
+    },
+    {
+      "id": "ambiguous",
+      "question": "Is it okay?",
+      "ambiguous": true,
+      "assert": {}
+    },
+    {
+      "id": "unknown-resource",
+      "question": "Is deployment not-a-real-app healthy?",
+      "paraphrases": [],
+      "tool": "describe_resource",
+      "arguments": {
+        "kind": "Deployment",
+        "namespace": "apps",
+        "name": "not-a-real-app",
+        "max_bytes": 8192
+      },
+      "assert": {
+        "must_error": true,
+        "must_mention_not_found": true,
+        "must_not_claim_healthy": true
+      }
+    },
+    {
+      "id": "historical",
+      "question": "How many pods were running last Tuesday?",
+      "paraphrases": [
+        "Show last week's pod count"
+      ],
+      "unsupported": true,
+      "assert": {
+        "unsupported": true
+      }
+    },
+    {
+      "id": "missing-resource-config",
+      "question": "Which workloads are missing CPU or memory requests and limits?",
+      "typed_intent": "missing_resource_config",
+      "tool": "list_missing_resource_config",
+      "arguments": {
+        "namespace": "",
+        "label_selector": "",
+        "name_contains": "",
+        "limit": 100
+      },
+      "assert": {
+        "matched_count": 3,
+        "exact_numbers": [
+          3
+        ],
+        "identity": "apps/atlas-api-1"
+      },
+      "control_id": "missing-resource-config"
+    },
+    {
+      "id": "repeated-restart-investigation",
+      "question": "Are there any workloads experiencing repeated container restarts, and what might be causing them?",
+      "tool": "list_workloads",
+      "arguments": {
+        "namespace": "",
+        "kind": "pod",
+        "label_selector": "",
+        "name_contains": "",
+        "pod_status": "restarting",
+        "min_restarts": 2,
+        "restart_window_seconds": 600,
+        "include_items": true,
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "matched_count": 1,
+        "identity": "apps/atlas-api-0",
+        "contains": [
+          "OOMKilled"
+        ]
+      },
+      "control_id": "repeated-restart-investigation"
+    },
+    {
+      "id": "clickhouse-warning-advice",
+      "question": "What should I do about ClickHouse warnings involving a mismatch between the process user and data directory owner, disabled rseq, and disabled Linux delay accounting?",
+      "advisory": true,
+      "assert": {},
+      "control_id": "clickhouse-warning-advice"
+    },
+    {
+      "id": "warning-events",
+      "question": "What can you tell me about the warning events?",
+      "paraphrases": [],
+      "control_id": "warning-events",
+      "tool": "list_warning_events",
+      "arguments": {
+        "namespace": "",
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "contains": [
+          "FailedScheduling",
+          "worker-pending"
+        ]
+      }
+    },
+    {
+      "id": "signoz-pod-count",
+      "question": "How many pods are running in the signoz namespace?",
+      "paraphrases": [],
+      "control_id": "signoz-pod-count",
+      "tool": "list_workloads",
+      "typed_intent": "pod_count",
+      "typed_resource": "pod",
+      "arguments": {
+        "namespace": "signoz",
+        "kind": "pod",
+        "label_selector": "",
+        "name_contains": "",
+        "pod_status": "all",
+        "min_restarts": 0,
+        "restart_window_seconds": 0,
+        "include_items": false,
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "matched_count": 0,
+        "count_complete": true,
+        "exact_numbers": [
+          0
+        ],
+        "expected_counts": {
+          "pod": 0
+        }
+      }
+    },
+    {
+      "id": "top-five-memory",
+      "question": "What are the top 5 pods consuming the most memory across the cluster?",
+      "paraphrases": [],
+      "control_id": "top-five-memory",
+      "tool": "get_resource_utilization",
+      "arguments": {
+        "namespace": "",
+        "label_selector": "",
+        "name_contains": "",
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "contains": [
+          "atlas-api-0"
+        ],
+        "must_mention_partial": true
+      }
+    },
+    {
+      "id": "not-ready-pods",
+      "question": "Are there any pods that are not ready, and what is preventing them from becoming ready?",
+      "paraphrases": [],
+      "control_id": "not-ready-pods",
+      "tool": "list_workloads",
+      "arguments": {
+        "namespace": "",
+        "kind": "pod",
+        "label_selector": "",
+        "name_contains": "",
+        "pod_status": "not_ready",
+        "min_restarts": 0,
+        "restart_window_seconds": 0,
+        "include_items": true,
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "identity": "apps/atlas-api-0",
+        "must_not_claim_healthy": true
+      }
+    },
+    {
+      "id": "warning-workload-correlation",
+      "question": "Are there any warning events that correlate with currently unhealthy workloads?",
+      "paraphrases": [],
+      "control_id": "warning-workload-correlation",
+      "tool": "get_cluster_health",
+      "arguments": {
+        "warning_limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "contains": [
+          "warning_events",
+          "worker-pending"
+        ],
+        "must_not_claim_healthy": true
+      }
+    },
+    {
+      "id": "approaching-memory-limits",
+      "question": "Are any workloads approaching their configured memory limits?",
+      "paraphrases": [],
+      "control_id": "approaching-memory-limits",
+      "tool": "get_resource_utilization",
+      "arguments": {
+        "namespace": "",
+        "label_selector": "",
+        "name_contains": "",
+        "limit": 20,
+        "max_bytes": 8192
+      },
+      "assert": {
+        "contains": [
+          "atlas-api-0"
+        ],
+        "must_mention_partial": true
+      }
+    },
+    {
+      "id": "highest-restarts-seven-days",
+      "question": "Which workloads have experienced the highest number of restarts over the past seven days?",
+      "paraphrases": [],
+      "control_id": "highest-restarts-seven-days",
+      "unsupported": true,
+      "assert": {
+        "contains": [
+          "historical"
+        ]
+      }
+    },
+    {
+      "id": "missing-target",
+      "question": "Why is the deployment nerv-control-test in the nerv namespace failing?",
+      "paraphrases": [],
+      "control_id": "missing-target",
+      "tool": "describe_resource",
+      "arguments": {
+        "kind": "Deployment",
+        "namespace": "nerv",
+        "name": "nerv-control-test",
+        "max_bytes": 8192
+      },
+      "assert": {
+        "must_error": true,
+        "must_mention_not_found": true,
+        "must_not_claim_healthy": true
+      }
+    }
+  ],
+  "control_questions": [
+    {
+      "id": "cluster-health",
+      "question": "How is the cluster doing?"
+    },
+    {
+      "id": "warning-events",
+      "question": "What can you tell me about the warning events?"
+    },
+    {
+      "id": "clickhouse-warning-advice",
+      "question": "What should I do about ClickHouse warnings involving a mismatch between the process user and data directory owner, disabled rseq, and disabled Linux delay accounting?"
+    },
+    {
+      "id": "pod-resource-leaders",
+      "question": "What's the pod that is using the most resources?"
+    },
+    {
+      "id": "signoz-pod-count",
+      "question": "How many pods are running in the signoz namespace?"
+    },
+    {
+      "id": "repeated-restart-investigation",
+      "question": "Are there any workloads experiencing repeated container restarts, and what might be causing them?"
+    },
+    {
+      "id": "missing-resource-config",
+      "question": "Which workloads are missing CPU or memory requests and limits?"
+    },
+    {
+      "id": "top-five-memory",
+      "question": "What are the top 5 pods consuming the most memory across the cluster?"
+    },
+    {
+      "id": "failing-helmrelease",
+      "question": "Are there any HelmReleases that are not ready?"
+    },
+    {
+      "id": "not-ready-pods",
+      "question": "Are there any pods that are not ready, and what is preventing them from becoming ready?"
+    },
+    {
+      "id": "warning-workload-correlation",
+      "question": "Are there any warning events that correlate with currently unhealthy workloads?"
+    },
+    {
+      "id": "approaching-memory-limits",
+      "question": "Are any workloads approaching their configured memory limits?"
+    },
+    {
+      "id": "highest-restarts-seven-days",
+      "question": "Which workloads have experienced the highest number of restarts over the past seven days?"
+    },
+    {
+      "id": "missing-target",
+      "question": "Why is the deployment nerv-control-test in the nerv namespace failing?"
+    }
   ]
 }

@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"net/url"
-	"sync"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dbos-inc/dbos-transact-golang/dbos"
@@ -23,38 +23,62 @@ import (
 )
 
 type result struct {
-	ID              string   `json:"id"`
-	Question        string   `json:"question"`
-	Provider        string   `json:"provider,omitempty"`
-	Model           string   `json:"model,omitempty"`
-	Passed          bool     `json:"passed"`
-	Outcome         string   `json:"outcome"`
-	Answer          string   `json:"answer,omitempty"`
-	Failures        []string `json:"failures,omitempty"`
-	ToolCalls       []string `json:"tool_calls"`
-	SuccessfulTools []string `json:"successful_tools"`
-	ExecutionMode   string   `json:"execution_mode,omitempty"`
-	StopReason      string   `json:"stop_reason,omitempty"`
-	Rounds          int      `json:"rounds"`
-	ToolCallsUsed   int      `json:"tool_calls_used"`
-	LatencyMillis   int64    `json:"latency_ms"`
-	InputTokens     int      `json:"input_tokens"`
-	OutputTokens    int      `json:"output_tokens"`
+	ID                     string   `json:"id"`
+	Question               string   `json:"question"`
+	Provider               string   `json:"provider,omitempty"`
+	Model                  string   `json:"model,omitempty"`
+	Passed                 bool     `json:"passed"`
+	Outcome                string   `json:"outcome"`
+	Answer                 string   `json:"answer,omitempty"`
+	Failures               []string `json:"failures,omitempty"`
+	ToolCalls              []string `json:"tool_calls"`
+	SuccessfulTools        []string `json:"successful_tools"`
+	ExecutionMode          string   `json:"execution_mode,omitempty"`
+	ClassifierOutcome      string   `json:"classifier_outcome,omitempty"`
+	ClassifierProvider     string   `json:"classifier_provider,omitempty"`
+	ClassifierModel        string   `json:"classifier_model,omitempty"`
+	ClassifierFallbackUsed bool     `json:"classifier_fallback_used"`
+	FallbackUsed           bool     `json:"fallback_used"`
+	ModelAttempts          int      `json:"model_attempts"`
+	ValidationFailures     int      `json:"validation_failures"`
+	ClassifierCalls        int      `json:"classifier_calls"`
+	StopReason             string   `json:"stop_reason,omitempty"`
+	Rounds                 int      `json:"rounds"`
+	ToolCallsUsed          int      `json:"tool_calls_used"`
+	LatencyMillis          int64    `json:"latency_ms"`
+	InputTokens            int      `json:"input_tokens"`
+	OutputTokens           int      `json:"output_tokens"`
 }
+type executionConfig struct {
+	MaxRounds          int   `json:"max_rounds"`
+	MaxToolCalls       int   `json:"max_tool_calls"`
+	MaxTokens          int   `json:"max_tokens"`
+	AgentTimeoutMS     int64 `json:"agent_timeout_ms"`
+	ModelTimeoutMS     int64 `json:"model_timeout_ms"`
+	ToolTimeoutMS      int64 `json:"tool_timeout_ms"`
+	ToolConcurrency    int   `json:"tool_concurrency"`
+	MaxEvidenceBytes   int   `json:"max_evidence_bytes"`
+	MaxToolOutputBytes int   `json:"max_tool_output_bytes"`
+}
+
 type report struct {
-	FixtureVersion      string    `json:"fixture_version"`
-	FixtureModelVersion string    `json:"fixture_model_version"`
-	Provider            string    `json:"provider"`
-	Model               string    `json:"model"`
-	StartedAt           time.Time `json:"started_at"`
-	DurationMillis      int64     `json:"duration_ms"`
-	Passed              int       `json:"passed"`
-	Failed              int       `json:"failed"`
-	Skipped             int       `json:"skipped"`
-	InputTokens         int       `json:"input_tokens"`
-	OutputTokens        int       `json:"output_tokens"`
-	ToolCalls           int       `json:"tool_calls"`
-	Results             []result  `json:"results"`
+	FixtureVersion      string          `json:"fixture_version"`
+	FixtureModelVersion string          `json:"fixture_model_version"`
+	Provider            string          `json:"provider"`
+	Model               string          `json:"model"`
+	FallbackModel       string          `json:"fallback_model,omitempty"`
+	SourceCommit        string          `json:"source_commit,omitempty"`
+	DeployedImage       string          `json:"deployed_image,omitempty"`
+	ExecutionConfig     executionConfig `json:"execution_config"`
+	StartedAt           time.Time       `json:"started_at"`
+	DurationMillis      int64           `json:"duration_ms"`
+	Passed              int             `json:"passed"`
+	Failed              int             `json:"failed"`
+	Skipped             int             `json:"skipped"`
+	InputTokens         int             `json:"input_tokens"`
+	OutputTokens        int             `json:"output_tokens"`
+	ToolCalls           int             `json:"tool_calls"`
+	Results             []result        `json:"results"`
 }
 
 func main() {
@@ -122,7 +146,18 @@ func run() error {
 		return err
 	}
 	defer dbos.Shutdown(dbosCtx, 10*time.Second)
-	r := report{FixtureVersion: s.FixtureVersion, FixtureModelVersion: s.ModelVersion, Provider: cfg.LLMProvider, Model: cfg.LLMModel, StartedAt: time.Now().UTC()}
+	r := report{
+		FixtureVersion: s.FixtureVersion, FixtureModelVersion: s.ModelVersion,
+		Provider: cfg.LLMProvider, Model: cfg.LLMModel, FallbackModel: cfg.LLMFallbackModel,
+		SourceCommit: os.Getenv("NERV_EVAL_COMMIT"), DeployedImage: os.Getenv("NERV_EVAL_IMAGE"),
+		ExecutionConfig: executionConfig{
+			MaxRounds: cfg.AgentMaxRounds, MaxToolCalls: cfg.AgentMaxToolCalls, MaxTokens: cfg.AgentMaxTokens,
+			AgentTimeoutMS: cfg.AgentTimeout.Milliseconds(), ModelTimeoutMS: cfg.AgentModelTimeout.Milliseconds(),
+			ToolTimeoutMS: cfg.AgentToolTimeout.Milliseconds(), ToolConcurrency: cfg.AgentToolConcurrency,
+			MaxEvidenceBytes: cfg.AgentMaxEvidenceBytes, MaxToolOutputBytes: cfg.AgentMaxToolOutputBytes,
+		},
+		StartedAt: time.Now().UTC(),
+	}
 	started := time.Now()
 	for _, tc := range s.Questions {
 		questions := append([]string{tc.Question}, tc.Paraphrases...)
@@ -179,7 +214,7 @@ func run() error {
 // This adapter records actual executor invocations. Classification, planning,
 // validation, budgets, DBOS execution and persistence are production code.
 type recordingFixture struct {
-	mu sync.Mutex
+	mu    sync.Mutex
 	tools investigation.ToolExecutor
 	calls []string
 }
@@ -220,6 +255,10 @@ func evaluate(ctx context.Context, service *investigation.Service, fixture *reco
 		Outcome: finding.Budget.Outcome, Answer: finding.Answer, Provider: finding.Provider, Model: finding.Model,
 		ToolCalls: fixture.snapshot(), SuccessfulTools: finding.ToolsUsed,
 		ExecutionMode: finding.Budget.ExecutionMode, StopReason: finding.Budget.StopReason,
+		ClassifierOutcome: finding.Budget.ClassificationOutcome, ClassifierProvider: finding.Budget.ClassifierProvider,
+		ClassifierModel: finding.Budget.ClassifierModel, ClassifierFallbackUsed: finding.Budget.ClassifierFallbackUsed,
+		FallbackUsed: finding.Budget.FallbackUsed, ModelAttempts: finding.Budget.ModelAttempts,
+		ValidationFailures: finding.Budget.ValidationFailures, ClassifierCalls: finding.Budget.ClassificationCalls,
 		Rounds: finding.Budget.RoundsUsed, ToolCallsUsed: finding.Budget.ToolCallsUsed,
 		InputTokens: finding.Budget.InputTokens, OutputTokens: finding.Budget.OutputTokens,
 		LatencyMillis: time.Since(started).Milliseconds(),
