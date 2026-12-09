@@ -4,6 +4,7 @@ vars:
   IMAGE: '{{.IMAGE | default "ghcr.io/mvaldes14/nerv:dev"}}'
   KUBE_CONTEXT: '{{.KUBE_CONTEXT | default "docker-desktop"}}'
   DATABASE_URL: 'postgres://nerv:nerv@localhost:5432/nerv?sslmode=disable'
+  GO_DOCKER_CACHE_MOUNTS: '-v nerv-go-mod-cache:/go/pkg/mod -v nerv-go-build-cache:/root/.cache/go-build'
 
 tasks:
   default:
@@ -13,12 +14,12 @@ tasks:
   test:
     desc: Run Go tests in Docker
     cmds:
-      - docker run --rm -v "${PWD}:/src" -w /src golang:1.27-alpine go test ./...
+      - docker run --rm -v "${PWD}:/src" {{.GO_DOCKER_CACHE_MOUNTS}} -w /src golang:1.27-alpine go test ./...
 
   evals:
     desc: Run offline investigation evaluation suite in Docker (no model credentials)
     cmds:
-      - docker run --rm -v "${PWD}:/src" -w /src golang:1.27-alpine go test ./evals/ ./cmd/nerv-eval/...
+      - docker run --rm -v "${PWD}:/src" {{.GO_DOCKER_CACHE_MOUNTS}} -w /src golang:1.27-alpine go test ./evals/ ./cmd/nerv-eval/...
 
   evals:live:
     desc: Run opt-in Agent Gateway evaluations against synthetic Kubernetes fixtures
@@ -37,7 +38,7 @@ tasks:
           if [ "$i" = 60 ]; then echo "Disposable evaluation database did not become ready" >&2; exit 1; fi
           sleep 1
         done
-        docker run --rm --network "$network" -v "${PWD}:/src" -w /src \
+        docker run --rm --network "$network" -v "${PWD}:/src" {{.GO_DOCKER_CACHE_MOUNTS}} -w /src \
           -e NERV_EVAL_DATABASE_URL='postgres://nerv:nerv@postgres:5432/nerv_eval?sslmode=disable' \
           -e NERV_AGENTGATEWAY_URL -e NERV_AGENTGATEWAY_TOKEN -e NERV_LLM_PROVIDER -e NERV_LLM_MODEL -e NERV_LLM_FALLBACK_MODEL -e NERV_EVAL_OUTPUT \
           -e NERV_AGENT_MAX_ROUNDS -e NERV_AGENT_MAX_TOOL_CALLS -e NERV_AGENT_MAX_TOKENS -e NERV_AGENT_TIMEOUT -e NERV_AGENT_MODEL_TIMEOUT -e NERV_AGENT_TOOL_TIMEOUT -e NERV_AGENT_TOOL_CONCURRENCY -e NERV_AGENT_MAX_EVIDENCE_BYTES -e NERV_AGENT_MAX_TOOL_OUTPUT_BYTES \
@@ -46,7 +47,7 @@ tasks:
   vet:
     desc: Run go vet in Docker
     cmds:
-      - docker run --rm -v "${PWD}:/src" -w /src golang:1.27-alpine go vet ./...
+      - docker run --rm -v "${PWD}:/src" {{.GO_DOCKER_CACHE_MOUNTS}} -w /src golang:1.27-alpine go vet ./...
 
   run:ask:
     desc: Run a local CLI investigation smoke test

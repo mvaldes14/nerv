@@ -6,10 +6,16 @@ import (
 )
 
 type Suite struct {
-	FixtureVersion  string     `json:"fixture_version"`
-	ModelVersion    string     `json:"model_version"`
-	KnownIdentities []string   `json:"known_identities"`
-	Questions       []Scenario `json:"questions"`
+	FixtureVersion   string            `json:"fixture_version"`
+	ModelVersion     string            `json:"model_version"`
+	KnownIdentities  []string          `json:"known_identities"`
+	ControlQuestions []ControlQuestion `json:"control_questions"`
+	Questions        []Scenario        `json:"questions"`
+}
+
+type ControlQuestion struct {
+	ID       string `json:"id"`
+	Question string `json:"question"`
 }
 type Assertions struct {
 	MatchedCount        *int           `json:"matched_count"`
@@ -28,6 +34,7 @@ type Assertions struct {
 
 type Scenario struct {
 	ID                 string         `json:"id"`
+	ControlID          string         `json:"control_id,omitempty"`
 	Question           string         `json:"question"`
 	Paraphrases        []string       `json:"paraphrases"`
 	Tool               string         `json:"tool"`
