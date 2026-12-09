@@ -378,19 +378,32 @@ func validateSubstantiveFinding(answer structuredAnswer, evidence []Evidence, to
 		}
 		return fmt.Errorf("answer contains no observation or explicit capability limitation")
 	}
-	text := strings.ToLower(answer.Answer)
+	if isPlaceholderFinding(answer.Answer) {
+		return fmt.Errorf("answer is a placeholder, not a finding")
+	}
+	used := make(map[string]bool, len(toolsUsed))
+	for _, name := range toolsUsed {
+		used[name] = true
+	}
 	for _, item := range evidence {
-		if evidenceContainsAnswerFact(item, text) {
+		if !strings.HasPrefix(item.Source, "tool.") || !used[strings.TrimPrefix(item.Source, "tool.")] {
+			continue
+		}
+		outcome := item.Outcome
+		if outcome == "" {
+			outcome = inferToolOutcome(ToolResult{Content: item.Summary})
+		}
+		if usableAgentEvidence(outcome, item.Summary) {
 			return nil
 		}
-		if statesCapabilityGap(answer) && hasUncertainty(answer) {
-			value := strings.ToLower(answer.Answer + " " + strings.Join(answer.Uncertainty, " "))
-			if item.Outcome == EvidencePartial || item.Outcome == EvidenceUnavailable || item.Outcome == EvidenceForbidden || strings.Contains(value, "not collected") || strings.Contains(value, "not been collected") || strings.Contains(value, "not measured") || strings.Contains(value, "not been measured") {
-				return nil
-			}
+		if statesCapabilityGap(answer) && hasUncertainty(answer) && (outcome == EvidencePartial || outcome == EvidenceUnavailable || outcome == EvidenceForbidden) {
+			return nil
 		}
 	}
-	return fmt.Errorf("answer is not grounded in a retained observation or capability limitation")
+	if len(toolsUsed) == 0 && statesCapabilityGap(answer) && hasUncertainty(answer) {
+		return nil
+	}
+	return fmt.Errorf("answer has no usable retained evidence or supported capability limitation")
 }
 
 func validateNERVToolRecommendations(answer structuredAnswer, definitions []ToolDefinition) error {
@@ -479,9 +492,11 @@ func claimsRestartAbsence(answer string) bool {
 }
 
 type restartQueryScope struct {
-	Namespace     string
-	LabelSelector string
-	NameContains  string
+	Namespace            string
+	LabelSelector        string
+	NameContains         string
+	MinRestarts          int
+	RestartWindowSeconds int
 }
 
 func completeZeroRestartQuery(evidence []Evidence) (restartQueryScope, bool) {
@@ -521,7 +536,7 @@ func completeZeroRestartQuery(evidence []Evidence) (restartQueryScope, bool) {
 		if strings.EqualFold(namespace, "all") {
 			namespace = ""
 		}
-		return restartQueryScope{Namespace: namespace, LabelSelector: strings.TrimSpace(*args.LabelSelector), NameContains: strings.TrimSpace(*args.NameContains)}, true
+		return restartQueryScope{Namespace: namespace, LabelSelector: strings.TrimSpace(*args.LabelSelector), NameContains: strings.TrimSpace(*args.NameContains), MinRestarts: *args.MinRestarts, RestartWindowSeconds: *args.RestartWindowSeconds}, true
 	}
 	return restartQueryScope{}, false
 }
@@ -536,32 +551,26 @@ func hasUnrestrictedRestartAbsence(answer string) bool {
 }
 
 func restartAbsenceIsScoped(answer string, scope restartQueryScope) bool {
+	found := false
+	globalScope := regexp.MustCompile(`(?i)\b(?:cluster[- ]wide|across all namespaces|in all namespaces|throughout the cluster|entire cluster)\b`)
+	filterReference := regexp.MustCompile(`(?i)\b(?:matched|match|filter|query|restart window)\b`)
 	for _, clause := range restartAbsenceClauseSplit.Split(answer, -1) {
 		value := strings.ToLower(strings.TrimSpace(clause))
-		if !unrestrictedAbsencePattern.MatchString(value) {
+		if !unrestrictedAbsencePattern.MatchString(value) && !restartAbsenceClaimPattern.MatchString(value) {
 			continue
 		}
-		if !regexp.MustCompile(`(?i)\b(?:matched|match|filter|query|restart window)\b`).MatchString(value) {
+		found = true
+		if !filterReference.MatchString(value) {
 			return false
 		}
-		if regexp.MustCompile(`(?i)\b(?:cluster[- ]wide|across all namespaces|in all namespaces|throughout the cluster|entire cluster)\b`).MatchString(value) && scope.Namespace != "" {
+		if globalScope.MatchString(value) && scope.Namespace != "" {
 			return false
 		}
-		return true
-	}
-	// A filter-specific zero-match statement is valid even when it does not
-	// restate the words "no workloads were observed".
-	for _, clause := range restartAbsenceClauseSplit.Split(answer, -1) {
-		value := strings.ToLower(strings.TrimSpace(clause))
-		if regexp.MustCompile(`(?i)\bno\s+(?:matching\s+)?(?:pods?|workloads?|containers?)\s+(?:were\s+)?(?:matched|found|returned)\b|\bzero\s+(?:pods?|workloads?|containers?)?\s*matches?\b`).MatchString(value) &&
-			regexp.MustCompile(`(?i)\b(?:matched|match|filter|query|restart window)\b`).MatchString(value) {
-			if regexp.MustCompile(`(?i)\b(?:cluster[- ]wide|across all namespaces|in all namespaces|throughout the cluster|entire cluster)\b`).MatchString(value) && scope.Namespace != "" {
-				return false
-			}
-			return true
+		if strings.Contains(value, "namespace") && scope.Namespace != "" && !regexp.MustCompile(`(?i)\b`+regexp.QuoteMeta(scope.Namespace)+`\b`).MatchString(value) {
+			return false
 		}
 	}
-	return false
+	return found
 }
 
 func asksMemoryLimitRisk(question string) bool {
