@@ -281,6 +281,27 @@ func executeDiagnosticPlan(ctx context.Context, plan diagnosticPlan, classificat
 	return generation, nil
 }
 
+func diagnosticEvidenceForTarget(evidence []Evidence, target Target) []Evidence {
+	filtered := make([]Evidence, 0, len(evidence))
+	for _, item := range evidence {
+		if item.Source != "tool.describe_resource" && item.Source != "tool.describe_flux_resource" {
+			filtered = append(filtered, item)
+			continue
+		}
+		var envelope struct {
+			Result struct {
+				Namespace string `json:"namespace"`
+				Name      string `json:"name"`
+			} `json:"result"`
+		}
+		if json.Unmarshal([]byte(item.Summary), &envelope) != nil || envelope.Result.Namespace != target.Namespace || envelope.Result.Name != target.Name {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	return filtered
+}
+
 func applyDiagnosticSynthesis(ctx context.Context, generation *Generation, plan diagnosticPlan, limits AgentBudget, startedAt time.Time, modelStep agentModelStep) {
 	remaining := limits.Timeout - time.Since(startedAt)
 	remainingTokens := limits.MaxTokens - generation.Budget.TotalTokens
@@ -289,25 +310,42 @@ func applyDiagnosticSynthesis(ctx context.Context, generation *Generation, plan 
 	}
 	req := Request{Source: SourceHTTPAsk, Question: fmt.Sprintf("Diagnose observed %s '%s/%s' without inferring beyond supplied observations.", plan.Target.Kind, plan.Target.Namespace, plan.Target.Name), Target: &plan.Target}
 	decision := Decision{Action: "investigate"}
-	synthesis, evidence, tools := compactSynthesisRequest(req, decision, Evidence{Source: SourceHTTPAsk, Summary: req.Question}, generation.Evidence, remainingTokens)
+	synthesis, evidence, tools := compactSynthesisRequest(req, decision, Evidence{Source: SourceHTTPAsk, Summary: req.Question}, diagnosticEvidenceForTarget(generation.Evidence, plan.Target), remainingTokens)
 	if len(tools) == 0 {
 		return
 	}
-	synthesis.MaxOutputTokens = min(512, remainingTokens-estimateRequestTokens(synthesis))
-	if synthesis.MaxOutputTokens <= 0 {
+	inputEstimate := estimateRequestTokens(synthesis)
+	outputBudget := remainingTokens - inputEstimate
+	if outputBudget <= 0 {
+		return
+	}
+	synthesis.MaxOutputTokens = min(512, outputBudget)
+	if inputEstimate+synthesis.MaxOutputTokens > remainingTokens {
 		return
 	}
 	response, err := modelStep(ctx, 1, min(remaining, limits.ModelTimeout), synthesis)
 	generation.Budget.RoundsUsed++
 	generation.Budget.ModelAttempts += max(1, response.Attempts)
+	if err != nil || response.Failure != nil {
+		return
+	}
+	usedTokens := response.Usage.TotalTokens
+	if usedTokens <= 0 {
+		usedTokens = response.Usage.InputTokens + response.Usage.OutputTokens
+	}
+	if usedTokens <= 0 {
+		generation.Budget.StopReason = "token_usage_unavailable"
+		return
+	}
 	generation.Budget.InputTokens += response.Usage.InputTokens
 	generation.Budget.OutputTokens += response.Usage.OutputTokens
-	generation.Budget.TotalTokens += response.Usage.TotalTokens
-	if generation.Budget.TotalTokens <= 0 {
-		generation.Budget.TotalTokens = generation.Budget.InputTokens + generation.Budget.OutputTokens
-	}
+	generation.Budget.TotalTokens += usedTokens
 	generation.Budget.CostUSD, generation.Budget.CostAccounting = calculateCost(limits, generation.Budget.InputTokens, generation.Budget.OutputTokens)
-	if err != nil || finishReasonTruncated(response.FinishReason) {
+	if usedTokens > remainingTokens {
+		generation.Budget.StopReason = "token_limit"
+		return
+	}
+	if finishReasonTruncated(response.FinishReason) {
 		return
 	}
 	answer, err := parseFinding(response.Message.Content, false)
