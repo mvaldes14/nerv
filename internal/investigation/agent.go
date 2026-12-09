@@ -246,6 +246,9 @@ func parseFinding(content string, advisory bool) (structuredAnswer, error) {
 	}
 	answer.Answer = strings.TrimSpace(answer.Answer)
 	answer.RecommendedAction = strings.TrimSpace(answer.RecommendedAction)
+	if hasCorruptedText(answer.Answer) || hasCorruptedText(answer.RecommendedAction) {
+		return structuredAnswer{}, fmt.Errorf("invalid structured final answer: answer or recommended_action contains corrupted text")
+	}
 	if answer.Answer == "" || answer.RecommendedAction == "" {
 		return structuredAnswer{}, fmt.Errorf("invalid structured final answer: answer and recommended_action are required")
 	}
@@ -257,6 +260,9 @@ func parseFinding(content string, advisory bool) (structuredAnswer, error) {
 	}
 	for i := range answer.Uncertainty {
 		answer.Uncertainty[i] = strings.TrimSpace(answer.Uncertainty[i])
+		if hasCorruptedText(answer.Uncertainty[i]) {
+			return structuredAnswer{}, fmt.Errorf("invalid structured final answer: uncertainty contains corrupted text")
+		}
 		if len([]rune(answer.Uncertainty[i])) > 500 {
 			return structuredAnswer{}, fmt.Errorf("invalid structured final answer: uncertainty item exceeds size limit")
 		}
@@ -318,6 +324,15 @@ func boundedToolContent(content string, remaining int) (string, int) {
 	return string(value), len(value)
 }
 
+func hasCorruptedText(value string) bool {
+	for _, r := range value {
+		if r == '\uFFFD' || (r < 0x20 && r != '\n' && r != '\r' && r != '\t') {
+			return true
+		}
+	}
+	return false
+}
+
 func validateCandidateQuality(answer structuredAnswer, toolsUsed []string, requireExecutedEvidence bool) error {
 	if requireExecutedEvidence && len(toolsUsed) == 0 {
 		return fmt.Errorf("at least one successful investigation tool is required")
@@ -329,6 +344,80 @@ func validateCandidateQuality(answer structuredAnswer, toolsUsed []string, requi
 		}
 	}
 	return nil
+}
+
+func validateEvidenceAdequacy(req Request, answer structuredAnswer, evidence []Evidence) error {
+	question := strings.ToLower(req.Question)
+	if asksHistoricalRestartCount(question) {
+		if answer.Confidence != "unknown" || !statesCapabilityGap(answer) || !hasUncertainty(answer) {
+			return fmt.Errorf("historical restart counts require an explicit capability-gap finding with uncertainty")
+		}
+	}
+	if asksMemoryLimitRisk(question) {
+		observed, attempted := false, false
+		for _, item := range evidence {
+			if item.Source != "tool.get_resource_utilization" {
+				continue
+			}
+			attempted = true
+			if usableAgentEvidence(item.Outcome, item.Summary) {
+				observed = true
+			}
+		}
+		if !observed {
+			if !attempted || answer.Confidence != "unknown" || !statesCapabilityGap(answer) || !hasUncertainty(answer) {
+				return fmt.Errorf("memory-limit risk requires usable utilization evidence or an observed utilization capability gap with uncertainty")
+			}
+			if regexp.MustCompile(`\b[0-9]+\b`).MatchString(answer.Answer) || containsUnsupportedRiskConclusion(answer.Answer) {
+				return fmt.Errorf("memory-limit capability gap contains an unsupported risk conclusion")
+			}
+		}
+	}
+	return nil
+}
+
+var (
+	historicalRestartPattern = regexp.MustCompile(`\b(restart|restarting|restarts|restart-count|restart count)\b`)
+	historicalWindowPattern  = regexp.MustCompile(`\b(seven days|7 days|one week|last week|past week|historical|history|in the last|over the last|during the last)\b`)
+	memoryLimitRiskPattern   = regexp.MustCompile(`\b(memory limit|memory limits|memory-limit)\b`)
+	memoryRiskIntentPattern  = regexp.MustCompile(`\b(risk|at risk|near|approach|utilization|utilisation|percent|percentage|highest|top)\b`)
+)
+
+func asksHistoricalRestartCount(question string) bool {
+	return historicalRestartPattern.MatchString(question) && historicalWindowPattern.MatchString(question)
+}
+
+func asksMemoryLimitRisk(question string) bool {
+	return memoryLimitRiskPattern.MatchString(question) && memoryRiskIntentPattern.MatchString(question)
+}
+
+func containsUnsupportedRiskConclusion(answer string) bool {
+	text := strings.ToLower(answer)
+	for _, phrase := range []string{"at risk", "high risk", "low risk", "risk is", "exceeding the limit", "near the limit", "approaching the limit"} {
+		if strings.Contains(text, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUncertainty(answer structuredAnswer) bool {
+	for _, item := range answer.Uncertainty {
+		if strings.TrimSpace(item) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func statesCapabilityGap(answer structuredAnswer) bool {
+	text := strings.ToLower(answer.Answer + " " + strings.Join(answer.Uncertainty, " "))
+	for _, phrase := range []string{"unavailable", "could not", "cannot determine", "not collected", "not available", "insufficient evidence", "does not provide", "cannot establish"} {
+		if strings.Contains(text, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateCapabilityGapFinding(answer structuredAnswer) error {
