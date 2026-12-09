@@ -188,15 +188,25 @@ func (s *Service) runDiagnosticWorkflow(ctx dbos.Context, parent context.Context
 			return s.tools.Execute(toolCtx, call), nil
 		}, dbos.WithStepName(fmt.Sprintf("diagnostic-tool-%02d", ordinal)))
 	}
-	return executeDiagnosticPlan(parent, plan, classification, s.agentBudget, startedAt, s.tools.Definitions(), step)
+	var modelStep agentModelStep
+	if agentLLM, ok := s.llm.(AgentLLM); ok {
+		modelStep = func(parent context.Context, ordinal int, timeout time.Duration, request AgentRequest) (AgentResponse, error) {
+			return dbos.RunAsStep(ctx, func(stepCtx context.Context) (AgentResponse, error) {
+				modelCtx, cancel := context.WithTimeout(telemetry.WithSpan(stepCtx, parent), timeout)
+				defer cancel()
+				return agentLLM.Complete(modelCtx, request)
+			}, dbos.WithStepName(fmt.Sprintf("diagnostic-synthesis-%02d", ordinal)))
+		}
+	}
+	return executeDiagnosticPlan(parent, plan, classification, s.agentBudget, startedAt, s.tools.Definitions(), step, modelStep)
 }
 
-func executeDiagnosticPlan(ctx context.Context, plan diagnosticPlan, classification QueryClassification, limits AgentBudget, startedAt time.Time, definitions []ToolDefinition, step agentToolStep) (Generation, error) {
+func executeDiagnosticPlan(ctx context.Context, plan diagnosticPlan, classification QueryClassification, limits AgentBudget, startedAt time.Time, definitions []ToolDefinition, step agentToolStep, synthesisSteps ...agentModelStep) (Generation, error) {
 	generation := Generation{
 		Confidence: "low", Provider: classification.Provider, Model: classification.Model,
 		Budget: BudgetMetadata{
 			Outcome: "inconclusive", ExecutionMode: "diagnostic_workflow", DiagnosticWorkflow: plan.Kind,
-			MaxToolCalls: limits.MaxToolCalls, MaxTokens: limits.MaxTokens, MaxRounds: 0,
+			MaxToolCalls: limits.MaxToolCalls, MaxTokens: limits.MaxTokens, MaxRounds: 1,
 			TimeoutMillis: limits.Timeout.Milliseconds(), InputTokens: classification.Usage.InputTokens,
 			OutputTokens: classification.Usage.OutputTokens, TotalTokens: classification.Usage.TotalTokens,
 			ModelAttempts: classification.Attempts, CostAccounting: "unavailable",
@@ -265,7 +275,101 @@ func executeDiagnosticPlan(ctx context.Context, plan diagnosticPlan, classificat
 		}
 	}
 	renderDiagnosticFinding(&generation, plan, missing)
+	if len(synthesisSteps) > 0 && synthesisSteps[0] != nil && generation.Budget.StopReason == "diagnostic_root_cause_unconfirmed" {
+		applyDiagnosticSynthesis(ctx, &generation, plan, limits, startedAt, synthesisSteps[0])
+	}
 	return generation, nil
+}
+
+func diagnosticEvidenceForTarget(evidence []Evidence, target Target) []Evidence {
+	filtered := make([]Evidence, 0, len(evidence))
+	for _, item := range evidence {
+		if item.Source != "tool.describe_resource" && item.Source != "tool.describe_flux_resource" {
+			filtered = append(filtered, item)
+			continue
+		}
+		var envelope struct {
+			Result struct {
+				Namespace string `json:"namespace"`
+				Name      string `json:"name"`
+			} `json:"result"`
+		}
+		if json.Unmarshal([]byte(item.Summary), &envelope) != nil || envelope.Result.Namespace != target.Namespace || envelope.Result.Name != target.Name {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	return filtered
+}
+
+func applyDiagnosticSynthesis(ctx context.Context, generation *Generation, plan diagnosticPlan, limits AgentBudget, startedAt time.Time, modelStep agentModelStep) {
+	remaining := limits.Timeout - time.Since(startedAt)
+	remainingTokens := limits.MaxTokens - generation.Budget.TotalTokens
+	if remaining <= 0 || remainingTokens <= 256 || generation.Budget.RoundsUsed >= limits.MaxRounds {
+		return
+	}
+	req := Request{Source: SourceHTTPAsk, Question: fmt.Sprintf("Diagnose observed %s '%s/%s' without inferring beyond supplied observations.", plan.Target.Kind, plan.Target.Namespace, plan.Target.Name), Target: &plan.Target}
+	decision := Decision{Action: "investigate"}
+	synthesis, evidence, tools := compactSynthesisRequest(req, decision, Evidence{Source: SourceHTTPAsk, Summary: req.Question}, diagnosticEvidenceForTarget(generation.Evidence, plan.Target), remainingTokens)
+	if len(tools) == 0 {
+		return
+	}
+	inputEstimate := estimateRequestTokens(synthesis)
+	outputBudget := remainingTokens - inputEstimate
+	if outputBudget <= 0 {
+		return
+	}
+	synthesis.MaxOutputTokens = min(512, outputBudget)
+	if inputEstimate+synthesis.MaxOutputTokens > remainingTokens {
+		return
+	}
+	response, err := modelStep(ctx, 1, min(remaining, limits.ModelTimeout), synthesis)
+	generation.Budget.RoundsUsed++
+	generation.Budget.ModelAttempts += max(1, response.Attempts)
+	if err != nil || response.Failure != nil {
+		return
+	}
+	usedTokens := response.Usage.TotalTokens
+	if usedTokens <= 0 {
+		usedTokens = response.Usage.InputTokens + response.Usage.OutputTokens
+	}
+	if usedTokens <= 0 {
+		generation.Budget.StopReason = "token_usage_unavailable"
+		return
+	}
+	generation.Budget.InputTokens += response.Usage.InputTokens
+	generation.Budget.OutputTokens += response.Usage.OutputTokens
+	generation.Budget.TotalTokens += usedTokens
+	generation.Budget.CostUSD, generation.Budget.CostAccounting = calculateCost(limits, generation.Budget.InputTokens, generation.Budget.OutputTokens)
+	if usedTokens > remainingTokens {
+		generation.Budget.StopReason = "token_limit"
+		return
+	}
+	if finishReasonTruncated(response.FinishReason) {
+		return
+	}
+	answer, err := parseFinding(response.Message.Content, false)
+	if err == nil {
+		err = validateGroundedResourceReferences(answer.Answer, answer.RecommendedAction, evidence, &plan.Target)
+	}
+	if err == nil {
+		err = validateEvidenceAdequacy(req, answer, evidence)
+	}
+	if err == nil {
+		err = validateCandidateQuality(answer, tools, false)
+	}
+	if err != nil {
+		generation.Budget.ValidationFailures++
+		return
+	}
+	answer.EvidenceUsed = tools
+	generation.Answer = answer.Answer
+	generation.Confidence = answer.Confidence
+	generation.Uncertainty = answer.Uncertainty
+	generation.RecommendedAction = answer.RecommendedAction
+	generation.Budget.Outcome = "answered"
+	generation.Provider = response.Provider
+	generation.Model = response.Model
 }
 
 type diagnosticCondition struct {
@@ -276,11 +380,11 @@ type diagnosticCondition struct {
 }
 
 type diagnosticContainer struct {
-	Name            string `json:"name"`
-	State           string `json:"state"`
-	Reason          string `json:"reason"`
-	RestartCount    int32  `json:"restartCount"`
-	Termination     *struct {
+	Name         string `json:"name"`
+	State        string `json:"state"`
+	Reason       string `json:"reason"`
+	RestartCount int32  `json:"restartCount"`
+	Termination  *struct {
 		Reason string `json:"reason"`
 	} `json:"termination"`
 	LastTermination *struct {
@@ -436,8 +540,8 @@ func renderDiagnosticFinding(generation *Generation, plan diagnosticPlan, missin
 					Name      string `json:"name"`
 					Namespace string `json:"namespace"`
 				} `json:"service"`
-				ReadyEndpoints *int `json:"ready_endpoint_count"`
-				CountComplete *bool `json:"count_complete"`
+				ReadyEndpoints *int  `json:"ready_endpoint_count"`
+				CountComplete  *bool `json:"count_complete"`
 			}
 			if json.Unmarshal(envelope.Result, &service) == nil && service.Service.Name == target.Name && service.Service.Namespace == target.Namespace && service.ReadyEndpoints != nil {
 				observed = true
