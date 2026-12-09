@@ -111,7 +111,7 @@ func TestExplicitReviewerRequestExecutesMetricsAfterConditionalFinding(t *testin
 			choice, ok := request.ToolChoice.(map[string]any)
 			function, functionOK := choice["function"].(map[string]any)
 			if !ok || !functionOK || function["name"] != "get_resource_utilization" {
-				t.Fatalf("tool choice=%v; require get_resource_utilization", request.ToolChoice)
+				t.Fatalf("tool choice=%v; require get_resource_utilization; messages=%+v", request.ToolChoice, request.Messages)
 			}
 			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "metrics", Type: "function", Function: ToolCallFunction{Name: "get_resource_utilization", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		case 5:

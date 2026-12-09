@@ -22,6 +22,8 @@ jobs:
     uses: mvaldes14/gh-actions/.github/workflows/docker-build-push.yml@main
     with:
       image: mvaldes14/nerv
+      build-args: |
+        NERV_SOURCE_REVISION=${{ github.sha }}
       cache-scope: nerv
       tags: |
         type=ref,event=branch

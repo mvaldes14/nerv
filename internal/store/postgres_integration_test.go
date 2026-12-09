@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -75,6 +77,52 @@ func remediationRequestForTest() remediation.CreateRequest {
 		TargetID:   "checkout", Expected: remediation.ReplicaInput{Replicas: &expected}, Desired: remediation.ReplicaInput{Replicas: &desired},
 		Summary: "Scale checkout", Rationale: "Sustained load", Risk: remediation.RiskInput{Level: "medium", Detail: "Resource use"},
 		EvidenceOrdinals: []int{0, 1}, TTLSeconds: 600,
+	}
+}
+
+func TestEvidenceArgumentsAndSynthesisMetadataPersistWithLegacyRows(t *testing.T) {
+	postgres := openIntegrationPostgres(t)
+	ctx := context.Background()
+	incidentID := uuid.NewString()
+	workflowID := "workflow-" + incidentID
+	req := investigation.Request{ID: incidentID, Question: "Inspect recent restarts", Source: investigation.SourceHTTPAsk}
+	if err := postgres.SaveIncident(ctx, workflowID, req, "completed"); err != nil {
+		t.Fatal(err)
+	}
+	arguments := json.RawMessage(`{"namespace":"apps","pod_status":"restarting","min_restarts":2,"restart_window_seconds":600}`)
+	if err := postgres.SaveEvidence(ctx, incidentID, []investigation.Evidence{
+		{Source: investigation.SourceHTTPAsk, Summary: "Inspect recent restarts"},
+		{Ordinal: 1, Source: "tool.list_workloads", Summary: `{"ok":true,"result":{"matched_count":0}}`, ToolArguments: arguments},
+		{Ordinal: 2, Source: "tool.get_cluster_health", Summary: `{"ok":true,"result":{"pods":2}}`},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	finding := investigation.Finding{
+		ID: incidentID, WorkflowID: workflowID, Answer: "No Pods matched the requested filter.",
+		Decision: investigation.Decision{Action: "investigate"}, Confidence: "unknown", CreatedAt: time.Now().UTC(),
+		Budget: investigation.BudgetMetadata{SynthesisTransitions: []investigation.SynthesisTransition{{Reason: "token_reserve", EvidenceOrdinals: []int{1}, OmittedRecords: 1}}},
+	}
+	if err := postgres.SaveFinding(ctx, finding); err != nil {
+		t.Fatal(err)
+	}
+	got, err := postgres.GetInvestigation(ctx, incidentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotArguments, wantArguments map[string]any
+	if len(got.Evidence) == 3 {
+		_ = json.Unmarshal(got.Evidence[1].ToolArguments, &gotArguments)
+		_ = json.Unmarshal(arguments, &wantArguments)
+	}
+	if len(got.Evidence) != 3 || got.Evidence[0].Ordinal != 0 || got.Evidence[1].Ordinal != 1 || !reflect.DeepEqual(gotArguments, wantArguments) || len(got.Evidence[0].ToolArguments) != 0 || len(got.Evidence[2].ToolArguments) != 0 {
+		t.Fatalf("evidence argument persistence or legacy compatibility failed: %+v", got.Evidence)
+	}
+	if got.Finding == nil || len(got.Finding.Budget.SynthesisTransitions) != 1 {
+		t.Fatalf("synthesis metadata missing after PostgreSQL read: %+v", got.Finding)
+	}
+	transition := got.Finding.Budget.SynthesisTransitions[0]
+	if transition.Reason != "token_reserve" || transition.OmittedRecords != 1 || len(transition.EvidenceOrdinals) != 1 || transition.EvidenceOrdinals[0] != 1 {
+		t.Fatalf("synthesis metadata changed in PostgreSQL: %+v", transition)
 	}
 }
 

@@ -1,6 +1,7 @@
 package investigation
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -53,6 +54,36 @@ func TestCandidateQualityRejectsPlanningAndMissingTools(t *testing.T) {
 	}
 }
 
+func TestObservedNumbersRequireWholeNumericTokens(t *testing.T) {
+	if hasObservedScalar(json.Number("4"), "The utilization was 82.5%.") {
+		t.Fatal("single-digit observation matched inside unrelated decimal")
+	}
+	if !hasObservedScalar(json.Number("82.5"), "The utilization was 82.5%.") {
+		t.Fatal("grounded decimal observation was rejected")
+	}
+	if !hasObservedScalar(json.Number("4"), "The returned count is 4.") {
+		t.Fatal("grounded integer observation was rejected")
+	}
+}
+
+func TestSubstantiveFindingAcceptsGroundedShortAnswerButRejectsGenericText(t *testing.T) {
+	evidence := []Evidence{{Source: "tool.list_workloads", Outcome: EvidenceSuccess, Summary: `{"ok":true,"result":{"phase":"Running"}}`}}
+	short := structuredAnswer{Answer: "Running.", Confidence: "high", RecommendedAction: "Continue monitoring."}
+	if err := validateSubstantiveFinding(short, evidence, []string{"list_workloads"}); err != nil {
+		t.Fatalf("grounded short answer rejected: %v", err)
+	}
+	generic := short
+	generic.Answer = "Everything looks good."
+	if err := validateSubstantiveFinding(generic, evidence, []string{"list_workloads"}); err == nil {
+		t.Fatal("generic unsupported summary accepted")
+	}
+	for _, placeholder := range []string{"PARTIAL", "SUCCESS", "UNKNOWN"} {
+		if err := validateCandidateQuality(structuredAnswer{Answer: placeholder, RecommendedAction: "Review evidence."}, []string{"list_workloads"}, true); err == nil {
+			t.Errorf("placeholder %q accepted", placeholder)
+		}
+	}
+}
+
 func TestCapabilityGapFindingRequiresUnknownAndNoStateClaims(t *testing.T) {
 	valid := structuredAnswer{Answer: "Metrics API is unavailable, so current utilization was not collected.", Confidence: "unknown", Uncertainty: []string{"Workload utilization could not be observed."}, RecommendedAction: "Restore Metrics API access.", EvidenceUsed: []string{SourceHTTPAsk}}
 	if err := validateCapabilityGapFinding(valid); err != nil {
@@ -66,6 +97,69 @@ func TestCapabilityGapFindingRequiresUnknownAndNoStateClaims(t *testing.T) {
 		if err := validateCapabilityGapFinding(answer); err == nil {
 			t.Errorf("unsupported capability-gap finding accepted: %+v", answer)
 		}
+	}
+}
+
+func TestHistoricalRestartCapabilityPreflightCoversIntervalParaphrases(t *testing.T) {
+	for _, question := range []string{
+		"Rank workloads by restart count over the last seven days.",
+		"How many restarts happened in the past week?",
+		"How many container restarts occurred during the last 7d?",
+		"Compare restart counts between December 1 and December 8.",
+		"Show restart history since December 1.",
+	} {
+		if !asksHistoricalRestartCount(question) {
+			t.Errorf("historical restart interval not recognized: %q", question)
+		}
+	}
+	if asksHistoricalRestartCount("Which Pods are restarting now?") {
+		t.Fatal("current restart discovery was incorrectly classified as historical")
+	}
+	if hasHistoricalRestartDataSource(nil) || !requiresHistoricalRestartCapabilityGap("How many restarts in the last 7d?", nil) {
+		t.Fatal("missing historical source did not select deterministic capability gap")
+	}
+	historicalTool := []ToolDefinition{{Function: ToolFunction{Name: "query_metrics", Description: "Read historical restart counter time-series deltas by interval."}}}
+	if !hasHistoricalRestartDataSource(historicalTool) || requiresHistoricalRestartCapabilityGap("How many restarts in the last 7d?", historicalTool) {
+		t.Fatal("historical restart-capable tool was not detected")
+	}
+	gap := historicalRestartCapabilityFinding()
+	if gap.Confidence != "unknown" || gap.Budget.Outcome != "capability_unavailable" || gap.Budget.StopReason != "historical_restart_data_unavailable" || len(gap.ToolsUsed) != 0 || !strings.Contains(gap.Answer, "cumulative") || !strings.Contains(gap.Answer, "latest termination") {
+		t.Fatalf("invalid deterministic capability gap: %+v", gap)
+	}
+}
+
+func TestRestartAbsenceClaimsStayWithinFilterScope(t *testing.T) {
+	for _, tc := range []struct {
+		answer string
+		want   bool
+	}{
+		{"No Pods matched the exact restart filter.", false},
+		{"No workloads were found by this query.", false},
+		{"No Pods matched the filter; no workloads were observed.", true},
+		{"No Pods matched the filter, so no workloads exist anywhere.", true},
+		{"No workloads were observed in the entire cluster.", true},
+	} {
+		if got := hasUnscopedRestartAbsence(tc.answer); got != tc.want {
+			t.Errorf("hasUnscopedRestartAbsence(%q)=%v, want %v", tc.answer, got, tc.want)
+		}
+	}
+}
+
+func TestRestartEvidenceDistinguishesCumulativeCountFromIntervalCounts(t *testing.T) {
+	req := Request{Question: "Which Pods are repeatedly restarting?"}
+	evidence := []Evidence{{
+		Source: "tool.list_workloads", Outcome: EvidenceSuccess,
+		ToolArguments: json.RawMessage(`{"pod_status":"restarting","min_restarts":2,"restart_window_seconds":600}`),
+		Summary:       `{"ok":true,"result":{"matched_count":1,"count_complete":true,"items":[{"restartCount":4,"lastTermination":{"finishedAt":"2026-12-09T10:00:00Z"}}]}}`,
+	}}
+	intervalClaim := structuredAnswer{Answer: "The Pod had 4 restarts in the last 10 minutes.", Confidence: "high", RecommendedAction: "No action."}
+	if err := validateEvidenceAdequacy(req, intervalClaim, evidence); err == nil {
+		t.Fatal("cumulative restartCount was treated as interval restart count")
+	}
+	qualified := intervalClaim
+	qualified.Answer = "The Pod has cumulative restartCount 4; its latest termination was observed at the returned timestamp."
+	if err := validateEvidenceAdequacy(req, qualified, evidence); err != nil {
+		t.Fatalf("qualified cumulative count and latest observation rejected: %v", err)
 	}
 }
 
