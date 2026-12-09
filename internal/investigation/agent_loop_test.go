@@ -241,7 +241,7 @@ func TestAgentLoopRejectsDuplicateCallsWithoutReexecution(t *testing.T) {
 	}
 }
 
-func TestMemoryLimitRiskStartsWithUtilizationNotAbsoluteRanking(t *testing.T) {
+func TestMemoryLimitRiskDoesNotForceNamedToolSelection(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
 	state := testAgentState(defaultTestBudget())
 	state.Definitions = []ToolDefinition{
@@ -251,10 +251,8 @@ func TestMemoryLimitRiskStartsWithUtilizationNotAbsoluteRanking(t *testing.T) {
 	model := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
 		switch round {
 		case 1:
-			choice, ok := request.ToolChoice.(map[string]any)
-			function, functionOK := choice["function"].(map[string]any)
-			if !ok || !functionOK || function["name"] != "get_resource_utilization" || len(request.Tools) != 1 {
-				t.Fatalf("memory-limit question did not force utilization tool: choice=%v tools=%v", request.ToolChoice, request.Tools)
+			if request.ToolChoice != "auto" || len(request.Tools) != 2 {
+				t.Fatalf("memory-limit question forced or hid a named tool: choice=%v tools=%v", request.ToolChoice, request.Tools)
 			}
 			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "utilization", Type: "function", Function: ToolCallFunction{Name: "get_resource_utilization", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		case 2:

@@ -393,95 +393,6 @@ func validateSubstantiveFinding(answer structuredAnswer, evidence []Evidence, to
 	return fmt.Errorf("answer is not grounded in a retained observation or capability limitation")
 }
 
-func evidenceContainsAnswerFact(item Evidence, answer string) bool {
-	decoder := json.NewDecoder(strings.NewReader(item.Summary))
-	decoder.UseNumber()
-	var envelope map[string]any
-	if decoder.Decode(&envelope) != nil {
-		return false
-	}
-	result, exists := envelope["result"]
-	if !exists {
-		result = envelope
-	}
-	if result == nil {
-		return false
-	}
-	if hasObservedScalar(result, answer) {
-		return true
-	}
-	if rows, ok := result.([]any); ok && len(rows) == 0 {
-		return strings.Contains(answer, "no ") && (strings.Contains(answer, "row") || strings.Contains(answer, "record") || strings.Contains(answer, "match"))
-	}
-	var count struct {
-		MatchedCount  *int  `json:"matched_count"`
-		CountComplete *bool `json:"count_complete"`
-	}
-	if encoded, err := json.Marshal(result); err == nil && json.Unmarshal(encoded, &count) == nil &&
-		count.MatchedCount != nil && *count.MatchedCount == 0 && count.CountComplete != nil && *count.CountComplete {
-		return strings.Contains(answer, "no ") && (strings.Contains(answer, "match") || strings.Contains(answer, "found"))
-	}
-	return false
-}
-
-func hasObservedScalar(value any, answer string) bool {
-	switch item := value.(type) {
-	case map[string]any:
-		for _, child := range item {
-			if hasObservedScalar(child, answer) {
-				return true
-			}
-		}
-	case []any:
-		for _, child := range item {
-			if hasObservedScalar(child, answer) {
-				return true
-			}
-		}
-	case string:
-		candidate := strings.ToLower(strings.TrimSpace(item))
-		if len(candidate) >= 3 && candidate != "true" && candidate != "false" && strings.Contains(answer, candidate) {
-			return true
-		}
-	case json.Number:
-		candidate := item.String()
-		if containsNumberToken(answer, candidate) {
-			return true
-		}
-		if item == "0" && strings.Contains(answer, "zero") {
-			return true
-		}
-		if item == "1" && strings.Contains(answer, "one") {
-			return true
-		}
-		if item == "2" && strings.Contains(answer, "two") {
-			return true
-		}
-		if item == "3" && strings.Contains(answer, "three") || item == "4" && strings.Contains(answer, "four") || item == "5" && strings.Contains(answer, "five") {
-			return true
-		}
-	}
-	return false
-}
-
-func containsNumberToken(answer, candidate string) bool {
-	for offset := 0; offset < len(answer); {
-		relative := strings.Index(answer[offset:], candidate)
-		if relative < 0 {
-			return false
-		}
-		start, end := offset+relative, offset+relative+len(candidate)
-		leftDigit := start > 0 && ((answer[start-1] >= '0' && answer[start-1] <= '9') || answer[start-1] == '.')
-		rightDigit := end < len(answer) && answer[end] >= '0' && answer[end] <= '9'
-		dotContinuesNumber := end+1 < len(answer) && answer[end] == '.' && answer[end+1] >= '0' && answer[end+1] <= '9'
-		if !leftDigit && !rightDigit && !dotContinuesNumber {
-			return true
-		}
-		offset = end
-	}
-	return false
-}
-
 func validateNERVToolRecommendations(answer structuredAnswer, definitions []ToolDefinition) error {
 	available := make(map[string]bool, len(definitions))
 	for _, definition := range definitions {
@@ -497,7 +408,7 @@ func validateNERVToolRecommendations(answer structuredAnswer, definitions []Tool
 
 func validateEvidenceAdequacy(req Request, answer structuredAnswer, evidence []Evidence) error {
 	question := strings.ToLower(req.Question)
-	if asksHistoricalRestartCount(question) {
+	if isStandaloneHistoricalRestartMetric(question) {
 		if answer.Confidence != "unknown" || !statesCapabilityGap(answer) || !hasUncertainty(answer) {
 			return fmt.Errorf("historical restart counts require an explicit capability-gap finding with uncertainty")
 		}
@@ -506,8 +417,11 @@ func validateEvidenceAdequacy(req Request, answer structuredAnswer, evidence []E
 		if intervalRestartCountPattern.MatchString(answer.Answer) {
 			return fmt.Errorf("current restart snapshots cannot establish interval restart counts")
 		}
-		if hasUnscopedRestartAbsence(answer.Answer) && hasFilteredZeroRestartEvidence(evidence) {
-			return fmt.Errorf("filtered zero-match restart evidence cannot establish unrestricted workload absence")
+		if claimsRestartAbsence(answer.Answer) || hasUnrestrictedRestartAbsence(answer.Answer) {
+			scope, found := completeZeroRestartQuery(evidence)
+			if !found || !restartAbsenceIsScoped(answer.Answer, scope) {
+				return fmt.Errorf("restart absence claim is not grounded in a complete matching query with the same scope")
+			}
 		}
 	}
 	if asksMemoryLimitRisk(question) {
@@ -534,66 +448,116 @@ func validateEvidenceAdequacy(req Request, answer structuredAnswer, evidence []E
 }
 
 var (
-	historicalRestartPattern    = regexp.MustCompile(`(?i)\b(?:restart(?:ed|ing|s)?|restart[- ]count)\b`)
-	historicalWindowPattern     = regexp.MustCompile(`(?i)\b(seven days|7 days|one week|last week|past week|previous week|historical|history|in the (?:last|past)|over the (?:last|past)|during the (?:last|past)|between .+ and .+|from .+ to .+|since .+|(?:last|past|previous)\s+\d+\s*(?:seconds?|minutes?|hours?|days?|weeks?|[smhdw]))\b`)
-	intervalRestartCountPattern = regexp.MustCompile(`(?i)\b\d+\s+(?:container\s+)?restarts?\s+(?:in|during|over|within)\s+(?:the\s+)?(?:last|past|previous|\d+\s*(?:s|m|h|d)|\d+\s+(?:seconds?|minutes?|hours?|days?))`)
-	unscopedAbsencePattern      = regexp.MustCompile(`(?i)\b(?:no|zero)\s+(?:workloads?|pods?|containers?|resources?)\b|\b(?:none|nothing)\s+(?:was|were)\s+(?:observed|found)\b`)
-	nervToolReferencePattern    = regexp.MustCompile(`\b(?:get|list|rank|describe|read|query|inspect)_[a-z0-9_]+\b`)
-	memoryLimitRiskPattern      = regexp.MustCompile(`\b(memory limit|memory limits|memory-limit)\b`)
-	memoryRiskIntentPattern     = regexp.MustCompile(`\b(risk|at risk|near|close|closest|approach(?:ing)?|pressure|utilization|utilisation|percent|percentage|highest|top)\b`)
+	historicalRestartPattern       = regexp.MustCompile(`(?i)\b(?:restart(?:ed|ing|s)?|restart[- ]count)\b`)
+	historicalWindowPattern        = regexp.MustCompile(`(?i)\b(seven days|7 days|one week|last week|past week|previous week|historical|history|in the (?:last|past)|over the (?:last|past)|during the (?:last|past)|between .+ and .+|from .+ to .+|since .+|(?:last|past|previous)\s+\d+\s*(?:seconds?|minutes?|hours?|days?|weeks?|[smhdw]))\b`)
+	historicalRestartMetricPattern = regexp.MustCompile(`(?i)\b(?:how many|how often|how frequently|number of|restart[- ](?:count|counter)|counts?|total|rate|frequency|per\s+(?:hour|day|week|month)|trend|delta|increase|decrease|changes?|compare|rank(?:ed|ing)?|top|bottom|most|fewest|highest|lowest|historical\s+(?:restart[- ]?)?counter)\b`)
+	intervalRestartCountPattern    = regexp.MustCompile(`(?i)\b\d+\s+(?:container\s+)?restarts?\s+(?:in|during|over|within)\s+(?:the\s+)?(?:last|past|previous|\d+\s*(?:s|m|h|d)|\d+\s+(?:seconds?|minutes?|hours?|days?))`)
+	unrestrictedAbsencePattern     = regexp.MustCompile(`(?i)\b(?:no|zero)\s+(?:workloads?|pods?|containers?|resources?)\s+(?:(?:exist|remain)|(?:(?:are|were)?\s*(?:present|available|running|observed|found|detected|reported)))\b|\b(?:none|nothing)\s+(?:was|were)\s+(?:observed|found)\b`)
+	restartAbsenceClaimPattern     = regexp.MustCompile(`(?i)\bno\s+(?:matching\s+)?(?:pods?|workloads?|containers?)\s+(?:were\s+)?(?:matched|found|returned)\b|\bzero\s+(?:pods?|workloads?|containers?)?\s*matches?\b|\b(?:filter|query)\b.{0,60}\b(?:returned|found|matched)\s+no\s+(?:pods?|workloads?|containers?)\b`)
+	restartAbsenceClauseSplit      = regexp.MustCompile(`(?i)[.!?;,]|\b(?:but|so|however|therefore|although|while|and)\b`)
+	nervToolReferencePattern       = regexp.MustCompile(`\b(?:get|list|rank|describe|read|query|inspect)_[a-z0-9_]+\b`)
+	memoryLimitRiskPattern         = regexp.MustCompile(`\b(memory limit|memory limits|memory-limit)\b`)
+	memoryRiskIntentPattern        = regexp.MustCompile(`\b(risk|at risk|near|close|closest|approach(?:ing)?|pressure|utilization|utilisation|percent|percentage|highest|top)\b`)
 )
 
 func asksHistoricalRestartCount(question string) bool {
-	return historicalRestartPattern.MatchString(question) && historicalWindowPattern.MatchString(question)
+	return historicalRestartPattern.MatchString(question) && historicalWindowPattern.MatchString(question) && historicalRestartMetricPattern.MatchString(question)
+}
+
+var compoundCurrentRestartPattern = regexp.MustCompile(`(?i)\b(?:current|currently|now|recent|cause|caused|causing|why|diagnos\w*|root cause|status|health|unhealthy|not ready|failed|pending|restarting)\b`)
+
+func isStandaloneHistoricalRestartMetric(question string) bool {
+	return asksHistoricalRestartCount(question) && !compoundCurrentRestartPattern.MatchString(question)
 }
 
 func asksCurrentRestartInvestigation(question string) bool {
-	return historicalRestartPattern.MatchString(question) && !asksHistoricalRestartCount(question)
+	return historicalRestartPattern.MatchString(question) && (!asksHistoricalRestartCount(question) || compoundCurrentRestartPattern.MatchString(question))
 }
 
-func hasFilteredZeroRestartEvidence(evidence []Evidence) bool {
+func claimsRestartAbsence(answer string) bool {
+	return restartAbsenceClaimPattern.MatchString(answer)
+}
+
+type restartQueryScope struct {
+	Namespace     string
+	LabelSelector string
+	NameContains  string
+}
+
+func completeZeroRestartQuery(evidence []Evidence) (restartQueryScope, bool) {
 	for _, item := range evidence {
-		if item.Source != "tool.list_workloads" {
+		if item.Source != "tool.list_workloads" || len(item.ToolArguments) == 0 {
+			continue
+		}
+		outcome := item.Outcome
+		if outcome != EvidenceSuccess && outcome != EvidencePartial || !usableAgentEvidence(outcome, item.Summary) {
 			continue
 		}
 		var args struct {
-			PodStatus string `json:"pod_status"`
+			Namespace            *string `json:"namespace"`
+			Kind                 *string `json:"kind"`
+			LabelSelector        *string `json:"label_selector"`
+			NameContains         *string `json:"name_contains"`
+			PodStatus            *string `json:"pod_status"`
+			MinRestarts          *int    `json:"min_restarts"`
+			RestartWindowSeconds *int    `json:"restart_window_seconds"`
 		}
-		_ = json.Unmarshal(item.ToolArguments, &args)
-		filtered := strings.Contains(strings.ToLower(item.Scope), "restarting") || args.PodStatus == "restarting" || args.PodStatus == "pending_or_restarting"
-		if !filtered {
+		if json.Unmarshal(item.ToolArguments, &args) != nil || args.Namespace == nil || args.Kind == nil || args.LabelSelector == nil || args.NameContains == nil || args.PodStatus == nil ||
+			*args.Kind != "pod" || (*args.PodStatus != "restarting" && *args.PodStatus != "pending_or_restarting") ||
+			args.MinRestarts == nil || *args.MinRestarts < 1 || args.RestartWindowSeconds == nil || *args.RestartWindowSeconds < 1 {
 			continue
 		}
 		var envelope struct {
 			Result struct {
-				MatchedCount int `json:"matched_count"`
+				MatchedCount  *int  `json:"matched_count"`
+				CountComplete *bool `json:"count_complete"`
 			} `json:"result"`
 		}
-		if json.Unmarshal([]byte(item.Summary), &envelope) == nil && envelope.Result.MatchedCount == 0 {
+		if json.Unmarshal([]byte(item.Summary), &envelope) != nil || envelope.Result.MatchedCount == nil ||
+			*envelope.Result.MatchedCount != 0 || envelope.Result.CountComplete == nil || !*envelope.Result.CountComplete {
+			continue
+		}
+		namespace := strings.TrimSpace(*args.Namespace)
+		if strings.EqualFold(namespace, "all") {
+			namespace = ""
+		}
+		return restartQueryScope{Namespace: namespace, LabelSelector: strings.TrimSpace(*args.LabelSelector), NameContains: strings.TrimSpace(*args.NameContains)}, true
+	}
+	return restartQueryScope{}, false
+}
+
+func hasUnrestrictedRestartAbsence(answer string) bool {
+	for _, clause := range restartAbsenceClauseSplit.Split(answer, -1) {
+		if unrestrictedAbsencePattern.MatchString(clause) {
 			return true
 		}
 	}
 	return false
 }
 
-func hasUnscopedRestartAbsence(answer string) bool {
-	for _, clause := range regexp.MustCompile(`[.!?;]`).Split(answer, -1) {
-		if unscopedAbsencePattern.MatchString(clause) && !scopedRestartAbsence(clause) {
-			return true
+func restartAbsenceIsScoped(answer string, scope restartQueryScope) bool {
+	for _, clause := range restartAbsenceClauseSplit.Split(answer, -1) {
+		value := strings.ToLower(strings.TrimSpace(clause))
+		if !unrestrictedAbsencePattern.MatchString(value) {
+			continue
 		}
-	}
-	return false
-}
-
-func scopedRestartAbsence(clause string) bool {
-	value := strings.ToLower(clause)
-	for _, phrase := range []string{"globally", "cluster-wide", "anywhere", "entire cluster", "all workloads", "all pods"} {
-		if strings.Contains(value, phrase) {
+		if !regexp.MustCompile(`(?i)\b(?:matched|match|filter|query|restart window)\b`).MatchString(value) {
 			return false
 		}
+		if regexp.MustCompile(`(?i)\b(?:cluster[- ]wide|across all namespaces|in all namespaces|throughout the cluster|entire cluster)\b`).MatchString(value) && scope.Namespace != "" {
+			return false
+		}
+		return true
 	}
-	for _, phrase := range []string{"matched", "filter", "filtered", "query", "restart window"} {
-		if strings.Contains(value, phrase) {
+	// A filter-specific zero-match statement is valid even when it does not
+	// restate the words "no workloads were observed".
+	for _, clause := range restartAbsenceClauseSplit.Split(answer, -1) {
+		value := strings.ToLower(strings.TrimSpace(clause))
+		if regexp.MustCompile(`(?i)\bno\s+(?:matching\s+)?(?:pods?|workloads?|containers?)\s+(?:were\s+)?(?:matched|found|returned)\b|\bzero\s+(?:pods?|workloads?|containers?)?\s*matches?\b`).MatchString(value) &&
+			regexp.MustCompile(`(?i)\b(?:matched|match|filter|query|restart window)\b`).MatchString(value) {
+			if regexp.MustCompile(`(?i)\b(?:cluster[- ]wide|across all namespaces|in all namespaces|throughout the cluster|entire cluster)\b`).MatchString(value) && scope.Namespace != "" {
+				return false
+			}
 			return true
 		}
 	}

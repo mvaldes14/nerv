@@ -144,7 +144,6 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		allowedTools[definition.Function.Name] = true
 		capabilities = append(capabilities, ToolCapability{Name: definition.Function.Name, Description: definition.Function.Description})
 	}
-	mustUseUtilization := asksMemoryLimitRisk(req.Question) && allowedTools["get_resource_utilization"]
 	seenCallIDs := map[string]bool{}
 	seenCalls := map[string]bool{}
 	seenRestartFilters := map[string]string{}
@@ -254,10 +253,6 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		}
 		if toolsAvailable && requiredEvidenceTool != "" {
 			tools = selectedToolDefinitions(definitions, requiredEvidenceTool)
-		}
-		if toolsAvailable && round == 1 && mustUseUtilization {
-			tools = selectedToolDefinitions(definitions, "get_resource_utilization")
-			toolChoice = forcedToolChoice("get_resource_utilization")
 		}
 		outputLimit := 2048
 		if budget.OutputTruncations > 0 {

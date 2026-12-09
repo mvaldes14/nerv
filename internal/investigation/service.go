@@ -40,7 +40,7 @@ type Target struct {
 }
 
 func requiresHistoricalRestartCapabilityGap(question string, definitions []ToolDefinition) bool {
-	return asksHistoricalRestartCount(question) && !hasHistoricalRestartDataSource(definitions)
+	return isStandaloneHistoricalRestartMetric(question) && !hasHistoricalRestartDataSource(definitions)
 }
 
 func configuredToolDefinitions(tools ToolExecutor) []ToolDefinition {

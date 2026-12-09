@@ -54,15 +54,37 @@ func TestCandidateQualityRejectsPlanningAndMissingTools(t *testing.T) {
 	}
 }
 
-func TestObservedNumbersRequireWholeNumericTokens(t *testing.T) {
-	if hasObservedScalar(json.Number("4"), "The utilization was 82.5%.") {
-		t.Fatal("single-digit observation matched inside unrelated decimal")
+func TestNumericalClaimsRequireMatchingMetricAndObservedResource(t *testing.T) {
+	evidence := Evidence{
+		Source: "tool.get_resource_utilization", Outcome: EvidenceSuccess,
+		Summary: `{"ok":true,"result":{"items":[{"namespace":"apps","name":"api-0","phase":"Running","restartCount":4,"cpu_millicores":{"usage":500}}]}}`,
 	}
-	if !hasObservedScalar(json.Number("82.5"), "The utilization was 82.5%.") {
-		t.Fatal("grounded decimal observation was rejected")
+	for _, answer := range []string{
+		"The observed resource 'apps/api-0' used 4 millicores of CPU.",
+		"The observed resource 'apps/api-0' used 4 CPU cores.",
+		"The observed resource 'apps/api-0' is not running.",
+	} {
+		candidate := structuredAnswer{Answer: answer, Confidence: "high", RecommendedAction: "Review observed evidence."}
+		if evidenceContainsAnswerFact(evidence, strings.ToLower(answer)) || validateSubstantiveFinding(candidate, []Evidence{evidence}, []string{"get_resource_utilization"}) == nil {
+			t.Errorf("unrelated numeric overlap grounded claim: %q", answer)
+		}
 	}
-	if !hasObservedScalar(json.Number("4"), "The returned count is 4.") {
-		t.Fatal("grounded integer observation was rejected")
+	for _, answer := range []string{
+		"The observed resource 'apps/api-0' used 500 millicores of CPU.",
+		"On December 1, 2026, the observed resource 'apps/api-0' had four cumulative restarts.",
+		"The observed resource 'apps/api-0' is running.",
+	} {
+		candidate := structuredAnswer{Answer: answer, Confidence: "high", RecommendedAction: "Review observed evidence."}
+		if !evidenceContainsAnswerFact(evidence, strings.ToLower(answer)) || validateSubstantiveFinding(candidate, []Evidence{evidence}, []string{"get_resource_utilization"}) != nil {
+			t.Errorf("grounded paraphrase rejected: %q", answer)
+		}
+	}
+	multiple := Evidence{Source: "tool.list_workloads", Outcome: EvidenceSuccess, Summary: `{"ok":true,"result":{"items":[{"namespace":"apps","name":"api-0","phase":"Running"},{"namespace":"apps","name":"worker","phase":"Pending"}]}}`}
+	if evidenceContainsAnswerFact(multiple, "the observed resource 'apps/worker' is running") {
+		t.Fatal("status from another observed resource grounded this resource claim")
+	}
+	if !evidenceContainsAnswerFact(multiple, "the observed resource 'apps/api-0' is running") {
+		t.Fatal("resource-matched status paraphrase rejected")
 	}
 }
 
@@ -106,14 +128,28 @@ func TestHistoricalRestartCapabilityPreflightCoversIntervalParaphrases(t *testin
 		"How many restarts happened in the past week?",
 		"How many container restarts occurred during the last 7d?",
 		"Compare restart counts between December 1 and December 8.",
-		"Show restart history since December 1.",
+		"What was the restart rate per hour over the last week?",
+		"Did the restart counter increase between December 1 and December 8?",
+		"Show historical restart-counter changes since December 1.",
+		"How frequently did containers restart over the last week?",
 	} {
 		if !asksHistoricalRestartCount(question) {
 			t.Errorf("historical restart interval not recognized: %q", question)
 		}
 	}
-	if asksHistoricalRestartCount("Which Pods are restarting now?") {
-		t.Fatal("current restart discovery was incorrectly classified as historical")
+	if requiresHistoricalRestartCapabilityGap("Show restart history since December 1.", nil) {
+		t.Fatal("historical inventory request was misclassified as a counter metric")
+	}
+	for _, question := range []string{
+		"Which Pods are restarting now?",
+		"Which workloads restarted in the last 10 minutes?",
+		"Which workloads had repeated container restarts in the last 10 minutes, and what might cause them?",
+		"Which Pods were restarting during the last hour, and why?",
+		"How many container restarts occurred in the last 24 hours, and what is causing them?",
+	} {
+		if isStandaloneHistoricalRestartMetric(question) || requiresHistoricalRestartCapabilityGap(question, nil) {
+			t.Errorf("recent or compound current-state investigation was diverted to historical capability gap: %q", question)
+		}
 	}
 	if hasHistoricalRestartDataSource(nil) || !requiresHistoricalRestartCapabilityGap("How many restarts in the last 7d?", nil) {
 		t.Fatal("missing historical source did not select deterministic capability gap")
@@ -128,20 +164,38 @@ func TestHistoricalRestartCapabilityPreflightCoversIntervalParaphrases(t *testin
 	}
 }
 
-func TestRestartAbsenceClaimsStayWithinFilterScope(t *testing.T) {
+func TestRestartAbsenceRequiresCompleteExecutedScopeAndAllowsClusterWideFilter(t *testing.T) {
+	request := Request{Question: "Which workloads had repeated container restarts?"}
+	args := json.RawMessage(`{"namespace":"","kind":"pod","label_selector":"","name_contains":"","pod_status":"restarting","min_restarts":2,"restart_window_seconds":600}`)
+	complete := Evidence{Source: "tool.list_workloads", Outcome: EvidenceSuccess, ToolArguments: args, Summary: `{"ok":true,"result":{"matched_count":0,"returned_count":0,"count_complete":true,"items":[]}}`}
+	valid := "No workloads were observed across the cluster using the cluster-wide repeated-restart filter."
+	if !hasUnrestrictedRestartAbsence(valid) || !restartAbsenceIsScoped(valid, restartQueryScope{}) {
+		t.Fatal("valid cluster-wide filtered absence rejected")
+	}
+	if err := validateEvidenceAdequacy(request, structuredAnswer{Answer: valid}, []Evidence{complete}); err != nil {
+		t.Fatalf("complete cluster-wide filtered absence rejected: %v", err)
+	}
+	if err := validateEvidenceAdequacy(request, structuredAnswer{Answer: "No Pods matched the cluster-wide repeated-restart filter."}, []Evidence{complete}); err != nil {
+		t.Fatalf("direct cluster-wide zero-match statement rejected: %v", err)
+	}
 	for _, tc := range []struct {
-		answer string
-		want   bool
+		name     string
+		evidence Evidence
+		answer   string
 	}{
-		{"No Pods matched the exact restart filter.", false},
-		{"No workloads were found by this query.", false},
-		{"No Pods matched the filter; no workloads were observed.", true},
-		{"No Pods matched the filter, so no workloads exist anywhere.", true},
-		{"No workloads were observed in the entire cluster.", true},
+		{"unqualified absence", complete, "No workloads were observed."},
+		{"unqualified absence without auxiliary verb", complete, "No workloads observed."},
+		{"wrong outcome", Evidence{Source: complete.Source, Outcome: EvidenceExecutionError, ToolArguments: args, Summary: complete.Summary}, valid},
+		{"missing arguments", Evidence{Source: complete.Source, Outcome: EvidenceSuccess, Summary: complete.Summary}, valid},
+		{"missing matched count", Evidence{Source: complete.Source, Outcome: EvidenceSuccess, ToolArguments: args, Summary: `{"ok":true,"result":{"count_complete":true,"items":[]}}`}, valid},
+		{"incomplete count", Evidence{Source: complete.Source, Outcome: EvidenceSuccess, ToolArguments: args, Summary: `{"ok":true,"result":{"matched_count":0,"count_complete":false,"items":[]}}`}, valid},
+		{"cluster-wide claim from namespace scope", Evidence{Source: complete.Source, Outcome: EvidenceSuccess, ToolArguments: json.RawMessage(`{"namespace":"apps","kind":"pod","label_selector":"","name_contains":"","pod_status":"restarting","min_restarts":2,"restart_window_seconds":600}`), Summary: complete.Summary}, valid},
 	} {
-		if got := hasUnscopedRestartAbsence(tc.answer); got != tc.want {
-			t.Errorf("hasUnscopedRestartAbsence(%q)=%v, want %v", tc.answer, got, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateEvidenceAdequacy(request, structuredAnswer{Answer: tc.answer}, []Evidence{tc.evidence}); err == nil {
+				t.Fatal("unsupported restart absence claim accepted")
+			}
+		})
 	}
 }
 
