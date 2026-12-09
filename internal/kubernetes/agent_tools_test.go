@@ -74,6 +74,25 @@ func TestAgentToolDefinitionsAreStrict(t *testing.T) {
 	}
 }
 
+func TestResourceAndRestartDescriptionsPreserveMeasurementSemantics(t *testing.T) {
+	want := map[string][]string{
+		"get_resource_utilization": {"absolute Pod CPU and memory usage", "memory usage divided by positive configured memory limit", "Use this tool once for memory-limit risk"},
+		"rank_resource_usage":      {"absolute observed Pod or owning-workload", "not memory usage divided by its configured limit"},
+		"list_workloads":           {"cumulative restartCount", "latest termination time within the window", "does not count restarts during that interval", "Do not relax the threshold"},
+	}
+	for _, tool := range NewWithClient(fake.NewClientset()).Definitions() {
+		phrases, ok := want[tool.Function.Name]
+		if !ok {
+			continue
+		}
+		for _, phrase := range phrases {
+			if !strings.Contains(tool.Function.Description, phrase) {
+				t.Errorf("%s description missing %q", tool.Function.Name, phrase)
+			}
+		}
+	}
+}
+
 func TestToolDefinitionsKeepOperationalLimitsServerSide(t *testing.T) {
 	for _, tool := range NewWithClient(fake.NewClientset()).Definitions() {
 		properties := tool.Function.Parameters["properties"].(map[string]any)
@@ -692,7 +711,7 @@ func TestWarningEventListMarksUnscannedPagesIncomplete(t *testing.T) {
 	clientset.PrependReactor("list", "events", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, &corev1.EventList{
 			ListMeta: metav1.ListMeta{Continue: "next"},
-			Items: []corev1.Event{{ObjectMeta: metav1.ObjectMeta{Name: "warning", Namespace: "apps"}, Type: corev1.EventTypeWarning, Reason: "Unhealthy"}},
+			Items:    []corev1.Event{{ObjectMeta: metav1.ObjectMeta{Name: "warning", Namespace: "apps"}, Type: corev1.EventTypeWarning, Reason: "Unhealthy"}},
 		}, nil
 	})
 	result, err := NewWithClient(clientset).listWarningEvents(context.Background(), "", 20)

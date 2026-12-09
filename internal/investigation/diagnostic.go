@@ -265,7 +265,7 @@ func executeDiagnosticPlan(ctx context.Context, plan diagnosticPlan, classificat
 				result.Outcome = EvidencePartial
 			}
 			if used > 0 {
-				generation.Evidence = append(generation.Evidence, Evidence{Source: "tool." + result.Name, Summary: content, Outcome: result.Outcome, FailureStage: result.FailureStage, ErrorClass: result.ErrorClass, HTTPStatus: result.HTTPStatus})
+				generation.Evidence = append(generation.Evidence, Evidence{Ordinal: len(generation.Evidence) + 1, Source: "tool." + result.Name, Summary: content, Outcome: result.Outcome, ToolArguments: SanitizeToolArguments(item.call, definitions), FailureStage: result.FailureStage, ErrorClass: result.ErrorClass, HTTPStatus: result.HTTPStatus})
 			}
 			if result.Error == "" && result.Outcome == EvidenceSuccess && used > 0 {
 				generation.ToolsUsed = append(generation.ToolsUsed, result.Name)
@@ -276,7 +276,7 @@ func executeDiagnosticPlan(ctx context.Context, plan diagnosticPlan, classificat
 	}
 	renderDiagnosticFinding(&generation, plan, missing)
 	if len(synthesisSteps) > 0 && synthesisSteps[0] != nil && generation.Budget.StopReason == "diagnostic_root_cause_unconfirmed" {
-		applyDiagnosticSynthesis(ctx, &generation, plan, limits, startedAt, synthesisSteps[0])
+		applyDiagnosticSynthesis(ctx, &generation, plan, limits, startedAt, synthesisSteps[0], definitions)
 	}
 	return generation, nil
 }
@@ -302,7 +302,7 @@ func diagnosticEvidenceForTarget(evidence []Evidence, target Target) []Evidence 
 	return filtered
 }
 
-func applyDiagnosticSynthesis(ctx context.Context, generation *Generation, plan diagnosticPlan, limits AgentBudget, startedAt time.Time, modelStep agentModelStep) {
+func applyDiagnosticSynthesis(ctx context.Context, generation *Generation, plan diagnosticPlan, limits AgentBudget, startedAt time.Time, modelStep agentModelStep, definitions []ToolDefinition) {
 	remaining := limits.Timeout - time.Since(startedAt)
 	remainingTokens := limits.MaxTokens - generation.Budget.TotalTokens
 	if remaining <= 0 || remainingTokens <= 256 || generation.Budget.RoundsUsed >= limits.MaxRounds {
@@ -310,7 +310,10 @@ func applyDiagnosticSynthesis(ctx context.Context, generation *Generation, plan 
 	}
 	req := Request{Source: SourceHTTPAsk, Question: fmt.Sprintf("Diagnose observed %s '%s/%s' without inferring beyond supplied observations.", plan.Target.Kind, plan.Target.Namespace, plan.Target.Name), Target: &plan.Target}
 	decision := Decision{Action: "investigate"}
-	synthesis, evidence, tools := compactSynthesisRequest(req, decision, Evidence{Source: SourceHTTPAsk, Summary: req.Question}, diagnosticEvidenceForTarget(generation.Evidence, plan.Target), remainingTokens)
+	diagnosticEvidence := diagnosticEvidenceForTarget(generation.Evidence, plan.Target)
+	synthesis, evidence, tools, ordinals := compactSynthesisRequest(req, decision, Evidence{Source: SourceHTTPAsk, Summary: req.Question}, diagnosticEvidence, remainingTokens)
+	recordSynthesisTransition(&generation.Budget, "diagnostic_synthesis", len(diagnosticEvidence), ordinals)
+	generation.Budget.SynthesisCompactions++
 	if len(tools) == 0 {
 		return
 	}
@@ -354,6 +357,12 @@ func applyDiagnosticSynthesis(ctx context.Context, generation *Generation, plan 
 	}
 	if err == nil {
 		err = validateEvidenceAdequacy(req, answer, evidence)
+	}
+	if err == nil {
+		err = validateNERVToolRecommendations(answer, definitions)
+	}
+	if err == nil {
+		err = validateSubstantiveFinding(answer, evidence, tools)
 	}
 	if err == nil {
 		err = validateCandidateQuality(answer, tools, false)

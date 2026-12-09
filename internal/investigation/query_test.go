@@ -94,6 +94,56 @@ func TestNormalizeQueryClassificationRejectsAmbiguousAndScopeWidening(t *testing
 	}
 }
 
+func TestTypedEligibilityRequiresEntireRequestAndPreservesSimpleParaphrases(t *testing.T) {
+	for _, tc := range []struct {
+		name, question, intent string
+		want                   bool
+	}{
+		{"warning correlation", "Which warning events are associated with currently unhealthy workloads?", QueryIntentWarningEvents, false},
+		{"warning relationship paraphrase", "Do retained warnings relate to Pods that are not ready?", QueryIntentWarningEvents, false},
+		{"warning workload association paraphrase", "Which warnings map onto unhealthy workloads?", QueryIntentWarningEvents, false},
+		{"warning filtered by health state", "List warning events for unhealthy Pods.", QueryIntentWarningEvents, false},
+		{"compound warning and health", "Show warnings in apps and tell me whether any workloads are unhealthy.", QueryIntentWarningEvents, false},
+		{"compound count and correlation", "How many Pods are ready, and which warnings correlate with unhealthy workloads?", QueryIntentPodCount, false},
+		{"memory-limit ranking is not utilization", "Rank workloads by memory-limit utilization.", QueryIntentResourceRanking, false},
+		{"memory-limit risk cannot be misrouted to health", "Which workloads are at risk of exceeding their memory limits?", QueryIntentClusterHealth, false},
+		{"memory-limit leaders are not risk", "Which Pods are closest to their memory limits?", QueryIntentPodResourceLeaders, false},
+		{"simple warning inventory", "List currently retained warning events in apps.", QueryIntentWarningEvents, true},
+		{"simple pod count paraphrase", "How many Pods have a Ready condition in apps?", QueryIntentPodCount, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := Request{Source: SourceHTTPAsk, Question: tc.question}
+			classification := QueryClassification{Intent: tc.intent, Recognized: true}
+			switch tc.intent {
+			case QueryIntentPodCount:
+				classification.Arguments = QueryArguments{Namespace: "apps", PodState: "ready"}
+			case QueryIntentResourceRanking:
+				classification.Arguments = QueryArguments{Resource: "memory", WorkloadKind: "workload"}
+			case QueryIntentPodResourceLeaders:
+				classification.Arguments.Resource = "memory"
+			default:
+				classification.Arguments.Namespace = "apps"
+			}
+			_, _, outcome, ok := prepareTypedQuery(req, classification, true, 8192)
+			if ok != tc.want {
+				t.Fatalf("typed eligibility=%v, want %v (outcome=%q)", ok, tc.want, outcome)
+			}
+			if !tc.want && outcome == "recognized" {
+				t.Fatalf("partial typed interpretation was accepted: %q", tc.question)
+			}
+		})
+	}
+}
+
+func TestClassifierPromptRequiresWholeRequestCoverage(t *testing.T) {
+	prompt := queryClassifierPrompt()
+	for _, phrase := range []string{"entire operator request", "every clause", "correlation", "single intent answers the whole request", "return unknown"} {
+		if !strings.Contains(prompt, phrase) {
+			t.Errorf("classifier prompt missing %q", phrase)
+		}
+	}
+}
+
 func TestPrepareTypedQueryRoutesRecognizedAndFallsBackForUnknown(t *testing.T) {
 	req := Request{Source: SourceHTTPAsk, Question: "How many pods are ready?"}
 	classification := QueryClassification{Intent: QueryIntentPodCount, Recognized: true, Arguments: QueryArguments{PodState: "ready"}}
@@ -293,7 +343,7 @@ func TestTypedFluxRenderingRequiresCompleteCount(t *testing.T) {
 
 func TestWarningEventsExactQuestionUsesTypedSingleToolPath(t *testing.T) {
 	llm := &recordingQueryLLM{response: AgentResponse{
-		Message: AgentMessage{Content: `{"intent":"warning_events","arguments":{"namespace":"","name_contains":"","label_selector":"","pod_state":"","resource":"","workload_kind":"","flux_kind":""},"recognized":true,"ambiguous":false}`},
+		Message:  AgentMessage{Content: `{"intent":"warning_events","arguments":{"namespace":"","name_contains":"","label_selector":"","pod_state":"","resource":"","workload_kind":"","flux_kind":""},"recognized":true,"ambiguous":false}`},
 		Provider: "agentgateway", Model: "test-model", Usage: TokenUsage{InputTokens: 12, OutputTokens: 8, TotalTokens: 20}, Attempts: 1,
 	}}
 	req := Request{Question: "What are the warning events in the cluster?", Source: SourceHTTPAsk}
@@ -389,7 +439,6 @@ func TestTypedFluxPreservesExactCountWhenDetailRowsAreTruncated(t *testing.T) {
 	}
 }
 
-
 func TestPartialCountQueriesNeverInferZeroFromMissingMetadata(t *testing.T) {
 	for _, intent := range []string{QueryIntentPodCount, QueryIntentPodIssues, QueryIntentFluxNotReady} {
 		classification := QueryClassification{Intent: intent, Recognized: true, Arguments: QueryArguments{Namespace: "apps", PodState: "pending", FluxKind: "helmrelease"}}
@@ -422,7 +471,6 @@ func TestTypedResourceRankingUsesOneToolAndQualifiesCoverage(t *testing.T) {
 	}
 }
 
-
 func TestTypedRankingRejectsWrongMetricAndDuplicateOrMisorderedRows(t *testing.T) {
 	classification := QueryClassification{Intent: QueryIntentResourceRanking, Recognized: true, Arguments: QueryArguments{Namespace: "apps", WorkloadKind: "pod", Resource: "memory", RankLimit: 2}}
 	prefix := `{"ok":true,"result":{"kind":"pod","metric":"memory","order":"descending","complete":true,"scan_complete":true,"eligible_pods":2,"measured_pods":2,"requested_limit":2,"observed_count":2,"returned_count":2,"truncated":false,"items":`
@@ -432,7 +480,7 @@ func TestTypedRankingRejectsWrongMetricAndDuplicateOrMisorderedRows(t *testing.T
 		`[{"kind":"Pod","namespace":"apps","name":"b","memory_bytes":{"usage":2}},{"kind":"Pod","namespace":"apps","name":"b","memory_bytes":{"usage":1}}]`,
 		`[{"kind":"Pod","namespace":"apps","name":"b","memory_bytes":{"usage":1}},{"kind":"Pod","namespace":"apps","name":"a","memory_bytes":{"usage":1}}]`,
 	} {
-		got := renderTypedQuery(classification, ToolResult{Name: "rank_resource_usage", Content: prefix+rows+"}}"})
+		got := renderTypedQuery(classification, ToolResult{Name: "rank_resource_usage", Content: prefix + rows + "}}"})
 		if got.Budget.Outcome != "inconclusive" {
 			t.Fatalf("accepted malformed ranking: %+v", got)
 		}
@@ -458,7 +506,7 @@ func TestAdvisoryClassificationDoesNotPrepareKubernetesTool(t *testing.T) {
 		t.Fatalf("advice prepared a live query: %+v %s", call, outcome)
 	}
 	for _, tc := range []struct {
-		req Request
+		req            Request
 		classification QueryClassification
 	}{
 		{Request{Source: SourceHTTPAlert}, classification},
@@ -556,7 +604,7 @@ func TestMissingResourceConfigRejectsInvalidOrIncompleteResults(t *testing.T) {
 			t.Fatalf("invalid/incomplete evidence treated as exact: %+v", got)
 		}
 	}
-	for _, args := range []QueryArguments{{Resource:"cpu"}, {WorkloadKind:"deployment"}, {Namespace:"all"}, {PodState:"running"}} {
+	for _, args := range []QueryArguments{{Resource: "cpu"}, {WorkloadKind: "deployment"}, {Namespace: "all"}, {PodState: "running"}} {
 		c := QueryClassification{Intent: QueryIntentMissingResourceConfig, Recognized: true, Arguments: args}
 		if _, _, _, ok := prepareTypedQuery(Request{Source: SourceHTTPAsk}, c, true, 8192); ok {
 			t.Fatalf("unsupported filter widened: %+v", args)

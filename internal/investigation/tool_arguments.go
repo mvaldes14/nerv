@@ -1,0 +1,243 @@
+package investigation
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"math"
+	"strconv"
+	"strings"
+)
+
+const maxPersistedToolArguments = 2048
+
+// SanitizeToolArguments keeps only bounded JSON objects validated against an
+// allowlisted tool's declared schema. Invalid or unknown arguments are omitted.
+func SanitizeToolArguments(call ToolCall, definitions []ToolDefinition) json.RawMessage {
+	var schema map[string]any
+	for _, definition := range definitions {
+		if definition.Function.Name == call.Function.Name {
+			schema = definition.Function.Parameters
+			break
+		}
+	}
+	if schema == nil || len(call.Function.Arguments) == 0 || len(call.Function.Arguments) > maxPersistedToolArguments*2 {
+		return nil
+	}
+	decoder := json.NewDecoder(strings.NewReader(call.Function.Arguments))
+	decoder.UseNumber()
+	var value any
+	if decoder.Decode(&value) != nil {
+		return nil
+	}
+	var trailing any
+	if decoder.Decode(&trailing) != io.EOF {
+		return nil
+	}
+	if !matchesArgumentSchema(value, schema) {
+		return nil
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil || len(encoded) > maxPersistedToolArguments {
+		return nil
+	}
+	return json.RawMessage(encoded)
+}
+
+// SanitizeGeneratedToolArguments handles deterministic typed-query arguments,
+// which NERV constructs itself after classification and schema normalization.
+func SanitizeGeneratedToolArguments(raw string) json.RawMessage {
+	if len(raw) == 0 || len(raw) > maxPersistedToolArguments*2 {
+		return nil
+	}
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.UseNumber()
+	var value map[string]any
+	if decoder.Decode(&value) != nil || value == nil {
+		return nil
+	}
+	var trailing any
+	if decoder.Decode(&trailing) != io.EOF || containsSensitiveArgumentKey(value) {
+		return nil
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil || len(encoded) > maxPersistedToolArguments {
+		return nil
+	}
+	return json.RawMessage(encoded)
+}
+
+func containsSensitiveArgumentKey(value any) bool {
+	switch item := value.(type) {
+	case map[string]any:
+		for key, child := range item {
+			key = strings.ToLower(strings.ReplaceAll(key, "-", "_"))
+			for _, fragment := range []string{"password", "secret", "token", "credential", "authorization", "private_key"} {
+				if strings.Contains(key, fragment) {
+					return true
+				}
+			}
+			if containsSensitiveArgumentKey(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range item {
+			if containsSensitiveArgumentKey(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func matchesArgumentSchema(value any, schema map[string]any) bool {
+	if containsSensitiveArgumentKey(value) {
+		return false
+	}
+	typeName, _ := schema["type"].(string)
+	switch typeName {
+	case "object":
+		object, ok := value.(map[string]any)
+		if !ok {
+			return false
+		}
+		properties, _ := schema["properties"].(map[string]any)
+		additional, _ := schema["additionalProperties"].(bool)
+		for key, child := range object {
+			childSchema, exists := properties[key]
+			if !exists {
+				if !additional {
+					return false
+				}
+				continue
+			}
+			mapping, ok := childSchema.(map[string]any)
+			if !ok || !matchesArgumentSchema(child, mapping) {
+				return false
+			}
+		}
+		for _, required := range schemaStrings(schema["required"]) {
+			if _, exists := object[required]; !exists {
+				return false
+			}
+		}
+	case "string":
+		text, ok := value.(string)
+		if !ok || !enumAllows(value, schema["enum"]) {
+			return false
+		}
+		if maximum, ok := schemaNumber(schema["maxLength"]); ok && float64(len([]rune(text))) > maximum {
+			return false
+		}
+	case "integer":
+		number, ok := value.(json.Number)
+		if !ok || !enumAllows(value, schema["enum"]) {
+			return false
+		}
+		parsed, err := strconv.ParseInt(number.String(), 10, 64)
+		if err != nil {
+			return false
+		}
+		if minimum, ok := schemaNumber(schema["minimum"]); ok && float64(parsed) < minimum {
+			return false
+		}
+		if maximum, ok := schemaNumber(schema["maximum"]); ok && float64(parsed) > maximum {
+			return false
+		}
+	case "number":
+		number, ok := value.(json.Number)
+		if !ok {
+			return false
+		}
+		parsed, err := strconv.ParseFloat(number.String(), 64)
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+			return false
+		}
+	case "boolean":
+		if _, ok := value.(bool); !ok {
+			return false
+		}
+	case "array":
+		items, ok := value.([]any)
+		if !ok {
+			return false
+		}
+		if maximum, ok := schemaNumber(schema["maxItems"]); ok && float64(len(items)) > maximum {
+			return false
+		}
+		itemSchema, ok := schema["items"].(map[string]any)
+		if !ok {
+			return false
+		}
+		for _, item := range items {
+			if !matchesArgumentSchema(item, itemSchema) {
+				return false
+			}
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+func schemaStrings(value any) []string {
+	switch items := value.(type) {
+	case []string:
+		return items
+	case []any:
+		result := make([]string, 0, len(items))
+		for _, item := range items {
+			if text, ok := item.(string); ok {
+				result = append(result, text)
+			}
+		}
+		return result
+	default:
+		return nil
+	}
+}
+
+func schemaNumber(value any) (float64, bool) {
+	switch number := value.(type) {
+	case int:
+		return float64(number), true
+	case int64:
+		return float64(number), true
+	case float64:
+		return number, true
+	case json.Number:
+		parsed, err := number.Float64()
+		return parsed, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func enumAllows(value any, raw any) bool {
+	if raw == nil {
+		return true
+	}
+	values, ok := raw.([]any)
+	if !ok {
+		if strings, ok := raw.([]string); ok {
+			values = make([]any, len(strings))
+			for i := range strings {
+				values[i] = strings[i]
+			}
+		} else {
+			return false
+		}
+	}
+	for _, candidate := range values {
+		if bytes.Equal(mustJSON(candidate), mustJSON(value)) {
+			return true
+		}
+	}
+	return false
+}
+
+func mustJSON(value any) []byte {
+	encoded, _ := json.Marshal(value)
+	return encoded
+}

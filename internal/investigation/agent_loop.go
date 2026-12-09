@@ -146,6 +146,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 	}
 	seenCallIDs := map[string]bool{}
 	seenCalls := map[string]bool{}
+	seenRestartFilters := map[string]string{}
 	var reviewStep agentReviewStep
 	if len(reviewSteps) > 0 {
 		reviewStep = reviewSteps[0]
@@ -163,6 +164,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 	repairUsed := false
 	var synthesisEvidence []Evidence
 	var synthesisTools []string
+	var synthesisOrdinals []int
 
 	stop := func(reason string) Generation {
 		budget.StopReason = reason
@@ -274,7 +276,8 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		if repairValidation != "" {
 			// One concise final-answer repair, without the rejected transcript
 			// or tool schemas. A repair cannot trigger additional collection.
-			request, synthesisEvidence, synthesisTools = compactSynthesisRequest(req, decision, trigger, evidence, remainingTokens)
+			request, synthesisEvidence, synthesisTools, synthesisOrdinals = compactSynthesisRequest(req, decision, trigger, evidence, remainingTokens)
+			recordSynthesisTransition(&budget, "validation_repair", len(evidence), synthesisOrdinals)
 			if len(synthesisTools) == 0 {
 				return stop("token_limit"), nil
 			}
@@ -295,7 +298,8 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			outputLimit = 4096
 			// Replace the tool-call transcript and tool schemas with a compact
 			// synthesis request. Whole evidence records only; never clip JSON.
-			request, synthesisEvidence, synthesisTools = compactSynthesisRequest(req, decision, trigger, evidence, remainingTokens)
+			request, synthesisEvidence, synthesisTools, synthesisOrdinals = compactSynthesisRequest(req, decision, trigger, evidence, remainingTokens)
+			recordSynthesisTransition(&budget, "token_reserve", len(evidence), synthesisOrdinals)
 			if len(toolsUsed) > 0 && len(synthesisTools) == 0 {
 				return stop("token_limit"), nil
 			}
@@ -304,7 +308,8 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			messages = request.Messages
 			inputEstimate = estimateRequestTokens(request)
 		} else if !advisory && !toolsAvailable && !synthesisLocked && remainingTokens <= inputEstimate+256 {
-			request, synthesisEvidence, synthesisTools = compactSynthesisRequest(req, decision, trigger, evidence, remainingTokens)
+			request, synthesisEvidence, synthesisTools, synthesisOrdinals = compactSynthesisRequest(req, decision, trigger, evidence, remainingTokens)
+			recordSynthesisTransition(&budget, "synthesis_round", len(evidence), synthesisOrdinals)
 			if len(toolsUsed) > 0 && len(synthesisTools) == 0 {
 				return stop("token_limit"), nil
 			}
@@ -325,7 +330,8 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			if mustCollect || needsEvidence {
 				return stop("token_limit_evidence_required"), nil
 			}
-			request, synthesisEvidence, synthesisTools = compactSynthesisRequest(req, decision, trigger, evidence, remainingTokens)
+			request, synthesisEvidence, synthesisTools, synthesisOrdinals = compactSynthesisRequest(req, decision, trigger, evidence, remainingTokens)
+			recordSynthesisTransition(&budget, "output_reserve", len(evidence), synthesisOrdinals)
 			toolsAvailable = false
 			synthesisLocked = true
 			budget.SynthesisCompactions++
@@ -391,7 +397,8 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				// Collection response is not a finding, even when collection
 				// failed or yielded no usable evidence. Synthesize only retained
 				// observations and let validation report any capability gap.
-				request, synthesisEvidence, synthesisTools = compactSynthesisRequest(req, decision, trigger, evidence, limits.MaxTokens-budget.TotalTokens)
+				request, synthesisEvidence, synthesisTools, synthesisOrdinals = compactSynthesisRequest(req, decision, trigger, evidence, limits.MaxTokens-budget.TotalTokens)
+				recordSynthesisTransition(&budget, "collection_complete", len(evidence), synthesisOrdinals)
 				synthesisLocked = true
 				budget.SynthesisCompactions++
 				messages = request.Messages
@@ -425,6 +432,9 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			if parseErr == nil && !advisory {
 				parseErr = validateEvidenceAdequacy(req, answer, visibleEvidence)
 			}
+			if parseErr == nil && !advisory {
+				parseErr = validateNERVToolRecommendations(answer, definitions)
+			}
 			if parseErr == nil && synthesisLocked && len(synthesisEvidence) != len(evidence) {
 				answer.Confidence = "low"
 				answer.Uncertainty = append(answer.Uncertainty[:min(len(answer.Uncertainty), 11)], "Some retained evidence did not fit the final synthesis request; the finding covers only the supplied observations.")
@@ -432,8 +442,14 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			if parseErr == nil {
 				parseErr = validateCandidateQuality(answer, visibleTools, requireExecutedEvidence && len(attemptedTools) == 0)
 			}
+			if parseErr == nil && !advisory {
+				parseErr = validateSubstantiveFinding(answer, visibleEvidence, visibleTools)
+			}
 			if parseErr == nil && !advisory && len(visibleTools) == 0 {
 				parseErr = validateCapabilityGapFinding(answer)
+				if parseErr == nil && len(definitions) > 0 && !hasObservedCapabilityFailure(visibleEvidence) {
+					parseErr = fmt.Errorf("capability limitation was not established by an executed tool result")
+				}
 			}
 			if parseErr == nil && !advisory {
 				for _, item := range visibleEvidence {
@@ -625,7 +641,11 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				}
 				budget.ToolCallsUsed++
 				ordinal := budget.ToolCallsUsed
-				if rejection := validateToolCallEnvelope(call, seenCallIDs, seenCalls); rejection != "" {
+				rejection := validateToolCallEnvelope(call, seenCallIDs, seenCalls)
+				if rejection == "" {
+					rejection = rejectChangedRestartFilter(req.Question, call, seenRestartFilters)
+				}
+				if rejection != "" {
 					result := toolCallError(call, rejection)
 					batch = append(batch, pending{call: call, result: &result})
 					continue
@@ -691,7 +711,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				messages = append(messages, AgentMessage{Role: "tool", ToolCallID: result.CallID, Name: result.Name, Content: evidenceContent})
 				if usedBytes > 0 {
 					evidenceBytes += usedBytes
-					evidence = append(evidence, Evidence{Source: "tool." + result.Name, Summary: evidenceContent, Outcome: result.Outcome, FailureStage: result.FailureStage, ErrorClass: result.ErrorClass, HTTPStatus: result.HTTPStatus})
+					evidence = append(evidence, Evidence{Ordinal: len(evidence) + 1, Source: "tool." + result.Name, Summary: evidenceContent, Outcome: result.Outcome, ToolArguments: SanitizeToolArguments(item.call, definitions), FailureStage: result.FailureStage, ErrorClass: result.ErrorClass, HTTPStatus: result.HTTPStatus})
 				}
 				if result.Error == "" && usedBytes > 0 && evidenceContent == result.Content && usableAgentEvidence(result.Outcome, evidenceContent) {
 					if !seenTools[result.Name] {

@@ -75,10 +75,14 @@ func TestAgentLoopSeparatesNativeCollectionFromStructuredSynthesis(t *testing.T)
 		if len(request.Tools) != 0 || request.ToolChoice != "none" || request.ResponseFormat == nil {
 			t.Fatalf("synthesis request has wrong contract: %+v", request)
 		}
-		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Observed workloads and cluster health.","confidence":"medium","uncertainty":["The observation is limited to collected results."],"recommended_action":"Review collected details.","evidence_used":[]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"A workload was observed in Running phase; cluster health reports healthy.","confidence":"medium","uncertainty":["The observation is limited to collected results."],"recommended_action":"Review collected details.","evidence_used":[]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 	}
 	tool := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
-		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"items":[]}}`}), nil
+		content := `{"ok":true,"result":{"status":"healthy"}}`
+		if call.Function.Name == "list_workloads" {
+			content = `{"ok":true,"result":{"items":[{"phase":"Running","namespace":"apps","name":"api-0"}]}}`
+		}
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: content}), nil
 	}
 	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, state, model, tool)
 	if err != nil || got.Budget.Outcome != "answered" || len(requests) != 4 || got.Budget.ToolCallsUsed != 2 {
@@ -190,7 +194,7 @@ func TestAgentLoopIncludesExplicitTargetInPrompt(t *testing.T) {
 				t.Fatalf("target prompt missing %q: %s", want, prompt)
 			}
 		}
-		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Current target state could not be observed.","confidence":"unknown","uncertainty":[],"recommended_action":"inspect target","evidence_used":[]}`}, Usage: TokenUsage{TotalTokens: 1}}, nil
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Current target state could not be observed.","confidence":"unknown","uncertainty":["No approved evidence tool was available for the target."],"recommended_action":"Use an approved read-only tool to inspect the target.","evidence_used":[]}`}, Usage: TokenUsage{TotalTokens: 1}}, nil
 	}
 	state := testAgentState(defaultTestBudget())
 	state.Definitions = nil
@@ -221,7 +225,7 @@ func TestAgentLoopRejectsDuplicateCallsWithoutReexecution(t *testing.T) {
 		if len(request.Tools) != 0 || request.ResponseFormat == nil {
 			t.Fatalf("expected structured synthesis request: %#v", request)
 		}
-		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"done","confidence":"medium","uncertainty":[],"recommended_action":"none","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"No workload detail rows were returned.","confidence":"medium","uncertainty":[],"recommended_action":"Refine the workload filter if further detail is needed.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 	}
 	executions := 0
 	toolStep := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
@@ -234,6 +238,83 @@ func TestAgentLoopRejectsDuplicateCallsWithoutReexecution(t *testing.T) {
 	}
 	if executions != 1 || generation.Budget.ToolCallsUsed != 2 {
 		t.Fatalf("executions=%d budget=%#v", executions, generation.Budget)
+	}
+}
+
+func TestMemoryLimitRiskDoesNotForceNamedToolSelection(t *testing.T) {
+	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
+	state := testAgentState(defaultTestBudget())
+	state.Definitions = []ToolDefinition{
+		{Type: "function", Function: ToolFunction{Name: "get_resource_utilization", Parameters: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{}}}},
+		{Type: "function", Function: ToolFunction{Name: "rank_resource_usage", Parameters: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{}}}},
+	}
+	model := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
+		switch round {
+		case 1:
+			if request.ToolChoice != "auto" || len(request.Tools) != 2 {
+				t.Fatalf("memory-limit question forced or hid a named tool: choice=%v tools=%v", request.ToolChoice, request.Tools)
+			}
+			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "utilization", Type: "function", Function: ToolCallFunction{Name: "get_resource_utilization", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		case 2:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete."}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		default:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The highest returned container used memory equal to 82.5% of its configured limit.","confidence":"medium","uncertainty":["This is a point-in-time Metrics API sample."],"recommended_action":"Review the observed ratio against workload history before changing limits.","evidence_used":[]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		}
+	}
+	var executions []string
+	tool := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+		executions = append(executions, call.Function.Name)
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"memory_limit_risk":{"complete":true,"eligible_containers":1,"measured_containers":1,"returned_count":1,"items":[{"namespace":"apps","pod":"cache-0","container":"cache","utilization_pct":82.5}]}}}`}), nil
+	}
+	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "Which workloads have the highest memory-limit utilization?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "memory limit risk"}, state, model, tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(executions) != 1 || executions[0] != "get_resource_utilization" || got.Budget.Outcome != "answered" || !strings.Contains(got.Answer, "82.5%") {
+		t.Fatalf("memory-limit investigation used wrong evidence path: executions=%v generation=%+v", executions, got)
+	}
+}
+
+func TestRestartInvestigationDoesNotRelaxRepeatedFilter(t *testing.T) {
+	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
+	state := testAgentState(defaultTestBudget())
+	state.Definitions[0].Function.Parameters = map[string]any{
+		"type": "object", "additionalProperties": false,
+		"properties": map[string]any{
+			"namespace": map[string]any{"type": "string"}, "kind": map[string]any{"type": "string"},
+			"label_selector": map[string]any{"type": "string"}, "name_contains": map[string]any{"type": "string"},
+			"pod_status": map[string]any{"type": "string"}, "min_restarts": map[string]any{"type": "integer"},
+			"restart_window_seconds": map[string]any{"type": "integer"}, "include_items": map[string]any{"type": "boolean"},
+			"limit": map[string]any{"type": "integer"}, "max_bytes": map[string]any{"type": "integer"},
+		},
+		"required": []string{"namespace", "kind", "label_selector", "name_contains", "pod_status", "min_restarts", "restart_window_seconds", "include_items", "limit", "max_bytes"},
+	}
+	first := `{"namespace":"","kind":"pod","label_selector":"","name_contains":"","pod_status":"restarting","min_restarts":2,"restart_window_seconds":600,"include_items":true,"limit":100,"max_bytes":4096}`
+	lowered := strings.Replace(first, `"min_restarts":2`, `"min_restarts":1`, 1)
+	var executions int
+	model := func(_ context.Context, round int, _ time.Duration, _ AgentRequest) (AgentResponse, error) {
+		switch round {
+		case 1:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "recent-2", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: first}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		case 2:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "recent-1", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: lowered}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		default:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"No Pods matched the requested recent-restart filter. No cause could be assessed.","confidence":"unknown","uncertainty":["No matching Pod was available for cause analysis."],"recommended_action":"Use historical counter deltas for an exact interval count.","evidence_used":[]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		}
+	}
+	tool := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+		executions++
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"matched_count":0,"returned_count":0,"count_complete":true,"items":[]}}`}), nil
+	}
+	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "Which workloads had repeated container restarts and what might cause them?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "restart investigation"}, state, model, tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if executions != 1 || got.Budget.ToolCallsUsed != 2 || got.Budget.Outcome != "answered" || !strings.Contains(got.Answer, "No Pods matched") {
+		t.Fatalf("restart filter was relaxed or findings were not scoped: executions=%d generation=%+v", executions, got)
+	}
+	if len(got.Evidence) != 2 || !strings.Contains(string(got.Evidence[0].ToolArguments), `"restart_window_seconds":600`) || !strings.Contains(string(got.Evidence[0].ToolArguments), `"min_restarts":2`) || !strings.Contains(got.Evidence[1].Summary, "do not lower the cumulative threshold") {
+		t.Fatalf("restart filter evidence context lost: %+v", got.Evidence)
 	}
 }
 
@@ -340,10 +421,10 @@ func TestAgentLoopReservesTokensForSynthesis(t *testing.T) {
 		if len(request.Tools) != 0 || request.ToolChoice != "none" || !strings.Contains(request.Messages[len(request.Messages)-1].Content, "token budget") {
 			t.Fatalf("expected forced final synthesis after reserve reached: %#v", request)
 		}
-		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Checked one workload.","confidence":"medium","uncertainty":[],"recommended_action":"Continue monitoring.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 1}}, nil
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The workload status is Running.","confidence":"medium","uncertainty":[],"recommended_action":"Continue monitoring.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 1}}, nil
 	}
 	toolStep := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
-		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"status":"running"}`}), nil
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"status":"running"}}`}), nil
 	}
 	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Summary: "inspect"}, state, modelStep, toolStep)
 	if err != nil {
@@ -399,18 +480,18 @@ func TestAgentLoopSynthesizesAfterToolBudgetExhausted(t *testing.T) {
 		if !strings.Contains(joined, "tool call budget exhausted") || !strings.Contains(joined, "Tool execution is finished") {
 			t.Fatalf("synthesis context missing budget evidence: %s", joined)
 		}
-		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"One workload was inspected before the tool limit.","confidence":"low","uncertainty":["Additional workloads were not inspected."],"recommended_action":"Review remaining workloads manually.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 20}}, nil
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"One workload matched the bounded query.","confidence":"low","uncertainty":["Additional workloads were not inspected."],"recommended_action":"Review remaining workloads manually.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 20}}, nil
 	}
 	executions := 0
 	toolStep := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
 		executions++
-		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":[]}`}), nil
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"matched_count":1,"returned_count":1,"count_complete":true,"items":[{"name":"api-0"}]}}`}), nil
 	}
 	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "inspect apps"}, Decision{Action: "investigate"}, Evidence{Summary: "inspect apps"}, testAgentState(budget), modelStep, toolStep)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if executions != 1 || generation.Answer != "One workload was inspected before the tool limit." {
+	if executions != 1 || generation.Answer != "One workload matched the bounded query." {
 		t.Fatalf("executions=%d generation=%#v", executions, generation)
 	}
 	if generation.Budget.ToolCallsUsed != 1 || generation.Budget.RoundsUsed != 2 || generation.Budget.StopReason != "" {
@@ -520,7 +601,7 @@ func TestAgentLoopRetriesDecisionGatewayRejectedFinding(t *testing.T) {
 			}
 			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete."}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		case 3:
-			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Pod state was checked.","confidence":"medium","uncertainty":[],"recommended_action":"Monitor it.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The Pod is Running and Ready.","confidence":"medium","uncertainty":[],"recommended_action":"Monitor it.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		default:
 			if !strings.Contains(request.Messages[len(request.Messages)-1].Content, "does not directly answer") {
 				t.Fatalf("quality feedback missing: %#v", request.Messages)
@@ -708,8 +789,8 @@ func TestCompactSynthesisDropsToolSchemasAndRetainsWholeRecords(t *testing.T) {
 		{Source: "tool.list_workloads", Outcome: EvidenceSuccess, Summary: `{"ok":true,"result":{"matched_count":2}}`},
 		{Source: "tool.get_pod_logs", Outcome: EvidencePartial, Summary: strings.Repeat("x", 12000)},
 	}
-	request, included, tools := compactSynthesisRequest(Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, evidence, 1800)
-	if len(request.Tools) != 0 || request.ToolChoice != "none" || len(included) != 1 || len(tools) != 1 || tools[0] != "list_workloads" || !strings.Contains(request.Messages[len(request.Messages)-1].Content, "1 retained records were omitted") {
+	request, included, tools, ordinals := compactSynthesisRequest(Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, evidence, 1800)
+	if len(request.Tools) != 0 || request.ToolChoice != "none" || len(included) != 1 || len(tools) != 1 || tools[0] != "list_workloads" || len(ordinals) != 1 || ordinals[0] != 1 || !strings.Contains(request.Messages[len(request.Messages)-1].Content, "1 retained records were omitted") {
 		t.Fatalf("bad compact synthesis: %+v %+v %+v", request, included, tools)
 	}
 }
@@ -719,7 +800,7 @@ func TestCompactSynthesisRejectsOmittedEvidenceCitations(t *testing.T) {
 		{Source: "tool.list_workloads", Outcome: EvidenceSuccess, Summary: `{"ok":true,"result":{"matched_count":2}}`},
 		{Source: "tool.get_pod_logs", Outcome: EvidenceSuccess, Summary: strings.Repeat("x", 12000)},
 	}
-	_, included, tools := compactSynthesisRequest(Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, evidence, 1800)
+	_, included, tools, _ := compactSynthesisRequest(Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, evidence, 1800)
 	if len(included) != 1 || len(tools) != 1 {
 		t.Fatalf("unexpected visible evidence: %+v %+v", included, tools)
 	}
@@ -764,7 +845,7 @@ func TestAgentLoopPreservesLocallyValidatedCandidateOnOptionalReviewError(t *tes
 				}
 				answer := `{"answer":"No retained warning event records were found in the current scan.","confidence":"medium","uncertainty":["Earlier warning events were not supplied."],"recommended_action":"Provide the earlier event records for advice.","evidence_used":["list_warning_events"]}`
 				if round >= 4 {
-					answer = `{"answer":"The earlier warning records are unavailable; the current scan returned no retained warning events.","confidence":"medium","uncertainty":["The previous warning details are unknown."],"recommended_action":"Provide the original event records.","evidence_used":["list_warning_events"]}`
+					answer = `{"answer":"The current scan found no retained warning event records; the earlier records are unavailable.","confidence":"medium","uncertainty":["The previous warning details are unknown."],"recommended_action":"Provide the original event records.","evidence_used":["list_warning_events"]}`
 				}
 				return AgentResponse{Message: AgentMessage{Role: "assistant", Content: answer}, Usage: TokenUsage{TotalTokens: 10}}, nil
 			}

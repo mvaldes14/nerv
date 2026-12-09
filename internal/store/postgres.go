@@ -297,6 +297,7 @@ CREATE TABLE IF NOT EXISTS nerv.evidence (
     ordinal integer NOT NULL,
     source text NOT NULL,
     summary text NOT NULL,
+    tool_arguments jsonb,
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (incident_id, ordinal)
 );
@@ -443,6 +444,7 @@ CREATE TABLE IF NOT EXISTS nerv.investigation_rate_windows (
     PRIMARY KEY (source, window_start)
 );
 
+ALTER TABLE nerv.evidence ADD COLUMN IF NOT EXISTS tool_arguments jsonb;
 ALTER TABLE nerv.findings ADD COLUMN IF NOT EXISTS confidence text NOT NULL DEFAULT 'unknown';
 ALTER TABLE nerv.findings ADD COLUMN IF NOT EXISTS uncertainty jsonb NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE nerv.findings ADD COLUMN IF NOT EXISTS recommended_action text NOT NULL DEFAULT '';
@@ -610,11 +612,17 @@ func (p *Postgres) SaveEvidence(ctx context.Context, incidentID string, evidence
 	}
 	defer tx.Rollback(ctx)
 	for i, item := range evidence {
+		arguments := investigation.SanitizeGeneratedToolArguments(string(item.ToolArguments))
+		var argumentsJSON any
+		if len(arguments) > 0 {
+			argumentsJSON = string(arguments)
+		}
 		_, err = tx.Exec(ctx, `
-INSERT INTO nerv.evidence (incident_id, ordinal, source, summary)
-VALUES ($1, $2, $3, $4)
-ON CONFLICT (incident_id, ordinal) DO UPDATE SET source = EXCLUDED.source, summary = EXCLUDED.summary`,
-			incidentID, i, item.Source, item.Summary)
+INSERT INTO nerv.evidence (incident_id, ordinal, source, summary, tool_arguments)
+VALUES ($1, $2, $3, $4, $5::jsonb)
+ON CONFLICT (incident_id, ordinal) DO UPDATE SET
+    source = EXCLUDED.source, summary = EXCLUDED.summary, tool_arguments = EXCLUDED.tool_arguments`,
+			incidentID, i, item.Source, item.Summary, argumentsJSON)
 		if err != nil {
 			return fmt.Errorf("save evidence item %d: %w", i, err)
 		}
@@ -720,15 +728,19 @@ WHERE i.id = $1`, incidentID).Scan(
 		return investigation.Investigation{}, err
 	}
 
-	rows, err := p.pool.Query(ctx, `SELECT source, summary FROM nerv.evidence WHERE incident_id = $1 ORDER BY ordinal`, incidentID)
+	rows, err := p.pool.Query(ctx, `SELECT ordinal, source, summary, tool_arguments FROM nerv.evidence WHERE incident_id = $1 ORDER BY ordinal`, incidentID)
 	if err != nil {
 		return investigation.Investigation{}, fmt.Errorf("query evidence: %w", err)
 	}
 	for rows.Next() {
 		var item investigation.Evidence
-		if err := rows.Scan(&item.Source, &item.Summary); err != nil {
+		var argumentsJSON []byte
+		if err := rows.Scan(&item.Ordinal, &item.Source, &item.Summary, &argumentsJSON); err != nil {
 			rows.Close()
 			return investigation.Investigation{}, fmt.Errorf("scan evidence: %w", err)
+		}
+		if len(argumentsJSON) > 0 && string(argumentsJSON) != "null" {
+			item.ToolArguments = append(item.ToolArguments[:0], argumentsJSON...)
 		}
 		detail.Evidence = append(detail.Evidence, item)
 	}

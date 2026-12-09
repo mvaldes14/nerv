@@ -2,6 +2,7 @@ package investigation
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -38,14 +39,28 @@ type Target struct {
 	Container string `json:"container,omitempty"`
 }
 
+func requiresHistoricalRestartCapabilityGap(question string, definitions []ToolDefinition) bool {
+	return isStandaloneHistoricalRestartMetric(question) && !hasHistoricalRestartDataSource(definitions)
+}
+
+func configuredToolDefinitions(tools ToolExecutor) []ToolDefinition {
+	if tools == nil {
+		return nil
+	}
+	return tools.Definitions()
+}
+
 type Evidence struct {
-	Source       string          `json:"source"`
-	Summary      string          `json:"summary"`
-	Outcome      EvidenceOutcome `json:"outcome,omitempty"`
-	Scope        string          `json:"scope,omitempty"`
-	FailureStage string          `json:"failure_stage,omitempty"`
-	ErrorClass   string          `json:"error_class,omitempty"`
-	HTTPStatus   int             `json:"http_status,omitempty"`
+	// Ordinal is zero-based in durable Finding.Evidence; operator trigger uses 0.
+	Ordinal       int             `json:"ordinal,omitempty"`
+	Source        string          `json:"source"`
+	Summary       string          `json:"summary"`
+	Outcome       EvidenceOutcome `json:"outcome,omitempty"`
+	ToolArguments json.RawMessage `json:"tool_arguments,omitempty"`
+	Scope         string          `json:"scope,omitempty"`
+	FailureStage  string          `json:"failure_stage,omitempty"`
+	ErrorClass    string          `json:"error_class,omitempty"`
+	HTTPStatus    int             `json:"http_status,omitempty"`
 }
 
 type Decision struct {
@@ -591,8 +606,9 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 		return Finding{}, err
 	}
 
+	historicalRestartGap := requiresHistoricalRestartCapabilityGap(req.Question, configuredToolDefinitions(s.tools))
 	classification := QueryClassification{Intent: QueryIntentUnknown}
-	classificationAttempted := s.queryClassifier != nil && (req.Source == SourceHTTPAsk || req.Source == SourceCLI)
+	classificationAttempted := !historicalRestartGap && s.queryClassifier != nil && (req.Source == SourceHTTPAsk || req.Source == SourceCLI)
 	if classificationAttempted {
 		classification, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (QueryClassification, error) {
 			classified, classifyErr := s.queryClassifier.Classify(telemetry.WithSpan(stepCtx, agentCtx), req)
@@ -613,14 +629,21 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 	if useDiagnostic && classificationAttempted {
 		classificationOutcome = "recognized"
 	}
+	if historicalRestartGap {
+		classificationOutcome = "historical_restart_data_unavailable"
+	}
 
 	decision := Decision{}
 	var generation Generation
 	executionMode := "agent"
-	if classificationAttempted && !useTypedQuery {
+	if historicalRestartGap {
+		executionMode = "capability_gap"
+	} else if classificationAttempted && !useTypedQuery {
 		executionMode = "agent_fallback"
 	}
-	if useTypedQuery {
+	if historicalRestartGap {
+		decision = Decision{Action: "investigate", Reason: "No approved historical restart-counter source is available."}
+	} else if useTypedQuery {
 		generation, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (Generation, error) {
 			toolCtx, cancel := context.WithTimeout(telemetry.WithSpan(stepCtx, agentCtx), s.agentBudget.ToolTimeout)
 			defer cancel()
@@ -636,6 +659,9 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 		generation.Budget.MaxTokens = s.agentBudget.MaxTokens
 		generation.Budget.TimeoutMillis = (s.agentBudget.ModelTimeout + s.agentBudget.ToolTimeout).Milliseconds()
 		generation.Budget.CostUSD, generation.Budget.CostAccounting = calculateCost(s.agentBudget, generation.Budget.InputTokens, generation.Budget.OutputTokens)
+		for i := range generation.Evidence {
+			generation.Evidence[i].Ordinal = len(evidence) + i
+		}
 		evidence = append(evidence, generation.Evidence...)
 		_, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
 			return "persisted", s.store.SaveEvidence(stepCtx, req.ID, evidence)
@@ -655,7 +681,7 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 	}
 
 	if executionMode == "typed_query" {
-		// Deterministic typed result already rendered above.
+		// Deterministic typed result already rendered.
 	} else if decision.Action == "suppress" {
 		executionMode = "suppressed"
 		generation = Generation{Answer: suppressionAnswer(decision), Confidence: "unknown", Provider: decision.Provider}
@@ -672,6 +698,8 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 		if err != nil {
 			return Finding{}, err
 		}
+	} else if historicalRestartGap {
+		generation = historicalRestartCapabilityFinding()
 	} else if agentLLM, ok := s.llm.(AgentLLM); ok {
 		generation, err = s.runAgentLoop(ctx, agentCtx, agentLLM, req, decision, evidence[0], classification)
 		if err != nil {
