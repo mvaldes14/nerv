@@ -192,21 +192,103 @@
     return content;
   }
 
-  function evidenceDisclosure(items) {
+  function disclosureSection(title, count = '') {
     const disclosure = document.createElement('details');
     disclosure.className = 'detail-section evidence-disclosure';
-    const heading = document.createElement('summary');
-    heading.append(text('span', 'Evidence and tool output'), text('span', `${items.length} item${items.length === 1 ? '' : 's'}`, 'evidence-count'));
-    disclosure.append(heading, text('p', 'Persisted source material and executed tool results. Expand an item to inspect structured output.', 'status-line'));
+    const summary = document.createElement('summary');
+    summary.append(text('span', title));
+    if (count) summary.append(text('span', count, 'evidence-count'));
+    disclosure.append(summary);
+    return disclosure;
+  }
+
+  function executionSummary(finding) {
+    const budget = finding?.budget || {};
+    const parts = [];
+    if (Number.isFinite(budget.tool_calls_used)) parts.push(`${budget.tool_calls_used} tool call${budget.tool_calls_used === 1 ? '' : 's'}`);
+    if (Number.isFinite(budget.rounds_used)) parts.push(`${budget.rounds_used} round${budget.rounds_used === 1 ? '' : 's'}`);
+    if (Number.isFinite(budget.total_tokens)) parts.push(`${budget.total_tokens.toLocaleString()} tokens`);
+    return parts.join(' · ');
+  }
+
+  function findingStatus(finding, incidentStatus) {
+    if (finding?.decision?.action === 'suppress') return 'Suppressed';
+    if (finding?.budget?.stop_reason === 'no_evidence') return 'No live evidence';
+    if (incidentStatus) return formatKey(incidentStatus);
+    const budget = finding?.budget || {};
+    if (budget.stop_reason || (budget.outcome && budget.outcome !== 'answered')) return 'Inconclusive';
+    if (budget.outcome === 'answered') return 'Completed';
+    return 'Response received';
+  }
+
+  function executionDetails(incident, finding) {
+    const details = disclosureSection('Decision and execution details');
+    const grid = document.createElement('div');
+    grid.className = 'decision-grid compact-facts';
+    const add = (label, value) => {
+      if (value !== undefined && value !== null && value !== '') grid.append(fact(label, String(value)));
+    };
+    const decision = finding?.decision || {};
+    const budget = finding?.budget || {};
+    add('Incident ID', incident.id);
+    add('Workflow ID', incident.workflow_id);
+    if (incident.created_at) add('Created', formatTime(incident.created_at));
+    if (incident.updated_at) add('Updated', formatTime(incident.updated_at));
+    if (incident.target) add('Workload target', targetName(incident.target));
+    add('Model provider', finding?.provider);
+    add('Decision action', decision.action);
+    add('Decision provider', decision.provider);
+    add('Decision reason', decision.reason);
+    add('Decision request ID', decision.request_id);
+    if (decision.review_required) add('Review required', 'Yes');
+    add('Execution mode', budget.execution_mode);
+    add('Outcome', budget.outcome);
+    if (Number.isFinite(budget.rounds_used)) add('Rounds', `${budget.rounds_used}${budget.max_rounds ? ' / ' + budget.max_rounds : ''}`);
+    if (Number.isFinite(budget.tool_calls_used)) add('Tool calls', `${budget.tool_calls_used}${budget.max_tool_calls ? ' / ' + budget.max_tool_calls : ''}`);
+    if (Number.isFinite(budget.total_tokens)) add('Tokens', `${budget.total_tokens.toLocaleString()}${budget.max_tokens ? ' / ' + budget.max_tokens.toLocaleString() : ''}`);
+    if (Number.isFinite(budget.input_tokens)) add('Input tokens', budget.input_tokens.toLocaleString());
+    if (Number.isFinite(budget.output_tokens)) add('Output tokens', budget.output_tokens.toLocaleString());
+    if (finding?.tools_used?.length) add('Executed tools', finding.tools_used.join(', '));
+    if (finding?.attempted_tools?.length) add('Attempted tools', finding.attempted_tools.join(', '));
+    add('Model finish reason', budget.model_finish_reason);
+    if (budget.output_truncations) add('Output truncations', budget.output_truncations);
+    if (budget.validation_failures) add('Validation failures', budget.validation_failures);
+    add('Last validation error', budget.last_validation_error);
+    if (budget.synthesis_compactions) add('Evidence compactions', budget.synthesis_compactions);
+    const omitted = (budget.synthesis_transitions || []).reduce((total, transition) => total + (transition.omitted_records || 0), 0);
+    if (omitted) add('Evidence records omitted across transitions', omitted);
+    if (budget.quality_reviews) add('Quality reviews', budget.quality_reviews);
+    if (budget.quality_review_failures) add('Quality review failures', budget.quality_review_failures);
+    if (budget.quality_rejections) add('Quality rejections', budget.quality_rejections);
+    add('Quality provider', budget.quality_provider);
+    add('Quality request ID', budget.quality_request_id);
+    add('Execution stop reason', budget.stop_reason);
+    details.append(grid);
+    return details;
+  }
+
+  function evidenceDisclosure(items) {
+    const disclosure = disclosureSection('Evidence and tool output', `${items.length} item${items.length === 1 ? '' : 's'}`);
     const evidenceList = document.createElement('div');
     evidenceList.className = 'evidence';
     for (const item of items) {
-      const node = document.createElement('div');
-      node.className = 'evidence-item';
-      node.append(text('strong', item.source), renderEvidenceContent(item.summary));
+      const node = document.createElement('details');
+      node.className = 'evidence-item evidence-record';
+      const heading = document.createElement('summary');
+      heading.append(text('span', item.source || 'Evidence'));
+      if (item.outcome) heading.append(badge(formatKey(item.outcome), item.outcome !== 'success'));
+      node.append(heading);
+      let rendered = false;
+      node.addEventListener('toggle', () => {
+        if (!node.open || rendered) return;
+        rendered = true;
+        if (item.tool_arguments && Object.keys(item.tool_arguments).length) {
+          node.append(text('p', 'Tool arguments', 'status-line'), renderEvidenceContent(JSON.stringify(item.tool_arguments)));
+        }
+        node.append(renderEvidenceContent(item.summary));
+      });
       evidenceList.append(node);
     }
-    if (!evidenceList.childElementCount) evidenceList.append(text('p', 'No evidence persisted yet.', 'status-line'));
     disclosure.append(evidenceList);
     return disclosure;
   }
@@ -360,12 +442,19 @@
     heading.className = 'section-heading';
     const title = document.createElement('div');
     title.append(text('p', incident.source, 'eyebrow'), text('h2', incident.question));
-    heading.append(title, badge(incident.status, incident.status !== 'completed'));
+    heading.append(title, badge(findingStatus(finding, incident.status), incident.status !== 'completed' && finding?.decision?.action !== 'suppress'));
     incidentDetail.append(heading);
 
     const meta = document.createElement('div');
     meta.className = 'detail-meta';
-    meta.append(text('span', `ID ${incident.id}`), text('span', targetName(incident.target)), text('span', `Created ${formatTime(incident.created_at)}`), text('span', `Updated ${formatTime(incident.updated_at)}`));
+    if (finding.confidence) meta.append(text('span', `${formatKey(finding.confidence)} confidence`, 'pill muted'));
+    if (finding.model) meta.append(text('span', finding.model, 'pill muted'));
+    if (incident.target) meta.append(text('span', targetName(incident.target)));
+    if (incident.created_at) meta.append(text('span', formatTime(incident.created_at)));
+    if (incident.created_at && incident.updated_at && incident.status !== 'running') {
+      const elapsed = new Date(incident.updated_at) - new Date(incident.created_at);
+      if (Number.isFinite(elapsed) && elapsed >= 0) meta.append(text('span', `${(elapsed / 1000).toFixed(1)}s elapsed`));
+    }
     incidentDetail.append(meta);
 
     if (incident.status === 'running') {
@@ -398,76 +487,102 @@
 
     const suppressed = finding?.decision?.action === 'suppress';
     const outcome = section(suppressed ? 'Policy outcome' : 'Conclusion');
-    outcome.append(text('div', finding?.answer || 'Finding not available while investigation is running.', 'output'));
+    const unavailable = incident.status === 'running' ? 'Investigation in progress…' : 'No finding recorded for this investigation.';
+    outcome.append(text('div', finding.answer || unavailable, 'output'));
     incidentDetail.append(outcome);
 
-    const recommendation = section('Recommended action');
-    recommendation.append(text('div', finding?.recommended_action || 'No recommended action recorded.', 'output recommendation-output'));
-    incidentDetail.append(recommendation);
-
-    const decision = section('Decision and execution details');
-    const grid = document.createElement('div');
-    grid.className = 'decision-grid';
-    grid.append(
-      fact('Confidence', finding?.confidence || 'Unknown / not asserted'),
-      fact('Decision action', finding?.decision?.action || 'Pending'),
-      fact('Decision provider', finding?.decision?.provider || 'Local NERV policy'),
-      fact('Decision reason', finding?.decision?.reason || 'Not recorded'),
-      fact('Decision request ID', finding?.decision?.request_id || 'Not provided'),
-      fact('Review required', finding?.decision?.review_required ? 'Yes' : 'No'),
-      fact('Execution mode', finding?.budget?.execution_mode || 'Legacy / not recorded'),
-      fact('Model provider', finding?.provider || 'Not recorded'),
-      fact('Model', finding?.model || 'Not recorded'),
-      fact('Executed tools', finding?.tools_used?.length ? finding.tools_used.join(', ') : 'None recorded'),
-      fact('Rounds', `${finding?.budget?.rounds_used ?? '—'} / ${finding?.budget?.max_rounds ?? '—'}`),
-      fact('Tool calls', `${finding?.budget?.tool_calls_used ?? '—'} / ${finding?.budget?.max_tool_calls ?? '—'}`),
-      fact('Tokens', `${finding?.budget?.total_tokens ?? '—'} / ${finding?.budget?.max_tokens ?? '—'}`),
-      fact('Model finish reason', finding?.budget?.model_finish_reason || 'Not reported'),
-      fact('Output truncations', finding?.budget?.output_truncations ?? 0),
-      fact('Validation failures', finding?.budget?.validation_failures ?? 0),
-      fact('Last validation error', finding?.budget?.last_validation_error || 'Not recorded'),
-      fact('Quality reviews', finding?.budget?.quality_reviews ?? 0),
-      fact('Quality review failures', finding?.budget?.quality_review_failures ?? 0),
-      fact('Quality rejections', finding?.budget?.quality_rejections ?? 0),
-      fact('Quality provider', finding?.budget?.quality_provider || 'Not configured'),
-      fact('Quality request ID', finding?.budget?.quality_request_id || 'Not provided'),
-      fact('Execution stop reason', finding?.budget?.stop_reason || 'Completed within budget')
-    );
-    decision.append(grid);
-    if (!suppressed) decision.append(fact('Uncertainty', finding?.uncertainty?.length ? finding.uncertainty.join(' • ') : 'No structured uncertainty recorded.'));
-    incidentDetail.append(decision);
-
-    incidentDetail.append(evidenceDisclosure(data.evidence || []));
-
-    const notifications = section('Notification state');
-    if (!data.notifications?.length) notifications.append(text('p', 'No notification attempts recorded.', 'status-line'));
-    for (const attempt of data.notifications || []) {
-      const node = document.createElement('div');
-      node.className = 'evidence-item';
-      node.append(text('strong', `${attempt.sink}: ${attempt.status}`), text('p', [attempt.external_id, attempt.error, formatTime(attempt.attempted_at)].filter(Boolean).join(' — ')));
-      notifications.append(node);
+    if (finding.recommended_action && !suppressed) {
+      const recommendation = section('Recommended action');
+      recommendation.append(text('div', finding.recommended_action, 'output recommendation-output'));
+      incidentDetail.append(recommendation);
     }
-    incidentDetail.append(notifications);
+    if (Array.isArray(finding.uncertainty) && finding.uncertainty.length && !suppressed) {
+      const limitations = section('Limitations');
+      const list = document.createElement('ul');
+      list.className = 'finding-limitations';
+      for (const item of finding.uncertainty) list.append(text('li', item));
+      limitations.append(list);
+      incidentDetail.append(limitations);
+    }
 
-    const remediationLink = section('Remediation');
-    remediationLink.append(text('p', 'Approval and GitHub PR controls live in the Remediation tab.', 'status-line'));
-    const open = text('button', 'Open remediation queue', 'secondary');
-    open.type = 'button';
-    open.addEventListener('click', () => activateTab('remediation'));
-    remediationLink.append(open);
-    incidentDetail.append(remediationLink);
+    const summary = executionSummary(data.finding);
+    if (summary && !suppressed) {
+      const execution = document.createElement('div');
+      execution.className = 'execution-summary';
+      execution.append(text('span', 'Execution'), text('span', summary));
+      incidentDetail.append(execution);
+    }
+    const stopReason = finding.budget?.stop_reason;
+    if (stopReason && stopReason !== 'no_evidence' && !suppressed) {
+      incidentDetail.append(text('p', `Stopped: ${formatKey(stopReason)}`, 'finding-stop'));
+    }
+    if (data.evidence?.length) incidentDetail.append(evidenceDisclosure(data.evidence));
+    incidentDetail.append(executionDetails(incident, data.finding));
+
+    if (data.notifications?.length) {
+      const notifications = disclosureSection('Notification state', `${data.notifications.length} attempt${data.notifications.length === 1 ? '' : 's'}`);
+      for (const attempt of data.notifications) {
+        const node = document.createElement('div');
+        node.className = 'evidence-item';
+        node.append(text('strong', `${attempt.sink}: ${attempt.status}`), text('p', [attempt.external_id, attempt.error, formatTime(attempt.attempted_at)].filter(Boolean).join(' — ')));
+        notifications.append(node);
+      }
+      incidentDetail.append(notifications);
+    }
+
+    if (incident.status !== 'running') loadIncidentRemediation(incident.id, heading);
+  }
+
+  function ensureIncidentSession(id) {
+    if (selectedIncidentID !== id) return false;
+    if (token()) return true;
+    lockOperator();
+    const status = $('#auth-status');
+    status.textContent = 'Session expired. Reconnect to NERV.';
+    status.className = 'status-line error';
+    return false;
+  }
+
+  async function loadIncidentRemediation(id, heading) {
+    try {
+      const data = await api(`/investigations/${encodeURIComponent(id)}/remediation-proposals`);
+      // The heading identifies this exact render, including reloads of the same incident.
+      if (!incidentDetail.contains(heading) || !ensureIncidentSession(id) || !data.items?.length) return;
+      const related = disclosureSection('Remediation', `${data.items.length} proposal${data.items.length === 1 ? '' : 's'}`);
+      for (const proposal of data.items) {
+        const row = document.createElement('div');
+        row.className = 'related-proposal';
+        row.append(text('span', proposal.summary || 'Remediation proposal'), badge(formatKey(proposal.status), proposal.status !== 'approved'));
+        const open = text('button', 'Open proposal', 'secondary');
+        open.type = 'button';
+        open.addEventListener('click', () => {
+          selectedProposalID = proposal.id;
+          $('#remediation-status').value = '';
+          activateTab('remediation');
+        });
+        row.append(open);
+        related.append(row);
+      }
+      incidentDetail.append(related);
+    } catch (_) {
+      if (incidentDetail.contains(heading)) ensureIncidentSession(id);
+      // An unavailable optional remediation service must not obscure the finding.
+      // The Remediation tab remains available for explicit inspection.
+    }
   }
 
   async function loadIncidentDetail(id, updateRoute = true) {
     selectedIncidentID = id;
     if (updateRoute && activeTab === 'incidents') history.replaceState(null, '', `#incidents/${encodeURIComponent(id)}`);
-    incidentDetail.replaceChildren(text('p', 'Loading investigation…', 'status-line'));
+    const loading = text('p', 'Loading investigation…', 'status-line');
+    incidentDetail.replaceChildren(loading);
     try {
       const data = await api(`/investigations/${encodeURIComponent(id)}`);
+      if (!incidentDetail.contains(loading) || !ensureIncidentSession(id)) return;
       renderIncidentDetail(data);
       for (const button of incidentList.querySelectorAll('.incident')) button.classList.toggle('active', button.dataset.incidentId === id);
     } catch (error) {
-      incidentDetail.replaceChildren(text('p', error.message, 'error'));
+      if (incidentDetail.contains(loading) && ensureIncidentSession(id)) incidentDetail.replaceChildren(text('p', error.message, 'error'));
     }
   }
 
@@ -727,7 +842,8 @@
     status.className = '';
     try {
       const finding = await api('/ask', {method: 'POST', body: JSON.stringify(body)});
-      status.textContent = `Completed: ${finding.id}`;
+      status.textContent = findingStatus(finding);
+      status.className = 'status-line';
       appendConversationMessage('assistant', finding.answer || 'Investigation completed without a textual answer.', finding.id);
       form.reset();
       selectedIncidentID = finding.id;
