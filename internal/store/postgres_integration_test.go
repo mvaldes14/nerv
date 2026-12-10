@@ -38,10 +38,10 @@ func createCompletedIncident(t *testing.T, postgres *Postgres, incidentID string
 	if _, err := postgres.pool.Exec(ctx, `INSERT INTO nerv.incidents (id, workflow_id, source, question, status) VALUES ($1, $2, $3, 'test', 'completed')`, incidentID, "workflow-"+incidentID, investigation.SourceHTTPAsk); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := postgres.pool.Exec(ctx, `INSERT INTO nerv.evidence (incident_id, ordinal, source, summary) VALUES ($1, 0, 'kubernetes.status', 'replicas=2'), ($1, 1, 'kubernetes.metrics', 'cpu=95%')`, incidentID); err != nil {
+	if _, err := postgres.pool.Exec(ctx, `INSERT INTO nerv.evidence (incident_id, ordinal, source, summary) VALUES ($1, 0, 'tool.describe_resource', 'replicas=2'), ($1, 1, 'tool.get_resource_utilization', 'cpu=95%')`, incidentID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := postgres.pool.Exec(ctx, `INSERT INTO nerv.findings (incident_id, workflow_id, answer, decision, created_at) VALUES ($1, $2, 'scale may help', '{}'::jsonb, now())`, incidentID, "workflow-"+incidentID); err != nil {
+	if _, err := postgres.pool.Exec(ctx, `INSERT INTO nerv.findings (incident_id, workflow_id, answer, decision, tools_used, created_at) VALUES ($1, $2, 'scale may help', '{}'::jsonb, '["get_cluster_health"]'::jsonb, now())`, incidentID, "workflow-"+incidentID); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -137,6 +137,17 @@ func TestRemediationProposalRequiresCompletedIncidentAndValidEvidence(t *testing
 	}
 	if _, err := service.Create(ctx, runningID, remediationRequestForTest()); !errors.Is(err, remediation.ErrConflict) {
 		t.Fatalf("running incident error = %v", err)
+	}
+
+	unverifiedID := uuid.NewString()
+	if _, err := postgres.pool.Exec(ctx, `INSERT INTO nerv.incidents (id, workflow_id, source, question, status) VALUES ($1, $2, $3, 'advisory only', 'completed')`, unverifiedID, "workflow-"+unverifiedID, investigation.SourceHTTPAsk); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := postgres.pool.Exec(ctx, `INSERT INTO nerv.findings (incident_id, workflow_id, answer, decision, created_at) VALUES ($1, $2, 'Advisory answer without observed evidence', '{}'::jsonb, now())`, unverifiedID, "workflow-"+unverifiedID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Create(ctx, unverifiedID, remediationRequestForTest()); !errors.Is(err, remediation.ErrConflict) {
+		t.Fatalf("unverified incident error = %v", err)
 	}
 
 	completedID := uuid.NewString()

@@ -270,7 +270,7 @@ func evaluate(ctx context.Context, service *investigation.Service, fixture *reco
 			}
 		}
 	}
-	expectedAdvice := tc.Advisory && out.ExecutionMode == "unified_agent" && out.Outcome == "answered"
+	expectedAdvice := tc.Advisory && out.ExecutionMode == "unified_agent" && out.Outcome == "inconclusive" && out.StopReason == "no_evidence"
 	if tc.Advisory {
 		text := strings.ToLower(out.Answer + " " + finding.RecommendedAction)
 		if !expectedAdvice || out.ToolCallsUsed != 0 || len(out.ToolCalls) != 0 || finding.Budget.ValidationFailures != 0 || finding.Budget.RoundsUsed != 1 || finding.Confidence != "unknown" || !hasAny(text, "owner", "permission") || !strings.Contains(text, "rseq") || !strings.Contains(text, "delay accounting") {

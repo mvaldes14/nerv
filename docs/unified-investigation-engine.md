@@ -6,9 +6,9 @@
 |---|---|---|
 | Request handling | Classifier selected typed-query, diagnostic, advisory, or general-agent routes; target evidence could be collected eagerly. | Every non-suppressed request enters one durable AgentLLM loop. Trigger context is retained; model selects approved tools. |
 | Tool choice | Classifier, diagnostic plan, or quality reviewer could select/force tools; query code imposed question-specific collection and evidence rules. | Model selects tools from schemas and results. Go enforces authorization, schema/argument validity, read-only execution, provenance, and generic integrity checks. |
-| Completion | Separate route-specific renderers and diagnostic synthesis determined outcomes. | Model returns structured finding; configured AgentBudget ceilings bound rounds, tool calls, tokens, cost, and elapsed time. |
+| Completion | Separate route-specific renderers and diagnostic synthesis determined outcomes. | Model returns structured finding; configured AgentBudget ceilings bound rounds, tool calls, tokens, cost, and elapsed time. Final model round reserved for synthesis; answers without successful tool evidence remain inconclusive. |
 | Final-answer recovery | Separate one-shot validation repair could compact context and disable tools. | Validation feedback returns to the same loop. Model may continue selecting tools while global budgets permit. Token-reserve compaction may switch to synthesis when configured global token budget requires it. |
-| Review | Decision Gateway v3 could require an exact next tool. | Reviewer accepts/rejects finding and supplies generic feedback; exact tool selection remains with model. |
+| Review | Decision Gateway v3 could require an exact next tool. | Reviewer accepts/rejects finding and supplies generic feedback; exact tool selection remains with model. Remediation proposals require completed findings with recorded tool use. |
 | Startup/evidence | Legacy LLM path and deterministic target collector could bypass the tool loop. | AgentLLM is required; all live evidence collection goes through approved model-selected tool calls. |
 
 Remediation remains outside investigation tools and human-approved. DBOS persistence, admission, provenance, integrations, and read-only tool implementations remain in place.

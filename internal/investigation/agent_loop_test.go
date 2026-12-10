@@ -73,8 +73,8 @@ func TestAgentLoopSeparatesNativeCollectionFromStructuredSynthesis(t *testing.T)
 			}
 			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"untrusted premature answer"}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		}
-		if len(request.Tools) == 0 || request.ToolChoice != "auto" || request.ResponseFormat != nil {
-			t.Fatalf("model lost tool choice before budget ceiling: %+v", request)
+		if len(request.Tools) != 0 || request.ToolChoice != "none" || request.ResponseFormat == nil {
+			t.Fatalf("final round must reserve turn for synthesis: %+v", request)
 		}
 		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"A workload was observed in Running phase; cluster health reports healthy.","confidence":"medium","uncertainty":["The observation is limited to collected results."],"recommended_action":"Review collected details.","evidence_used":[]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 	}
@@ -418,19 +418,32 @@ func TestAgentLoopSynthesizesAfterToolBudgetExhausted(t *testing.T) {
 	}
 }
 
-func TestAgentLoopKeepsToolsAvailableUntilConfiguredCallBudget(t *testing.T) {
+func TestAgentLoopReservesFinalRoundForSynthesis(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
 	budget := defaultTestBudget()
-	budget.MaxRounds = 1
-	modelStep := func(_ context.Context, _ int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
-		if len(request.Tools) != 1 || request.ToolChoice != "auto" {
-			t.Fatalf("configured tool capability unexpectedly disabled: %#v", request)
+	budget.MaxRounds = 2
+	calls := 0
+	modelStep := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
+		calls++
+		if round == 1 {
+			if len(request.Tools) != 1 || request.ToolChoice != "auto" {
+				t.Fatalf("collection turn unexpectedly disabled: %#v", request)
+			}
+			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "inspect", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		}
-		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"No live evidence was needed for this response.","confidence":"unknown","uncertainty":["Current cluster state was not observed."],"recommended_action":"Request a live check if current state is needed."}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		if len(request.Tools) != 0 || request.ToolChoice != "none" || request.ResponseFormat == nil {
+			t.Fatalf("final round must reserve turn for synthesis: %#v", request)
+		}
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"One workload is observed.","confidence":"medium","uncertainty":[],"recommended_action":"Review its status."}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 	}
-	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "Explain this supplied observation"}, Decision{Action: "investigate"}, Evidence{Summary: "operator supplied context"}, testAgentState(budget), modelStep, nil)
-	if err != nil || generation.Budget.Outcome != "answered" || generation.Budget.RoundsUsed != 1 || generation.Budget.ValidationFailures != 0 {
-		t.Fatalf("unexpected generation: %+v err=%v", generation, err)
+	toolCalls := 0
+	toolStep := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+		toolCalls++
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"items":[{"namespace":"apps","name":"api"}]}}`}), nil
+	}
+	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Summary: "inspect"}, testAgentState(budget), modelStep, toolStep)
+	if err != nil || generation.Budget.Outcome != "answered" || generation.Budget.RoundsUsed != 2 || calls != 2 || toolCalls != 1 {
+		t.Fatalf("final synthesis round not reserved: generation=%+v calls=%d tools=%d err=%v", generation, calls, toolCalls, err)
 	}
 }
 
@@ -498,7 +511,11 @@ func TestAgentLoopRetriesDecisionGatewayRejectedFinding(t *testing.T) {
 		case 3:
 			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The Pod is Running and Ready.","confidence":"medium","uncertainty":[],"recommended_action":"Monitor it.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		default:
-			if !strings.Contains(request.Messages[len(request.Messages)-1].Content, "does not directly answer") {
+			conversation := ""
+			for _, message := range request.Messages {
+				conversation += message.Content + "\n"
+			}
+			if !strings.Contains(conversation, "does not directly answer") {
 				t.Fatalf("quality feedback missing: %#v", request.Messages)
 			}
 			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The inspected Pod is Running and Ready.","confidence":"high","uncertainty":[],"recommended_action":"No immediate action; continue monitoring.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
@@ -707,7 +724,7 @@ func TestAgentLoopAcceptsToolFreeAdvisoryAnswer(t *testing.T) {
 		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"A user/owner mismatch can prevent writes or startup, but impact depends on effective UID/GID and volume permissions.","confidence":"unknown","uncertainty":["No live cluster state was requested or verified."],"recommended_action":"Compare effective process identity, security context, and mounted path ownership before changing permissions."}`}, Usage: TokenUsage{TotalTokens: 100}}, nil
 	}
 	got, err := service.runAgentLoopWithSteps(context.Background(), req, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: req.Question}, state, modelStep, nil)
-	if err != nil || got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 1 || got.Budget.ToolCallsUsed != 0 || len(got.ToolsUsed) != 0 || !strings.Contains(got.Answer, "UID/GID") {
+	if err != nil || got.Budget.Outcome != "inconclusive" || got.Budget.StopReason != "no_evidence" || got.Budget.RoundsUsed != 1 || got.Budget.ToolCallsUsed != 0 || len(got.ToolsUsed) != 0 || !strings.Contains(got.Answer, "UID/GID") {
 		t.Fatalf("tool-free advisory answer rejected: %+v err=%v", got, err)
 	}
 }
@@ -720,7 +737,7 @@ func TestAgentLoopAcceptsExplicitCapabilityGapWithoutQuestionRouting(t *testing.
 		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Available tools expose current Kubernetes state, not seven days of restart-counter history, so requested counts cannot be verified.","confidence":"unknown","uncertainty":["No historical metrics source is available in this investigation."],"recommended_action":"Use a historical metrics source that records restart counter changes over requested interval."}`}, Usage: TokenUsage{TotalTokens: 100}}, nil
 	}
 	got, err := service.runAgentLoopWithSteps(context.Background(), req, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: req.Question}, state, modelStep, nil)
-	if err != nil || got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 1 || got.Budget.ToolCallsUsed != 0 || !strings.Contains(got.Answer, "cannot be verified") {
+	if err != nil || got.Budget.Outcome != "inconclusive" || got.Budget.StopReason != "no_evidence" || got.Budget.RoundsUsed != 1 || got.Budget.ToolCallsUsed != 0 || !strings.Contains(got.Answer, "cannot be verified") {
 		t.Fatalf("capability gap required special routing: %+v err=%v", got, err)
 	}
 }

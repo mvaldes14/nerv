@@ -196,7 +196,9 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		remainingTokens := limits.MaxTokens - budget.TotalTokens
 		tools := definitions
 		toolChoice := any("auto")
-		toolsAvailable := !synthesisLocked && budget.ToolCallsUsed < limits.MaxToolCalls
+		// Keep final configured round for interpreting evidence. A tool call here
+		// would leave results with no model turn to synthesize them.
+		toolsAvailable := round < limits.MaxRounds && !synthesisLocked && budget.ToolCallsUsed < limits.MaxToolCalls
 		if !toolsAvailable {
 			tools = nil
 			toolChoice = "none"
@@ -379,7 +381,10 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			cost, accounting := calculateCost(limits, budget.InputTokens, budget.OutputTokens)
 			budget.CostUSD, budget.CostAccounting = cost, accounting
 			budget.Outcome = "answered"
-			if len(toolsUsed) == 0 && budget.ToolCallsUsed > 0 {
+			if len(toolsUsed) == 0 && budget.ToolCallsUsed == 0 {
+				budget.Outcome = "inconclusive"
+				budget.StopReason = "no_evidence"
+			} else if len(toolsUsed) == 0 && budget.ToolCallsUsed > 0 {
 				budget.Outcome = "execution_failed"
 				budget.StopReason = "no_usable_evidence"
 				for _, item := range evidence {

@@ -203,7 +203,7 @@ tasks:
           -H 'Content-Type: application/json' \
           --data-binary @- \
           "http://127.0.0.1:$PORT/ask" | tee /tmp/nerv-local-ask.json | jq -e \
-          '.decision.action == "investigate" and (.evidence | map(.source) | index("kubernetes.describe")) != null' >/dev/null
+          '.decision.action == "investigate" and (.evidence | map(.source | startswith("tool.")) | any)' >/dev/null
 
         ALERT=$(curl -fsS \
           -H 'Authorization: Bearer dev-token' \
