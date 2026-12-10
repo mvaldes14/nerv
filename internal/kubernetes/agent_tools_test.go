@@ -71,6 +71,15 @@ func TestAgentToolDefinitionsAreStrict(t *testing.T) {
 		if _, ok := tool.Function.Parameters["required"]; !ok {
 			t.Errorf("tool %s missing required fields", tool.Function.Name)
 		}
+		if strings.TrimSpace(tool.Function.Description) == "" {
+			t.Errorf("tool %s missing description", tool.Function.Name)
+		}
+		for name, field := range tool.Function.Parameters["properties"].(map[string]any) {
+			description, _ := field.(map[string]any)["description"].(string)
+			if strings.TrimSpace(description) == "" {
+				t.Errorf("tool %s parameter %s missing description", tool.Function.Name, name)
+			}
+		}
 	}
 }
 
