@@ -12,6 +12,7 @@
   let activeTab = 'ask';
   let filterOptionsLoaded = false;
   let prRefreshFailures = 0;
+  let dashboardLoad = null;
 
   const $ = (selector) => document.querySelector(selector);
   const incidentList = $('#incident-list');
@@ -58,7 +59,17 @@
     $('#new-conversation').hidden = true;
   }
 
+  function cancelDashboardLoad() {
+    const pending = dashboardLoad;
+    dashboardLoad = null;
+    if (pending) pending.controller.abort();
+    $('#refresh-dashboard').disabled = false;
+  }
+
   function resetOperatorState() {
+    cancelDashboardLoad();
+    $('#dashboard-content').replaceChildren();
+    $('#dashboard-status').textContent = '';
     activeTab = 'ask';
     offset = 0;
     hasMore = false;
@@ -93,7 +104,7 @@
       const responseText = await response.text();
       body = {error: responseText || `Unexpected response type: ${contentType || 'unknown'}`};
     }
-    if (response.status === 401) lockOperator();
+    if (response.status === 401 && !options.signal?.aborted && token() === bearer) lockOperator();
     if (!response.ok) throw new Error(body.error || `Request failed (${response.status})`);
     return body;
   }
@@ -293,9 +304,139 @@
     return disclosure;
   }
 
+  function dashboardNumber(value) {
+    return Number.isFinite(value) ? value.toLocaleString() : 'Not recorded';
+  }
+
+  function dashboardTable(headers, rows, empty) {
+    if (!rows.length) return text('p', empty, 'status-line');
+    const wrap = document.createElement('div');
+    wrap.className = 'dashboard-table-wrap';
+    const table = document.createElement('table');
+    table.className = 'dashboard-table';
+    const head = document.createElement('thead');
+    const header = document.createElement('tr');
+    for (const name of headers) {
+      const th = text('th', name);
+      th.scope = 'col';
+      header.append(th);
+    }
+    head.append(header);
+    const body = document.createElement('tbody');
+    for (const values of rows) {
+      const row = document.createElement('tr');
+      for (const value of values) row.append(text('td', value));
+      body.append(row);
+    }
+    table.append(head, body);
+    wrap.append(table);
+    return wrap;
+  }
+
+  function renderDashboard(snapshot) {
+    const usage = snapshot.usage;
+    const counts = usage.activity;
+    const root = $('#dashboard-content');
+    const cards = document.createElement('div');
+    cards.className = 'dashboard-grid';
+    const limit = usage.daily_token_limit;
+    const hasLimit = limit > 0;
+    const budget = document.createElement('div');
+    budget.className = 'dashboard-metric dashboard-budget';
+    budget.append(text('span', 'Daily token budget (UTC)'),
+      text('strong', hasLimit ? dashboardNumber(usage.remaining_tokens) + ' remaining' : 'Unlimited'),
+      text('small', dashboardNumber(usage.daily_tokens) + ' used' + (hasLimit ? ' / ' + dashboardNumber(limit) : '') + ' · resets ' + formatTime(usage.reset_at)));
+    if (hasLimit) {
+      const progress = document.createElement('progress');
+      progress.max = limit;
+      progress.value = Math.min(limit, usage.daily_tokens);
+      progress.setAttribute('aria-label', 'Daily tokens used');
+      progress.className = usage.remaining_tokens === 0 ? 'budget-exhausted' : '';
+      budget.append(progress);
+    }
+    budget.append(text('small', 'Same settled token accounting as admission; in-flight tokens are not yet counted.'));
+    cards.append(budget);
+    for (const [label, value, note] of [
+      ['Active investigations', dashboardNumber(usage.active) + ' / ' + dashboardNumber(usage.active_limit), 'Active admission leases'],
+      ['Questions asked', counts.asked, 'HTTP Ask and CLI · retained history'],
+      ['Other investigations', counts.other_investigations, 'Detector, alerts and other sources'],
+      ['Completed', counts.completed, 'All sources'],
+      ['Incident investigations completed', counts.incident_completed, 'Non-Ask completions; not confirmed resolved'],
+      ['Inconclusive / failed', counts.inconclusive + ' / ' + counts.failed, counts.other + ' other or pending'],
+      ['Mean incident elapsed', Number.isFinite(counts.mean_elapsed_seconds) ? counts.mean_elapsed_seconds.toFixed(1) + 's' : 'Not recorded', counts.elapsed_count + ' terminal investigation(s), created to updated; not per-tool latency'],
+    ]) {
+      const card = document.createElement('div');
+      card.className = 'dashboard-metric';
+      card.append(text('span', label), text('strong', value), text('small', note));
+      cards.append(card);
+    }
+    if (usage.daily_cost_limit > 0) {
+      const cost = document.createElement('div');
+      cost.className = 'dashboard-metric';
+      cost.append(text('span', 'Daily estimated cost'), text('strong', '$' + usage.daily_cost.toFixed(2) + ' / $' + usage.daily_cost_limit.toFixed(2)), text('small', 'Recorded NERV cost accounting; not a provider invoice'));
+      cards.append(cost);
+    }
+    const coverage = text('p', 'Activity covers all retained incident history. Model and tool rankings cover findings since ' + formatTime(usage.window_start) + ' (seven UTC calendar days including today).', 'dashboard-note');
+    const config = section('Effective configuration');
+    config.append(text('p', 'Read-only startup configuration. Change deployment YAML or environment variables and roll out NERV to update these values. Endpoint URLs and credentials are not exposed.', 'dashboard-note'));
+    const groups = new Map();
+    for (const setting of snapshot.settings || []) {
+      if (!groups.has(setting.group)) groups.set(setting.group, []);
+      const value = setting.value;
+      const display = setting.key.endsWith('_URL') || setting.key === 'OTEL_EXPORTER_OTLP_ENDPOINT'
+        ? (value ? 'Configured' : 'Not configured')
+        : Array.isArray(value) ? (value.join(', ') || 'None specified')
+        : value === null || value === '' ? 'Not configured' : String(value);
+      groups.get(setting.group).push([setting.key, display]);
+    }
+    for (const [name, rows] of groups) {
+      const disclosure = document.createElement('details');
+      disclosure.className = 'dashboard-config-group';
+      disclosure.append(text('summary', name), dashboardTable(['Configuration key', 'Effective value'], rows, 'No settings.'));
+      config.append(disclosure);
+    }
+    const providers = section('Models and providers');
+    providers.append(text('p', 'Grouped by final provider and model recorded on each finding; not individual model-call billing.', 'dashboard-note'),
+      dashboardTable(['Provider', 'Model', 'Findings', 'Input tokens', 'Output tokens', 'Total tokens'], (usage.models || []).map(m => [m.provider || 'Not recorded', m.model || 'Not recorded', dashboardNumber(m.findings), dashboardNumber(m.input_tokens), dashboardNumber(m.output_tokens), dashboardNumber(m.total_tokens)]), 'No model usage recorded.'));
+    const tools = section('Tool utilization');
+    tools.append(text('p', 'Top 100 ranked by investigations using or recording a result from each tool. Retained evidence can omit calls; approximate tokens are based on evidence UTF-8 bytes / 3, not actual model tokens. Individual tool durations are not recorded.', 'dashboard-note'),
+      dashboardTable(['Tool', 'Investigations', 'Retained results', 'Approx. evidence tokens', 'Avg. evidence tokens / result'], (usage.tools || []).map(t => [t.name, dashboardNumber(t.investigations), dashboardNumber(t.recorded_results), t.recorded_results ? dashboardNumber(t.estimated_evidence_tokens) : 'Not recorded', t.recorded_results ? dashboardNumber(Math.round(t.estimated_evidence_tokens / t.recorded_results)) : 'Not recorded']), 'No tool evidence recorded.'));
+    root.replaceChildren(coverage, cards, providers, tools, config);
+  }
+
+  async function loadDashboard() {
+    cancelDashboardLoad();
+    const bearer = token();
+    if (!bearer) { lockOperator(); return; }
+    const request = {controller: new AbortController()};
+    dashboardLoad = request;
+    const status = $('#dashboard-status');
+    const refresh = $('#refresh-dashboard');
+    const current = () => dashboardLoad === request && !request.controller.signal.aborted && token() === bearer;
+    refresh.disabled = true;
+    status.textContent = 'Loading operational statistics…';
+    status.className = 'status-line';
+    $('#dashboard-content').replaceChildren();
+    try {
+      const snapshot = await api('/api/stats', {signal: request.controller.signal});
+      if (!current()) return;
+      renderDashboard(snapshot);
+      status.textContent = 'Snapshot · ' + formatTime(snapshot.usage.observed_at);
+    } catch (error) {
+      if (!current()) return;
+      status.textContent = error.message;
+      status.className = 'status-line error';
+    } finally {
+      if (dashboardLoad === request) {
+        dashboardLoad = null;
+        refresh.disabled = false;
+      }
+    }
+  }
+
   function routeFromHash() {
     const parts = location.hash.slice(1).split('/');
-    const tab = ['ask', 'incidents', 'remediation'].includes(parts[0]) ? parts[0] : 'ask';
+    const tab = ['ask', 'incidents', 'remediation', 'dashboard'].includes(parts[0]) ? parts[0] : 'ask';
     let incidentID = '';
     if (tab === 'incidents' && parts[1]) {
       try { incidentID = decodeURIComponent(parts.slice(1).join('/')); } catch (_) { incidentID = ''; }
@@ -304,6 +445,7 @@
   }
 
   function activateTab(name, incidentID = '') {
+    if (name !== 'dashboard') cancelDashboardLoad();
     activeTab = name;
     for (const button of document.querySelectorAll('.tab')) {
       const selected = button.dataset.tab === name;
@@ -319,6 +461,7 @@
       if (incidentID) loadIncidentDetail(incidentID, false);
     }
     if (name === 'remediation') loadRemediationQueue();
+    if (name === 'dashboard') loadDashboard();
   }
 
   async function loadFilterOptions() {
@@ -876,6 +1019,7 @@
   });
   $('#previous').addEventListener('click', () => { offset = Math.max(0, offset - pageSize); loadIncidents(); });
   $('#next').addEventListener('click', () => { if (hasMore) { offset += pageSize; loadIncidents(); } });
+  $('#refresh-dashboard').addEventListener('click', loadDashboard);
   $('#refresh-remediation').addEventListener('click', loadRemediationQueue);
   $('#remediation-status').addEventListener('change', () => { selectedProposalID = ''; loadRemediationQueue(); });
 

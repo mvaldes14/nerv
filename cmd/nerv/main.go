@@ -289,7 +289,7 @@ func runServe(ctx context.Context, args []string, cfg config.Config, svc *invest
 		}
 	}
 
-	handler := api.NewHandler(api.Dependencies{Service: svc, Remediation: remediationSvc, AuthToken: cfg.AuthToken, AskTimeout: cfg.AgentTimeout + 15*time.Second, Logger: logger})
+	handler := api.NewHandler(api.Dependencies{Service: svc, Remediation: remediationSvc, Dashboard: svc.DashboardUsage, DashboardSettings: cfg.OperationalSettings(), AuthToken: cfg.AuthToken, AskTimeout: cfg.AgentTimeout + 15*time.Second, Logger: logger})
 	srv := &http.Server{Addr: *addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	errCh := make(chan error, 1)
 	go func() {

@@ -59,14 +59,7 @@ func (p *Postgres) AdmitInvestigation(ctx context.Context, workflowID, source st
 	}
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	var snapshot investigation.AdmissionSnapshot
-	if err := tx.QueryRow(ctx, `
-SELECT
-    count(*) FILTER (WHERE released_at IS NULL AND expires_at > $1),
-    COALESCE((SELECT sum(CASE WHEN budget->>'total_tokens' ~ '^[0-9]+$' THEN (budget->>'total_tokens')::bigint ELSE 0 END)
-              FROM nerv.findings WHERE created_at >= $2), 0),
-    COALESCE((SELECT sum(CASE WHEN budget->>'cost_usd' ~ '^[0-9]+([.][0-9]+)?$' THEN (budget->>'cost_usd')::double precision ELSE 0 END)
-              FROM nerv.findings WHERE created_at >= $2), 0)
-FROM nerv.investigation_admission_leases`, now, dayStart).Scan(&snapshot.Active, &snapshot.DailyTokens, &snapshot.DailyCost); err != nil {
+	if err := tx.QueryRow(ctx, admissionUsageSQL, now, dayStart).Scan(&snapshot.Active, &snapshot.DailyTokens, &snapshot.DailyCost); err != nil {
 		return investigation.AdmissionSnapshot{}, fmt.Errorf("read investigation admission usage: %w", err)
 	}
 

@@ -34,6 +34,7 @@
         <button type="button" class="tab active" data-tab="ask" role="tab" aria-selected="true">Ask</button>
         <button type="button" class="tab" data-tab="incidents" role="tab" aria-selected="false">Incidents</button>
         <button type="button" class="tab" data-tab="remediation" role="tab" aria-selected="false">Remediation</button>
+        <button type="button" class="tab" data-tab="dashboard" role="tab" aria-selected="false">Dashboard</button>
       </nav>
 
       <section id="tab-ask" class="tab-panel card" role="tabpanel">
@@ -73,6 +74,13 @@
             <div class="empty-state"><p class="eyebrow">Investigation detail</p><h2>Select an incident</h2><p>Evidence, findings, policy decisions, and notification state appear here.</p></div>
           </article>
         </div>
+      </section>
+
+      <section id="tab-dashboard" class="tab-panel card" role="tabpanel" hidden>
+        <div class="section-heading"><div><p class="eyebrow">Read-only overview</p><h1>Operations dashboard</h1></div><button id="refresh-dashboard" type="button" class="secondary">Refresh</button></div>
+        <p class="dashboard-note">A snapshot of recorded operational data and effective configuration. Configuration remains managed through deployment YAML; this view makes no changes.</p>
+        <div id="dashboard-status" class="status-line" role="status"></div>
+        <div id="dashboard-content"></div>
       </section>
 
       <section id="tab-remediation" class="tab-panel" role="tabpanel" hidden>
