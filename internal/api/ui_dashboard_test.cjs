@@ -19,6 +19,7 @@ function harness() {
   const storage = new Map();
   const document = {
     createElement: tag => new Element(tag),
+    querySelectorAll: () => [],
     querySelector: selector => {
       if (!nodes.has(selector)) nodes.set(selector, new Element(selector));
       return nodes.get(selector);
@@ -29,14 +30,15 @@ function harness() {
     setItem: (key, value) => storage.set(key, value),
     removeItem: key => storage.delete(key)
   };
-  const context = vm.createContext({document, sessionStorage, TextEncoder, AbortController});
+  const context = vm.createContext({document, sessionStorage, TextEncoder, AbortController, Headers, history: {replaceState() {}}});
   const source = fs.readFileSync(path.join(__dirname, 'ui/app.js'), 'utf8');
   const setup = source.slice(0, source.indexOf("  $('#auth-form').addEventListener"));
   vm.runInContext(setup + `
     globalThis.dashboardTest = {renderDashboard, loadDashboard,
-      resetOperatorState, saveToken, setApi: fn => { api = fn; }};
+      resetOperatorState, saveToken, token, activateTab, lockOperator,
+      setAskLoader: fn => { loadAskHistory = fn; }, setApi: fn => { api = fn; }};
   })();`, context);
-  return {...context.dashboardTest, document};
+  return {...context.dashboardTest, document, setFetch: fn => {context.fetch = fn;}};
 }
 
 const snapshot = {
@@ -108,4 +110,53 @@ test('disconnect and newer refresh invalidate outstanding responses', async () =
   await old;
   assert.match(h.document.querySelector('#dashboard-content').textContent,/25 remaining/);
   assert.doesNotMatch(h.document.querySelector('#dashboard-content').textContent,/150 remaining/);
+});
+
+test('leaving dashboard aborts its request, resets refresh, and ignores stale completion', async () => {
+  const h = harness();
+  h.saveToken('test-token');
+  h.setAskLoader(() => {});
+  let finish, signal;
+  h.setApi((url, options) => new Promise(resolve => {finish = resolve; signal = options.signal;}));
+  const pending = h.loadDashboard();
+  const refresh = h.document.querySelector('#refresh-dashboard');
+  assert.equal(refresh.disabled, true);
+  h.activateTab('ask');
+  assert.equal(signal.aborted, true);
+  assert.equal(refresh.disabled, false);
+
+  let finishNew;
+  h.setApi(() => new Promise(resolve => {finishNew = resolve;}));
+  const newer = h.loadDashboard();
+  finish(snapshot);
+  await pending;
+  assert.equal(refresh.disabled, true);
+  assert.equal(h.document.querySelector('#dashboard-content').children.length, 0);
+  finishNew({...snapshot,usage:{...snapshot.usage,remaining_tokens:20}});
+  await newer;
+  assert.equal(refresh.disabled, false);
+  assert.match(h.document.querySelector('#dashboard-content').textContent,/20 remaining/);
+});
+
+test('an aborted 401 response cannot disconnect a newer authenticated session', async () => {
+  const h = harness();
+  h.saveToken('old-token');
+  let complete;
+  h.setFetch(() => new Promise(resolve => {complete = resolve;}));
+  const pending = h.loadDashboard();
+  h.lockOperator();
+  h.saveToken('new-token');
+  complete({status:401,ok:false,headers:new Headers({'content-type':'application/json'}),json:async()=>({error:'unauthorized'})});
+  await pending;
+  assert.equal(h.token(), 'new-token');
+  assert.equal(h.document.querySelector('#dashboard-content').children.length, 0);
+});
+
+test('a current unauthorized response still disconnects the operator', async () => {
+  const h = harness();
+  h.saveToken('expired-token');
+  h.setFetch(async () => ({status:401,ok:false,headers:new Headers({'content-type':'application/json'}),json:async()=>({error:'unauthorized'})}));
+  await h.loadDashboard();
+  assert.equal(h.token(), '');
+  assert.equal(h.document.querySelector('#operator-shell').hidden, true);
 });

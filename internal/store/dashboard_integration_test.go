@@ -18,7 +18,8 @@ func TestDashboardUsageMatchesAdmissionAndAggregatesHistory(t *testing.T) {
 	}
 	_, err := p.pool.Exec(ctx, `
 UPDATE nerv.findings SET budget = '{"total_tokens":120,"input_tokens":100,"output_tokens":20}'::jsonb,
-    provider = 'gateway', model = 'model-a', created_at = $1 WHERE incident_id = 'stats-today'`, day)
+    provider = 'gateway', model = 'model-a', created_at = $1,
+    tools_used = '["get_cluster_health",null,42,"",{},"get_cluster_health"]'::jsonb WHERE incident_id = 'stats-today'`, day)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +64,7 @@ VALUES ('stats-lease', 'http.ask', $1)`, now.Add(time.Hour))
 	for _, tool := range usage.Tools {
 		tools[tool.Name] = tool
 	}
-	if tools["describe_resource"].RecordedResults != 2 || tools["describe_resource"].Investigations != 2 ||
+	if len(tools) != 3 || tools["describe_resource"].RecordedResults != 2 || tools["describe_resource"].Investigations != 2 ||
 		tools["get_cluster_health"].Investigations != 2 || tools["get_cluster_health"].RecordedResults != 0 {
 		t.Fatalf("unexpected tool usage: %+v", usage.Tools)
 	}

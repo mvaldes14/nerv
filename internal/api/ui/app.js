@@ -59,12 +59,17 @@
     $('#new-conversation').hidden = true;
   }
 
-  function resetOperatorState() {
-    if (dashboardLoad) dashboardLoad.abort();
+  function cancelDashboardLoad() {
+    const pending = dashboardLoad;
     dashboardLoad = null;
+    if (pending) pending.controller.abort();
+    $('#refresh-dashboard').disabled = false;
+  }
+
+  function resetOperatorState() {
+    cancelDashboardLoad();
     $('#dashboard-content').replaceChildren();
     $('#dashboard-status').textContent = '';
-    $('#refresh-dashboard').disabled = false;
     activeTab = 'ask';
     offset = 0;
     hasMore = false;
@@ -99,7 +104,7 @@
       const responseText = await response.text();
       body = {error: responseText || `Unexpected response type: ${contentType || 'unknown'}`};
     }
-    if (response.status === 401) lockOperator();
+    if (response.status === 401 && !options.signal?.aborted && token() === bearer) lockOperator();
     if (!response.ok) throw new Error(body.error || `Request failed (${response.status})`);
     return body;
   }
@@ -400,20 +405,20 @@
   }
 
   async function loadDashboard() {
-    if (dashboardLoad) dashboardLoad.abort();
-    const controller = new AbortController();
-    dashboardLoad = controller;
-    const status = $('#dashboard-status');
-    const refresh = $('#refresh-dashboard');
+    cancelDashboardLoad();
     const bearer = token();
     if (!bearer) { lockOperator(); return; }
-    const current = () => dashboardLoad === controller && !controller.signal.aborted && token() === bearer;
+    const request = {controller: new AbortController()};
+    dashboardLoad = request;
+    const status = $('#dashboard-status');
+    const refresh = $('#refresh-dashboard');
+    const current = () => dashboardLoad === request && !request.controller.signal.aborted && token() === bearer;
     refresh.disabled = true;
     status.textContent = 'Loading operational statistics…';
     status.className = 'status-line';
     $('#dashboard-content').replaceChildren();
     try {
-      const snapshot = await api('/api/stats', {signal: controller.signal});
+      const snapshot = await api('/api/stats', {signal: request.controller.signal});
       if (!current()) return;
       renderDashboard(snapshot);
       status.textContent = 'Snapshot · ' + formatTime(snapshot.usage.observed_at);
@@ -422,7 +427,7 @@
       status.textContent = error.message;
       status.className = 'status-line error';
     } finally {
-      if (dashboardLoad === controller) {
+      if (dashboardLoad === request) {
         dashboardLoad = null;
         refresh.disabled = false;
       }
@@ -440,11 +445,7 @@
   }
 
   function activateTab(name, incidentID = '') {
-    if (name !== 'dashboard' && dashboardLoad) {
-      dashboardLoad.abort();
-      dashboardLoad = null;
-      $('#refresh-dashboard').disabled = false;
-    }
+    if (name !== 'dashboard') cancelDashboardLoad();
     activeTab = name;
     for (const button of document.querySelectorAll('.tab')) {
       const selected = button.dataset.tab === name;
