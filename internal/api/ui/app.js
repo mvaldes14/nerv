@@ -12,6 +12,8 @@
   let activeTab = 'ask';
   let filterOptionsLoaded = false;
   let prRefreshFailures = 0;
+  let dashboardLoad = null;
+  const dashboardLimit = 50;
 
   const $ = (selector) => document.querySelector(selector);
   const incidentList = $('#incident-list');
@@ -59,6 +61,11 @@
   }
 
   function resetOperatorState() {
+    if (dashboardLoad) dashboardLoad.abort();
+    dashboardLoad = null;
+    $('#dashboard-content').replaceChildren();
+    $('#dashboard-status').textContent = '';
+    $('#refresh-dashboard').disabled = false;
     activeTab = 'ask';
     offset = 0;
     hasMore = false;
@@ -293,9 +300,193 @@
     return disclosure;
   }
 
+  function dashboardNumber(value) {
+    return Number.isFinite(value) ? value.toLocaleString() : 'Not recorded';
+  }
+
+  function summarizeDashboard(items, details, now = new Date()) {
+    const counts = {asked: 0, completed: 0, autonomous: 0, inconclusive: 0, failed: 0, other: 0, incidentCompleted: 0};
+    for (const item of items) {
+      if (item.source === 'http.ask') counts.asked++;
+      else {
+        counts.autonomous++;
+        if (item.status === 'completed') counts.incidentCompleted++;
+      }
+      if (['completed', 'inconclusive', 'failed'].includes(item.status)) counts[item.status]++;
+      else counts.other++;
+    }
+    const utcDay = now.toISOString().slice(0, 10);
+    const models = new Map();
+    const tools = new Map();
+    let tokensToday = 0, findingsToday = 0, tokensRecordedToday = 0;
+    let elapsedTotal = 0, elapsedCount = 0;
+    let latest = null;
+    for (const detail of details) {
+      const finding = detail.finding;
+      const incident = detail.incident || {};
+      const elapsed = Date.parse(incident.updated_at) - Date.parse(incident.created_at);
+      if (['completed', 'inconclusive', 'failed'].includes(incident.status) && Number.isFinite(elapsed) && elapsed >= 0) {
+        elapsedTotal += elapsed;
+        elapsedCount++;
+      }
+      const seen = new Set();
+      for (const evidence of detail.evidence || []) {
+        if (typeof evidence.source !== 'string' || !evidence.source.startsWith('tool.')) continue;
+        const name = evidence.source.slice(5);
+        if (!name) continue;
+        if (!tools.has(name)) tools.set(name, {name, results: 0, investigations: 0, evidenceTokens: 0});
+        const tool = tools.get(name);
+        tool.results++;
+        if (!seen.has(name)) { tool.investigations++; seen.add(name); }
+        // An approximate size of retained UTF-8 evidence, not model token attribution.
+        tool.evidenceTokens += Math.ceil(new TextEncoder().encode(evidence.summary || '').length / 3);
+      }
+      if (!finding) continue;
+      const budget = finding.budget || {};
+      const total = Number.isFinite(budget.total_tokens) && budget.total_tokens >= 0 ? budget.total_tokens : null;
+      const day = new Date(finding.created_at);
+      if (Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === utcDay) {
+        findingsToday++;
+        if (total !== null) { tokensToday += total; tokensRecordedToday++; }
+      }
+      if (!latest || Date.parse(finding.created_at) > Date.parse(latest.created_at)) latest = finding;
+      const provider = finding.provider || 'Not recorded';
+      const model = finding.model || 'Not recorded';
+      const key = JSON.stringify([provider, model]);
+      if (!models.has(key)) models.set(key, {provider, model, findings: 0, tokens: 0, tokenSamples: 0});
+      const group = models.get(key);
+      group.findings++;
+      if (total !== null) { group.tokens += total; group.tokenSamples++; }
+      for (const name of finding.tools_used || []) {
+        if (!tools.has(name)) tools.set(name, {name, results: 0, investigations: 0, evidenceTokens: 0});
+        if (!seen.has(name)) { tools.get(name).investigations++; seen.add(name); }
+      }
+    }
+    return {counts, tokensToday, findingsToday, tokensRecordedToday, elapsedTotal, elapsedCount, latest,
+      models: [...models.values()].sort((a, b) => b.tokens - a.tokens || a.model.localeCompare(b.model)),
+      tools: [...tools.values()].sort((a, b) => b.investigations - a.investigations || b.results - a.results || a.name.localeCompare(b.name))};
+  }
+
+  function dashboardTable(headers, rows, empty) {
+    if (!rows.length) return text('p', empty, 'status-line');
+    const wrap = document.createElement('div');
+    wrap.className = 'dashboard-table-wrap';
+    const table = document.createElement('table');
+    table.className = 'dashboard-table';
+    const head = document.createElement('thead');
+    const header = document.createElement('tr');
+    for (const name of headers) {
+      const th = text('th', name);
+      th.scope = 'col';
+      header.append(th);
+    }
+    head.append(header);
+    const body = document.createElement('tbody');
+    for (const values of rows) {
+      const row = document.createElement('tr');
+      for (const value of values) row.append(text('td', value));
+      body.append(row);
+    }
+    table.append(head, body);
+    wrap.append(table);
+    return wrap;
+  }
+
+  function renderDashboard(items, details, hasMore, failed) {
+    const summary = summarizeDashboard(items, details);
+    const {counts} = summary;
+    const root = $('#dashboard-content');
+    const cards = document.createElement('div');
+    cards.className = 'dashboard-grid';
+    for (const [label, value, note] of [
+      ['Questions asked', counts.asked, 'HTTP Ask'],
+      ['Other investigations', counts.autonomous, 'Detector, alerts and other sources'],
+      ['Completed', counts.completed, 'All sources'],
+      ['Incident investigations completed', counts.incidentCompleted, 'Non-Ask completions; not confirmed resolved'],
+      ['Inconclusive / failed', counts.inconclusive + ' / ' + counts.failed, counts.other + ' other or pending'],
+      ['Sampled tokens today (UTC)', summary.findingsToday && !summary.tokensRecordedToday ? 'Not recorded' : dashboardNumber(summary.tokensToday), summary.tokensRecordedToday + ' of ' + summary.findingsToday + ' sampled findings report tokens'],
+      ['Mean incident elapsed', summary.elapsedCount ? (summary.elapsedTotal / summary.elapsedCount / 1000).toFixed(1) + 's' : 'Not recorded', summary.elapsedCount + ' terminal investigation(s), created to updated; not per-tool latency'],
+    ]) {
+      const card = document.createElement('div');
+      card.className = 'dashboard-metric';
+      card.append(text('span', label), text('strong', value), text('small', note));
+      cards.append(card);
+    }
+    const coverage = text('p', 'Showing the latest ' + items.length + ' investigations' + (hasMore ? ' (older history excluded)' : '') + '. ' + details.length + ' detail records loaded' + (failed ? '; ' + failed + ' failed to load' : '') + '. All totals reflect this snapshot, not a full accounting ledger.', 'dashboard-note');
+    const config = section('Budgets and configuration');
+    config.append(text('p', 'Last recorded investigation limits, not live configuration. The daily admission cap and remaining tokens are not exposed by the existing API. The daily accounting window resets at 00:00 UTC.', 'dashboard-note'));
+    const last = summary.latest;
+    const budget = last?.budget || {};
+    config.append(dashboardTable(['Setting', 'Last recorded value', 'Deployment key'], [
+      ['Provider', last?.provider || 'Not recorded', 'NERV_LLM_PROVIDER'],
+      ['Model', last?.model || 'Not recorded', 'NERV_LLM_MODEL'],
+      ['Max tokens / investigation', budget.max_tokens > 0 ? dashboardNumber(budget.max_tokens) : 'Not recorded', 'NERV_AGENT_MAX_TOKENS'],
+      ['Max rounds', budget.max_rounds > 0 ? dashboardNumber(budget.max_rounds) : 'Not recorded', 'NERV_AGENT_MAX_ROUNDS'],
+      ['Max tool calls', budget.max_tool_calls > 0 ? dashboardNumber(budget.max_tool_calls) : 'Not recorded', 'NERV_AGENT_MAX_TOOL_CALLS'],
+      ['Investigation timeout', budget.timeout_millis > 0 ? (budget.timeout_millis / 1000) + 's' : 'Not recorded', 'NERV_AGENT_TIMEOUT'],
+      ['Daily token limit / remaining', 'Not exposed', 'NERV_ADMISSION_DAILY_MAX_TOKENS'],
+    ], 'No recorded settings.'));
+    if (last) config.append(text('p', 'Last finding: ' + formatTime(last.created_at) + '. Values can differ from the current YAML or effective settings; the recorded model may be a fallback.', 'dashboard-note'));
+    const providers = section('Models and providers');
+    providers.append(text('p', 'Grouped by final provider and model recorded on each finding; not individual model-call billing.', 'dashboard-note'),
+      dashboardTable(['Provider', 'Model', 'Findings', 'Recorded tokens'], summary.models.map(m => [m.provider, m.model, dashboardNumber(m.findings), m.tokenSamples ? dashboardNumber(m.tokens) + (m.tokenSamples < m.findings ? ' (partial)' : '') : 'Not recorded']), 'No model usage recorded.'));
+    const tools = section('Tool utilization');
+    tools.append(text('p', 'Ranked by investigations using or recording a result from each tool. Retained evidence can omit calls; approximate tokens are based on evidence UTF-8 bytes / 3, not actual model tokens. Individual tool durations are not recorded.', 'dashboard-note'),
+      dashboardTable(['Tool', 'Investigations', 'Retained results', 'Approx. evidence tokens'], summary.tools.map(t => [t.name, dashboardNumber(t.investigations), dashboardNumber(t.results), t.results ? dashboardNumber(t.evidenceTokens) : 'Not recorded']), 'No tool evidence recorded.'));
+    root.replaceChildren(coverage, cards, config, providers, tools);
+  }
+
+  async function loadDashboard() {
+    if (dashboardLoad) dashboardLoad.abort();
+    const controller = new AbortController();
+    dashboardLoad = controller;
+    const status = $('#dashboard-status');
+    const refresh = $('#refresh-dashboard');
+    const bearer = token();
+    if (!bearer) { lockOperator(); return; }
+    const current = () => dashboardLoad === controller && !controller.signal.aborted && token() === bearer;
+    refresh.disabled = true;
+    status.textContent = 'Loading recent investigation history…';
+    status.className = 'status-line';
+    $('#dashboard-content').replaceChildren();
+    try {
+      const page = await api('/investigations?limit=' + dashboardLimit + '&offset=0', {signal: controller.signal});
+      if (!current()) return;
+      const items = (page.items || []).slice(0, dashboardLimit);
+      const details = [];
+      let next = 0, failed = 0;
+      // Bound both the number of reads and simultaneous requests.
+      async function worker() {
+        while (current() && next < items.length) {
+          const item = items[next++];
+          try {
+            const detail = await api('/investigations/' + encodeURIComponent(item.id), {signal: controller.signal});
+            if (current()) details.push(detail);
+          } catch (_) {
+            if (current()) failed++;
+          }
+          if (current()) status.textContent = 'Loading investigation details: ' + (details.length + failed) + ' / ' + items.length;
+        }
+      }
+      await Promise.all(Array.from({length: Math.min(4, items.length)}, worker));
+      if (!current()) return;
+      renderDashboard(items, details, page.has_more, failed);
+      status.textContent = (failed ? 'Partial snapshot · ' : 'Snapshot · ') + formatTime(new Date().toISOString());
+    } catch (error) {
+      if (!current()) return;
+      status.textContent = error.message;
+      status.className = 'status-line error';
+    } finally {
+      if (dashboardLoad === controller) {
+        dashboardLoad = null;
+        refresh.disabled = false;
+      }
+    }
+  }
+
   function routeFromHash() {
     const parts = location.hash.slice(1).split('/');
-    const tab = ['ask', 'incidents', 'remediation'].includes(parts[0]) ? parts[0] : 'ask';
+    const tab = ['ask', 'incidents', 'remediation', 'dashboard'].includes(parts[0]) ? parts[0] : 'ask';
     let incidentID = '';
     if (tab === 'incidents' && parts[1]) {
       try { incidentID = decodeURIComponent(parts.slice(1).join('/')); } catch (_) { incidentID = ''; }
@@ -304,6 +495,11 @@
   }
 
   function activateTab(name, incidentID = '') {
+    if (name !== 'dashboard' && dashboardLoad) {
+      dashboardLoad.abort();
+      dashboardLoad = null;
+      $('#refresh-dashboard').disabled = false;
+    }
     activeTab = name;
     for (const button of document.querySelectorAll('.tab')) {
       const selected = button.dataset.tab === name;
@@ -319,6 +515,7 @@
       if (incidentID) loadIncidentDetail(incidentID, false);
     }
     if (name === 'remediation') loadRemediationQueue();
+    if (name === 'dashboard') loadDashboard();
   }
 
   async function loadFilterOptions() {
@@ -876,6 +1073,7 @@
   });
   $('#previous').addEventListener('click', () => { offset = Math.max(0, offset - pageSize); loadIncidents(); });
   $('#next').addEventListener('click', () => { if (hasMore) { offset += pageSize; loadIncidents(); } });
+  $('#refresh-dashboard').addEventListener('click', loadDashboard);
   $('#refresh-remediation').addEventListener('click', loadRemediationQueue);
   $('#remediation-status').addEventListener('change', () => { selectedProposalID = ''; loadRemediationQueue(); });
 
