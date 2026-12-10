@@ -221,7 +221,7 @@ This operator action is bearer-protected and available through the incident deta
 
 ## Human-approved remediation proposals
 
-All remediation routes use existing bearer authentication. Proposals are linked to completed incidents with findings and copy selected evidence into immutable snapshots. Configured GitOps targets accept `set_workload_replicas/v1`; Kubernetes-native targets also accept `restart_workload/v1`.
+All remediation routes use existing bearer authentication. Proposals are linked only to completed incidents whose findings record successful tool use; selected evidence is copied into immutable snapshots. Configured GitOps targets accept `set_workload_replicas/v1`; Kubernetes-native targets also accept `restart_workload/v1`.
 
 ### `POST /investigations/{id}/remediation-proposals`
 
@@ -301,7 +301,7 @@ Common status codes:
 | `400` | Invalid JSON, validation failure, missing question, or empty alert list |
 | `401` | Missing or invalid bearer token |
 | `404` | Investigation or remediation proposal ID not found |
-| `409` | Incident not completed with finding, proposal state conflict, concurrent submission, or repository drift |
+| `409` | Incident not completed with verified finding, proposal state conflict, concurrent submission, or repository drift |
 | `429` | Durable rate, concurrency, daily token, or daily spend limit rejected new work; response includes `Retry-After` |
 | `500` | Investigation failed while `/ask` was waiting |
 | `503` | Alert could not be durably accepted, or readiness failed |

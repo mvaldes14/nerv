@@ -19,7 +19,7 @@ NERV reads configuration from YAML plus environment variables. Set `NERV_CONFIG_
 | `NERV_DECISION_NAME` | `alert-disposition` | Decision contract name |
 | `NERV_DECISION_VERSION` | `v1` | Alert-disposition decision contract version |
 | `NERV_QUALITY_DECISION_NAME` | empty | Optional investigation quality contract; set to `investigation-quality` to enable Decision Gateway review of each locally valid candidate |
-| `NERV_QUALITY_DECISION_VERSION` | `v1` | Investigation quality contract version; v3 lets quality review select exact next tool for evidence-related retries |
+| `NERV_QUALITY_DECISION_VERSION` | `v1` | Investigation quality contract version; v2/v3 include available-tool context for review |
 | `NERV_GOTIFY_URL` | empty | Gotify base URL; empty disables delivery |
 | `NERV_GOTIFY_TOKEN` | empty | Gotify application token |
 | `NERV_UI_URL` | empty | Public operator-console URL added as a Markdown link and Gotify notification click target |
@@ -38,6 +38,7 @@ NERV reads configuration from YAML plus environment variables. Set `NERV_CONFIG_
 | `NERV_AGENT_MAX_TOOL_CALLS` | `6` | Maximum requested tool calls; rejected calls consume budget |
 | `NERV_AGENT_TIMEOUT` | `75s` | Total agent-loop wall-clock budget |
 | `NERV_AGENT_MAX_TOKENS` | `12000` | Aggregate known input and output token budget across rounds/fallback |
+| `NERV_AGENT_FINAL_ANSWER_RESERVE_TOKENS` | `2048` | Global token reserve for final finding; `0` disables reserve |
 | `NERV_AGENT_TOOL_CONCURRENCY` | `2` | Maximum concurrent durable tool steps |
 | `NERV_AGENT_MODEL_TIMEOUT` | `30s` | Per model-attempt timeout |
 | `NERV_AGENT_TOOL_TIMEOUT` | `30s` | Per tool-execution timeout |
@@ -80,6 +81,7 @@ agent:
   max_rounds: 4
   max_tool_calls: 6
   max_tokens: 12000
+  final_answer_reserve_tokens: 2048
   timeout: 75s
 notification:
   debounce: 2m

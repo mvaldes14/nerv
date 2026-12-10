@@ -51,6 +51,7 @@ type configFile struct {
 		MaxRounds             int     `yaml:"max_rounds"`
 		MaxToolCalls          int     `yaml:"max_tool_calls"`
 		MaxTokens             int     `yaml:"max_tokens"`
+		FinalAnswerReserve    int     `yaml:"final_answer_reserve_tokens"`
 		Timeout               string  `yaml:"timeout"`
 		ToolConcurrency       int     `yaml:"tool_concurrency"`
 		ModelTimeout          string  `yaml:"model_timeout"`
@@ -102,6 +103,7 @@ func loadYAMLDefaults() (map[string]MCPServer, func(), error) {
 		"NERV_AGENT_MAX_ROUNDS":                          fmt.Sprint(file.Agent.MaxRounds),
 		"NERV_AGENT_MAX_TOOL_CALLS":                      fmt.Sprint(file.Agent.MaxToolCalls),
 		"NERV_AGENT_MAX_TOKENS":                          fmt.Sprint(file.Agent.MaxTokens),
+		"NERV_AGENT_FINAL_ANSWER_RESERVE_TOKENS":         fmt.Sprint(file.Agent.FinalAnswerReserve),
 		"NERV_AGENT_TIMEOUT":                             file.Agent.Timeout,
 		"NERV_AGENT_TOOL_CONCURRENCY":                    fmt.Sprint(file.Agent.ToolConcurrency),
 		"NERV_AGENT_MODEL_TIMEOUT":                       file.Agent.ModelTimeout,

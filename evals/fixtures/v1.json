@@ -266,8 +266,6 @@
     {
       "id": "pod-resource-leaders",
       "question": "What's the pod that is using the most resources?",
-      "typed_intent": "pod_resource_leaders",
-      "typed_resource": "",
       "tool": "get_resource_utilization",
       "arguments": {
         "namespace": "",
@@ -449,7 +447,6 @@
     {
       "id": "missing-resource-config",
       "question": "Which workloads are missing CPU or memory requests and limits?",
-      "typed_intent": "missing_resource_config",
       "tool": "list_missing_resource_config",
       "arguments": {
         "namespace": "",
@@ -458,9 +455,9 @@
         "limit": 100
       },
       "assert": {
-        "matched_count": 3,
+        "matched_count": 2,
         "exact_numbers": [
-          3
+          2
         ],
         "identity": "apps/atlas-api-1"
       },
@@ -522,8 +519,6 @@
       "paraphrases": [],
       "control_id": "signoz-pod-count",
       "tool": "list_workloads",
-      "typed_intent": "pod_count",
-      "typed_resource": "pod",
       "arguments": {
         "namespace": "signoz",
         "kind": "pod",

@@ -81,7 +81,7 @@ func (c *Client) Definitions() []investigation.ToolDefinition {
 		}, "namespace", "name", "max_bytes")}},
 	}
 	// Byte ceilings and log-tail defaults are server policy, not model choices.
-	// Keep the legacy fields accepted by Execute for existing typed callers.
+	// Keep legacy fields accepted by direct executor callers.
 	for i := range definitions {
 		properties := definitions[i].Function.Parameters["properties"].(map[string]any)
 		delete(properties, "max_bytes")

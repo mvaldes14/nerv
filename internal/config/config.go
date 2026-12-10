@@ -40,6 +40,7 @@ type Config struct {
 	AgentMaxToolCalls              int
 	AgentTimeout                   time.Duration
 	AgentMaxTokens                 int
+	AgentFinalAnswerReserveTokens  int
 	AgentToolConcurrency           int
 	AgentModelTimeout              time.Duration
 	AgentToolTimeout               time.Duration
@@ -123,6 +124,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if cfg.AgentMaxTokens, err = intOr("NERV_AGENT_MAX_TOKENS", 12000); err != nil {
+		return Config{}, err
+	}
+	if cfg.AgentFinalAnswerReserveTokens, err = intOr("NERV_AGENT_FINAL_ANSWER_RESERVE_TOKENS", 2048); err != nil {
 		return Config{}, err
 	}
 	if cfg.AgentToolConcurrency, err = intOr("NERV_AGENT_TOOL_CONCURRENCY", 2); err != nil {
@@ -273,6 +277,9 @@ func (c Config) Validate() error {
 	}
 	if c.AgentMaxTokens < 1 || c.AgentMaxTokens > 1_000_000 {
 		return fmt.Errorf("NERV_AGENT_MAX_TOKENS must be between 1 and 1000000")
+	}
+	if c.AgentFinalAnswerReserveTokens < 0 || c.AgentFinalAnswerReserveTokens >= c.AgentMaxTokens {
+		return fmt.Errorf("NERV_AGENT_FINAL_ANSWER_RESERVE_TOKENS must be non-negative and lower than NERV_AGENT_MAX_TOKENS")
 	}
 	if c.AgentMaxEvidenceBytes < 256 || c.AgentMaxEvidenceBytes > 1<<20 || c.AgentMaxToolOutputBytes < 256 || c.AgentMaxToolOutputBytes > 1<<20 {
 		return fmt.Errorf("agent evidence and tool-output byte limits must be between 256 and 1048576")

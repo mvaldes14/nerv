@@ -32,9 +32,6 @@ func TestQualityContractCompatibility(t *testing.T) {
 					}
 				}
 				body := `{"results":{"verdict":{"choice":"accept"},"gap":{"choice":"none"}}}`
-				if version == "v3" {
-					body = `{"results":{"verdict":{"choice":"accept"},"gap":{"choice":"none"},"required_tool":{"choice":"none"}}}`
-				}
 				_, _ = w.Write([]byte(body))
 			}))
 			defer server.Close()

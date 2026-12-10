@@ -31,19 +31,23 @@ func (p *Postgres) CreateProposal(ctx context.Context, proposal remediation.Prop
 	defer tx.Rollback(ctx)
 
 	var status string
-	var hasFinding bool
+	var hasVerifiedFinding bool
 	err = tx.QueryRow(ctx, `
-SELECT i.status, EXISTS (SELECT 1 FROM nerv.findings f WHERE f.incident_id = i.id)
+SELECT i.status, EXISTS (
+    SELECT 1 FROM nerv.findings f
+    WHERE f.incident_id = i.id
+      AND CASE WHEN jsonb_typeof(f.tools_used) = 'array' THEN jsonb_array_length(f.tools_used) > 0 ELSE false END
+)
 FROM nerv.incidents i
-WHERE i.id = $1`, proposal.IncidentID).Scan(&status, &hasFinding)
+WHERE i.id = $1`, proposal.IncidentID).Scan(&status, &hasVerifiedFinding)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return remediation.Proposal{}, fmt.Errorf("%w: incident %q", remediation.ErrNotFound, proposal.IncidentID)
 	}
 	if err != nil {
 		return remediation.Proposal{}, fmt.Errorf("read remediation incident: %w", err)
 	}
-	if status != "completed" || !hasFinding {
-		return remediation.Proposal{}, fmt.Errorf("%w: incident must be completed with a finding", remediation.ErrConflict)
+	if status != "completed" || !hasVerifiedFinding {
+		return remediation.Proposal{}, fmt.Errorf("%w: incident must be completed with a verified finding", remediation.ErrConflict)
 	}
 
 	proposal.ID = uuid.NewString()

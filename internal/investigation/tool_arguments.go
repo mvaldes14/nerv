@@ -44,8 +44,8 @@ func SanitizeToolArguments(call ToolCall, definitions []ToolDefinition) json.Raw
 	return json.RawMessage(encoded)
 }
 
-// SanitizeGeneratedToolArguments handles deterministic typed-query arguments,
-// which NERV constructs itself after classification and schema normalization.
+// SanitizeGeneratedToolArguments bounds and redacts persisted tool arguments
+// that predate schema-validated evidence provenance.
 func SanitizeGeneratedToolArguments(raw string) json.RawMessage {
 	if len(raw) == 0 || len(raw) > maxPersistedToolArguments*2 {
 		return nil

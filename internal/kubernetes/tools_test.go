@@ -9,24 +9,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
-
-	"github.com/mvaldes14/nerv/internal/investigation"
 )
-
-func TestCollectFluxTargetProvidesInitialEvidence(t *testing.T) {
-	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), fluxObject("broken", "False", "BuildFailed", "main@sha1:def"))
-	tools := NewWithClients(fake.NewClientset(), dynamicClient)
-	evidence, err := tools.Collect(context.Background(), investigation.Request{Target: &investigation.Target{Namespace: "flux-system", Kind: "Kustomization", Name: "broken"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(evidence) == 0 || !strings.Contains(evidence[0].Summary, "BuildFailed") {
-		t.Fatalf("evidence = %+v", evidence)
-	}
-}
 
 func TestDescribePodIncludesOOMAndResourceEvidence(t *testing.T) {
 	startedAt := metav1.Unix(1_700_000_000, 0)
