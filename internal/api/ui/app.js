@@ -496,7 +496,7 @@
       recommendation.append(text('div', finding.recommended_action, 'output recommendation-output'));
       incidentDetail.append(recommendation);
     }
-    if (finding.uncertainty?.length && !suppressed) {
+    if (Array.isArray(finding.uncertainty) && finding.uncertainty.length && !suppressed) {
       const limitations = section('Limitations');
       const list = document.createElement('ul');
       list.className = 'finding-limitations';
@@ -533,10 +533,21 @@
     if (incident.status !== 'running') loadIncidentRemediation(incident.id, heading);
   }
 
+  function ensureIncidentSession(id) {
+    if (selectedIncidentID !== id) return false;
+    if (token()) return true;
+    lockOperator();
+    const status = $('#auth-status');
+    status.textContent = 'Session expired. Reconnect to NERV.';
+    status.className = 'status-line error';
+    return false;
+  }
+
   async function loadIncidentRemediation(id, heading) {
     try {
       const data = await api(`/investigations/${encodeURIComponent(id)}/remediation-proposals`);
-      if (selectedIncidentID !== id || !incidentDetail.contains(heading) || !data.items?.length) return;
+      // The heading identifies this exact render, including reloads of the same incident.
+      if (!incidentDetail.contains(heading) || !ensureIncidentSession(id) || !data.items?.length) return;
       const related = disclosureSection('Remediation', `${data.items.length} proposal${data.items.length === 1 ? '' : 's'}`);
       for (const proposal of data.items) {
         const row = document.createElement('div');
@@ -554,6 +565,7 @@
       }
       incidentDetail.append(related);
     } catch (_) {
+      if (incidentDetail.contains(heading)) ensureIncidentSession(id);
       // An unavailable optional remediation service must not obscure the finding.
       // The Remediation tab remains available for explicit inspection.
     }
@@ -562,14 +574,15 @@
   async function loadIncidentDetail(id, updateRoute = true) {
     selectedIncidentID = id;
     if (updateRoute && activeTab === 'incidents') history.replaceState(null, '', `#incidents/${encodeURIComponent(id)}`);
-    incidentDetail.replaceChildren(text('p', 'Loading investigation…', 'status-line'));
+    const loading = text('p', 'Loading investigation…', 'status-line');
+    incidentDetail.replaceChildren(loading);
     try {
       const data = await api(`/investigations/${encodeURIComponent(id)}`);
-      if (selectedIncidentID !== id || !token()) return;
+      if (!incidentDetail.contains(loading) || !ensureIncidentSession(id)) return;
       renderIncidentDetail(data);
       for (const button of incidentList.querySelectorAll('.incident')) button.classList.toggle('active', button.dataset.incidentId === id);
     } catch (error) {
-      if (selectedIncidentID === id && token()) incidentDetail.replaceChildren(text('p', error.message, 'error'));
+      if (incidentDetail.contains(loading) && ensureIncidentSession(id)) incidentDetail.replaceChildren(text('p', error.message, 'error'));
     }
   }
 
