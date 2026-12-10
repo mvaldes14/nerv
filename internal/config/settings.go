@@ -24,15 +24,16 @@ type MCPServerSettings struct {
 }
 
 type Settings struct {
-	Version           int                          `json:"version"`
-	LLMProvider       string                       `json:"llm_provider"`
-	LLMModel          string                       `json:"llm_model"`
-	AgentMaxRounds    int                          `json:"agent_max_rounds"`
-	AgentMaxToolCalls int                          `json:"agent_max_tool_calls"`
-	AgentMaxTokens    int                          `json:"agent_max_tokens"`
-	AgentTimeout      string                       `json:"agent_timeout"`
-	MCPServers        map[string]MCPServerSettings `json:"mcp_servers"`
-	Provenance        map[string]FieldSource       `json:"provenance"`
+	Version                       int                          `json:"version"`
+	LLMProvider                   string                       `json:"llm_provider"`
+	LLMModel                      string                       `json:"llm_model"`
+	AgentMaxRounds                int                          `json:"agent_max_rounds"`
+	AgentMaxToolCalls             int                          `json:"agent_max_tool_calls"`
+	AgentMaxTokens                int                          `json:"agent_max_tokens"`
+	AgentFinalAnswerReserveTokens int                          `json:"agent_final_answer_reserve_tokens"`
+	AgentTimeout                  string                       `json:"agent_timeout"`
+	MCPServers                    map[string]MCPServerSettings `json:"mcp_servers"`
+	Provenance                    map[string]FieldSource       `json:"provenance"`
 }
 
 // SanitizedSettings returns an operational projection. It never serializes
@@ -50,14 +51,15 @@ func (c Config) SanitizedSettings() Settings {
 		}
 	}
 	return Settings{
-		Version:           1,
-		LLMProvider:       c.LLMProvider,
-		LLMModel:          c.LLMModel,
-		AgentMaxRounds:    c.AgentMaxRounds,
-		AgentMaxToolCalls: c.AgentMaxToolCalls,
-		AgentMaxTokens:    c.AgentMaxTokens,
-		AgentTimeout:      c.AgentTimeout.String(),
-		MCPServers:        servers,
-		Provenance:        map[string]FieldSource{},
+		Version:                       1,
+		LLMProvider:                   c.LLMProvider,
+		LLMModel:                      c.LLMModel,
+		AgentMaxRounds:                c.AgentMaxRounds,
+		AgentMaxToolCalls:             c.AgentMaxToolCalls,
+		AgentMaxTokens:                c.AgentMaxTokens,
+		AgentFinalAnswerReserveTokens: c.AgentFinalAnswerReserveTokens,
+		AgentTimeout:                  c.AgentTimeout.String(),
+		MCPServers:                    servers,
+		Provenance:                    map[string]FieldSource{},
 	}
 }

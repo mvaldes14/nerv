@@ -34,14 +34,15 @@ func testAgentState(budget AgentBudget) agentLoopStart {
 
 func defaultTestBudget() AgentBudget {
 	return AgentBudget{
-		MaxRounds:        4,
-		MaxToolCalls:     6,
-		Timeout:          time.Minute,
-		MaxTokens:        12000,
-		ToolConcurrency:  2,
-		ModelTimeout:     time.Second,
-		ToolTimeout:      time.Second,
-		MaxEvidenceBytes: 4096,
+		MaxRounds:               4,
+		MaxToolCalls:            6,
+		Timeout:                 time.Minute,
+		MaxTokens:               12000,
+		FinalAnswerTokenReserve: 2048,
+		ToolConcurrency:         2,
+		ModelTimeout:            time.Second,
+		ToolTimeout:             time.Second,
+		MaxEvidenceBytes:        4096,
 	}
 }
 
@@ -72,8 +73,8 @@ func TestAgentLoopSeparatesNativeCollectionFromStructuredSynthesis(t *testing.T)
 			}
 			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"untrusted premature answer"}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		}
-		if len(request.Tools) != 0 || request.ToolChoice != "none" || request.ResponseFormat == nil {
-			t.Fatalf("synthesis request has wrong contract: %+v", request)
+		if len(request.Tools) == 0 || request.ToolChoice != "auto" || request.ResponseFormat != nil {
+			t.Fatalf("model lost tool choice before budget ceiling: %+v", request)
 		}
 		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"A workload was observed in Running phase; cluster health reports healthy.","confidence":"medium","uncertainty":["The observation is limited to collected results."],"recommended_action":"Review collected details.","evidence_used":[]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 	}
@@ -149,12 +150,12 @@ func TestAgentLoopDiscoversWorkloadAndReturnsStructuredFinding(t *testing.T) {
 			}
 			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete; synthesize the observed result."}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		}
-		if len(request.Tools) != 0 || request.ResponseFormat == nil || request.ToolChoice != "none" {
-			t.Fatalf("expected synthesis request without tools: %#v", request)
+		if len(request.Tools) != 1 || request.ResponseFormat != nil || request.ToolChoice != "auto" {
+			t.Fatalf("expected model-selected continuation within budget: %#v", request)
 		}
 		last := request.Messages[len(request.Messages)-1]
-		if last.Role != "user" || !strings.Contains(last.Content, "supplied observations") {
-			t.Fatalf("synthesis instruction missing: %#v", last)
+		if last.Role != "user" || !strings.Contains(last.Content, "failed final-answer validation") {
+			t.Fatalf("validation feedback missing: %#v", last)
 		}
 		return AgentResponse{
 			Message:  AgentMessage{Role: "assistant", Content: `{"answer":"Vault is running.","confidence":"high","uncertainty":[],"recommended_action":"Continue monitoring.","evidence_used":["list_workloads"]}`},
@@ -222,8 +223,8 @@ func TestAgentLoopRejectsDuplicateCallsWithoutReexecution(t *testing.T) {
 			}
 			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `not a final finding`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		}
-		if len(request.Tools) != 0 || request.ResponseFormat == nil {
-			t.Fatalf("expected structured synthesis request: %#v", request)
+		if len(request.Tools) == 0 || request.ResponseFormat != nil || request.ToolChoice != "auto" {
+			t.Fatalf("model lost tool choice before budget ceiling: %#v", request)
 		}
 		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"No workload detail rows were returned.","confidence":"medium","uncertainty":[],"recommended_action":"Refine the workload filter if further detail is needed.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 	}
@@ -241,83 +242,6 @@ func TestAgentLoopRejectsDuplicateCallsWithoutReexecution(t *testing.T) {
 	}
 }
 
-func TestMemoryLimitRiskDoesNotForceNamedToolSelection(t *testing.T) {
-	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
-	state := testAgentState(defaultTestBudget())
-	state.Definitions = []ToolDefinition{
-		{Type: "function", Function: ToolFunction{Name: "get_resource_utilization", Parameters: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{}}}},
-		{Type: "function", Function: ToolFunction{Name: "rank_resource_usage", Parameters: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{}}}},
-	}
-	model := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
-		switch round {
-		case 1:
-			if request.ToolChoice != "auto" || len(request.Tools) != 2 {
-				t.Fatalf("memory-limit question forced or hid a named tool: choice=%v tools=%v", request.ToolChoice, request.Tools)
-			}
-			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "utilization", Type: "function", Function: ToolCallFunction{Name: "get_resource_utilization", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
-		case 2:
-			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete."}, Usage: TokenUsage{TotalTokens: 10}}, nil
-		default:
-			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The highest returned container used memory equal to 82.5% of its configured limit.","confidence":"medium","uncertainty":["This is a point-in-time Metrics API sample."],"recommended_action":"Review the observed ratio against workload history before changing limits.","evidence_used":[]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
-		}
-	}
-	var executions []string
-	tool := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
-		executions = append(executions, call.Function.Name)
-		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"memory_limit_risk":{"complete":true,"eligible_containers":1,"measured_containers":1,"returned_count":1,"items":[{"namespace":"apps","pod":"cache-0","container":"cache","utilization_pct":82.5}]}}}`}), nil
-	}
-	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "Which workloads have the highest memory-limit utilization?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "memory limit risk"}, state, model, tool)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(executions) != 1 || executions[0] != "get_resource_utilization" || got.Budget.Outcome != "answered" || !strings.Contains(got.Answer, "82.5%") {
-		t.Fatalf("memory-limit investigation used wrong evidence path: executions=%v generation=%+v", executions, got)
-	}
-}
-
-func TestRestartInvestigationDoesNotRelaxRepeatedFilter(t *testing.T) {
-	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
-	state := testAgentState(defaultTestBudget())
-	state.Definitions[0].Function.Parameters = map[string]any{
-		"type": "object", "additionalProperties": false,
-		"properties": map[string]any{
-			"namespace": map[string]any{"type": "string"}, "kind": map[string]any{"type": "string"},
-			"label_selector": map[string]any{"type": "string"}, "name_contains": map[string]any{"type": "string"},
-			"pod_status": map[string]any{"type": "string"}, "min_restarts": map[string]any{"type": "integer"},
-			"restart_window_seconds": map[string]any{"type": "integer"}, "include_items": map[string]any{"type": "boolean"},
-			"limit": map[string]any{"type": "integer"}, "max_bytes": map[string]any{"type": "integer"},
-		},
-		"required": []string{"namespace", "kind", "label_selector", "name_contains", "pod_status", "min_restarts", "restart_window_seconds", "include_items", "limit", "max_bytes"},
-	}
-	first := `{"namespace":"","kind":"pod","label_selector":"","name_contains":"","pod_status":"restarting","min_restarts":2,"restart_window_seconds":600,"include_items":true,"limit":100,"max_bytes":4096}`
-	lowered := strings.Replace(first, `"min_restarts":2`, `"min_restarts":1`, 1)
-	var executions int
-	model := func(_ context.Context, round int, _ time.Duration, _ AgentRequest) (AgentResponse, error) {
-		switch round {
-		case 1:
-			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "recent-2", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: first}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
-		case 2:
-			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "recent-1", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: lowered}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
-		default:
-			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"No Pods matched the requested recent-restart filter. No cause could be assessed.","confidence":"unknown","uncertainty":["No matching Pod was available for cause analysis."],"recommended_action":"Use historical counter deltas for an exact interval count.","evidence_used":[]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
-		}
-	}
-	tool := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
-		executions++
-		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"matched_count":0,"returned_count":0,"count_complete":true,"items":[]}}`}), nil
-	}
-	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "Which workloads had repeated container restarts and what might cause them?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "restart investigation"}, state, model, tool)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if executions != 1 || got.Budget.ToolCallsUsed != 2 || got.Budget.Outcome != "answered" || !strings.Contains(got.Answer, "No Pods matched") {
-		t.Fatalf("restart filter was relaxed or findings were not scoped: executions=%d generation=%+v", executions, got)
-	}
-	if len(got.Evidence) != 2 || !strings.Contains(string(got.Evidence[0].ToolArguments), `"restart_window_seconds":600`) || !strings.Contains(string(got.Evidence[0].ToolArguments), `"min_restarts":2`) || !strings.Contains(got.Evidence[1].Summary, "do not lower the cumulative threshold") {
-		t.Fatalf("restart filter evidence context lost: %+v", got.Evidence)
-	}
-}
-
 func TestAgentLoopRejectsUnapprovedToolBeforeExecutor(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
 	round := 0
@@ -329,15 +253,10 @@ func TestAgentLoopRejectsUnapprovedToolBeforeExecutor(t *testing.T) {
 		if round == 2 && !strings.Contains(request.Messages[len(request.Messages)-1].Content, "unapproved tool rejected") {
 			t.Fatalf("unsafe rejection missing: %#v", request.Messages)
 		}
-		if round == 3 {
-			if request.ToolChoice != "required" || request.ResponseFormat != nil || len(request.Tools) != 1 || request.Tools[0].Function.Name != "list_workloads" {
-				t.Fatalf("recovery must require only approved tools: %#v", request)
-			}
+		if round == 2 && (request.ToolChoice != "auto" || len(request.Tools) != 1) {
+			t.Fatalf("loop changed tool authorization or selection policy: %#v", request)
 		}
-		if round > 3 {
-			t.Fatalf("unexpected retry after collection-only recovery: %d", round)
-		}
-		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"rejected","confidence":"high","uncertainty":[],"recommended_action":"none","evidence_used":[]}`}, Usage: TokenUsage{TotalTokens: 1}}, nil
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The requested operation was rejected as unapproved; evidence is unavailable because no approved observation could be collected.","confidence":"unknown","uncertainty":["No approved evidence was collected."] ,"recommended_action":"Use approved read-only investigation tools."}`}, Usage: TokenUsage{TotalTokens: 1}}, nil
 	}
 	toolStep := func(context.Context, int, time.Duration, ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
 		t.Fatal("unapproved tool reached executor")
@@ -347,7 +266,7 @@ func TestAgentLoopRejectsUnapprovedToolBeforeExecutor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if generation.Budget.ToolCallsUsed != 1 || len(generation.ToolsUsed) != 0 || len(generation.AttemptedTools) != 0 || generation.Budget.StopReason != "evidence_collection_not_started" || generation.Budget.RoundsUsed != 3 || generation.Budget.ValidationFailures != 1 || generation.Budget.Outcome != "inconclusive" {
+	if generation.Budget.ToolCallsUsed != 1 || len(generation.ToolsUsed) != 0 || len(generation.AttemptedTools) != 0 || generation.Budget.StopReason != "no_usable_evidence" || generation.Budget.RoundsUsed != 2 || generation.Budget.ValidationFailures != 0 || generation.Budget.Outcome != "execution_failed" {
 		t.Fatalf("unexpected generation: %#v", generation)
 	}
 	if len(generation.Evidence) != 1 || generation.Evidence[0].Source != "tool.exec" || generation.Evidence[0].Outcome != EvidenceExecutionError || !strings.Contains(generation.Evidence[0].Summary, "unapproved tool rejected") {
@@ -404,11 +323,11 @@ func TestAgentLoopLaunchesToolsUpToConcurrencyCap(t *testing.T) {
 	}
 }
 
-func TestAgentLoopReservesTokensForSynthesis(t *testing.T) {
+func TestAgentLoopAppliesConfiguredFinalAnswerReserve(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
 	state := testAgentState(defaultTestBudget())
 	initial := AgentRequest{Messages: []AgentMessage{{Role: "system", Content: agentSystemPrompt()}, {Role: "user", Content: agentUserPrompt(Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Summary: "inspect"})}}, Tools: state.Definitions, ToolChoice: "auto"}
-	state.Budget.MaxTokens = estimateRequestTokens(initial) + synthesisTokenReserve + 300
+	state.Budget.MaxTokens = estimateRequestTokens(initial) + state.Budget.FinalAnswerTokenReserve + 300
 	calls := 0
 	modelStep := func(_ context.Context, _ int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
 		calls++
@@ -418,8 +337,8 @@ func TestAgentLoopReservesTokensForSynthesis(t *testing.T) {
 			}
 			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "one", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 1}}, nil
 		}
-		if len(request.Tools) != 0 || request.ToolChoice != "none" || !strings.Contains(request.Messages[len(request.Messages)-1].Content, "token budget") {
-			t.Fatalf("expected forced final synthesis after reserve reached: %#v", request)
+		if len(request.Tools) == 0 || request.ToolChoice != "auto" || request.MaxOutputTokens <= 0 {
+			t.Fatalf("available tools or output budget were forcibly removed: %#v", request)
 		}
 		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The workload status is Running.","confidence":"medium","uncertainty":[],"recommended_action":"Continue monitoring.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 1}}, nil
 	}
@@ -437,7 +356,7 @@ func TestAgentLoopReservesTokensForSynthesis(t *testing.T) {
 
 func TestEstimateRequestTokensMarshalFailureFailsClosed(t *testing.T) {
 	estimate := estimateRequestTokens(AgentRequest{Tools: []ToolDefinition{{Function: ToolFunction{Parameters: map[string]any{"invalid": func() {}}}}}})
-	if estimate < int(^uint(0)>>1)/2 || estimate+synthesisTokenReserve <= estimate {
+	if estimate < int(^uint(0)>>1)/2 {
 		t.Fatalf("marshal failure estimate must fail budget checks without overflow: %d", estimate)
 	}
 }
@@ -499,43 +418,19 @@ func TestAgentLoopSynthesizesAfterToolBudgetExhausted(t *testing.T) {
 	}
 }
 
-func TestAgentLoopReservesLastRoundForSynthesis(t *testing.T) {
+func TestAgentLoopKeepsToolsAvailableUntilConfiguredCallBudget(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
 	budget := defaultTestBudget()
 	budget.MaxRounds = 1
 	modelStep := func(_ context.Context, _ int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
-		if len(request.Tools) != 0 || request.ToolChoice != "none" {
-			t.Fatalf("last round must be synthesis-only: %#v", request)
+		if len(request.Tools) != 1 || request.ToolChoice != "auto" {
+			t.Fatalf("configured tool capability unexpectedly disabled: %#v", request)
 		}
-		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"No tools were run.","confidence":"unknown","uncertainty":["No evidence tools were available within the round budget."],"recommended_action":"Increase rounds if tool evidence is required.","evidence_used":[]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"No live evidence was needed for this response.","confidence":"unknown","uncertainty":["Current cluster state was not observed."],"recommended_action":"Request a live check if current state is needed."}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 	}
-	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "test"}, Decision{Action: "investigate"}, Evidence{Summary: "test"}, testAgentState(budget), modelStep, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if generation.Budget.StopReason != "round_limit" || generation.Budget.ValidationFailures != 1 {
-		t.Fatalf("unexpected generation: %#v", generation)
-	}
-}
-
-func TestAgentLoopRejectsToolCallsDuringSynthesisRound(t *testing.T) {
-	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
-	budget := defaultTestBudget()
-	budget.MaxRounds = 1
-	modelStep := func(_ context.Context, _ int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
-		if len(request.Tools) != 0 || request.ToolChoice != "none" {
-			t.Fatalf("last round must be synthesis-only: %#v", request)
-		}
-		return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{
-			ID: "ignored-choice", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{}`},
-		}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
-	}
-	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "test"}, Decision{Action: "investigate"}, Evidence{Summary: "test"}, testAgentState(budget), modelStep, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if generation.Budget.StopReason != "tool_call_after_tools_disabled" || generation.Budget.ToolCallsUsed != 0 {
-		t.Fatalf("unexpected generation: %#v", generation)
+	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "Explain this supplied observation"}, Decision{Action: "investigate"}, Evidence{Summary: "operator supplied context"}, testAgentState(budget), modelStep, nil)
+	if err != nil || generation.Budget.Outcome != "answered" || generation.Budget.RoundsUsed != 1 || generation.Budget.ValidationFailures != 0 {
+		t.Fatalf("unexpected generation: %+v err=%v", generation, err)
 	}
 }
 
@@ -620,7 +515,7 @@ func TestAgentLoopRetriesDecisionGatewayRejectedFinding(t *testing.T) {
 		}
 		return QualityReview{Accepted: true, Provider: "laya", RequestID: "review-2"}, nil
 	}
-	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "Is the n8n pod healthy?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAlert, Summary: "pod alert"}, testAgentState(defaultTestBudget()), modelStep, toolStep, reviewStep)
+	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "Is the n8n pod healthy?"}, Decision{Action: "investigate", ReviewRequired: true}, Evidence{Source: SourceHTTPAlert, Summary: "pod alert"}, testAgentState(defaultTestBudget()), modelStep, toolStep, reviewStep)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -643,7 +538,7 @@ func TestAgentLoopRetriesTruncatedModelResponse(t *testing.T) {
 		if !strings.Contains(request.Messages[len(request.Messages)-1].Content, "truncated") {
 			t.Fatalf("truncation retry instruction missing: %#v", request.Messages)
 		}
-		if request.MaxOutputTokens != 4096 {
+		if request.MaxOutputTokens <= 0 || request.MaxOutputTokens > 12000 {
 			t.Fatalf("retry output limit = %d", request.MaxOutputTokens)
 		}
 		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Current risks could not be established.","confidence":"unknown","uncertainty":["No tools were executed."],"recommended_action":"Collect cluster health evidence.","evidence_used":[]}`}, FinishReason: "stop", Usage: TokenUsage{TotalTokens: 10}}, nil
@@ -761,8 +656,6 @@ func TestAgentLoopRecommendationDoesNotForceAdditionalTool(t *testing.T) {
 		case 1:
 			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "one", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: "{}"}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		case 2:
-			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete."}, Usage: TokenUsage{TotalTokens: 10}}, nil
-		case 3:
 			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Four workload records were observed.","confidence":"medium","uncertainty":[],"recommended_action":"Use get_resource_utilization.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		default:
 			t.Fatal("model called beyond budget")
@@ -776,7 +669,7 @@ func TestAgentLoopRecommendationDoesNotForceAdditionalTool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if generation.Budget.StopReason != "" || generation.Budget.Outcome != "answered" || generation.Budget.ToolCallsUsed != 1 || generation.Budget.ValidationFailures != 0 {
+	if generation.Budget.StopReason != "" || generation.Budget.Outcome != "answered" || generation.Budget.ToolCallsUsed != 1 || generation.Budget.ValidationFailures != 0 || generation.Budget.RoundsUsed != 2 {
 		t.Fatalf("wrong stop: %+v", generation)
 	}
 	if generation.Answer != "Four workload records were observed." || !strings.Contains(generation.RecommendedAction, "get_resource_utilization") {
@@ -795,23 +688,6 @@ func TestCompactSynthesisDropsToolSchemasAndRetainsWholeRecords(t *testing.T) {
 	}
 }
 
-func TestCompactSynthesisRejectsOmittedEvidenceCitations(t *testing.T) {
-	evidence := []Evidence{
-		{Source: "tool.list_workloads", Outcome: EvidenceSuccess, Summary: `{"ok":true,"result":{"matched_count":2}}`},
-		{Source: "tool.get_pod_logs", Outcome: EvidenceSuccess, Summary: strings.Repeat("x", 12000)},
-	}
-	_, included, tools, _ := compactSynthesisRequest(Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, evidence, 1800)
-	if len(included) != 1 || len(tools) != 1 {
-		t.Fatalf("unexpected visible evidence: %+v %+v", included, tools)
-	}
-	if err := validateEvidenceReferences([]string{"list_workloads", "get_pod_logs"}, tools, SourceHTTPAsk); err == nil {
-		t.Fatal("citation of omitted tool evidence accepted")
-	}
-	if err := validateEvidenceReferences([]string{"tool.list_workloads"}, tools, SourceHTTPAsk); err != nil {
-		t.Fatalf("valid citation rejected: %v", err)
-	}
-}
-
 func TestRetainedObservationsSkipMalformedOrAbsentResult(t *testing.T) {
 	for _, raw := range []string{"not-json", "{}", `{"ok":true}`, `{"ok":true,"result":null}`, `{"ok":false,"result":{"matched_count":999}}`} {
 		if got := renderRetainedObservations([]Evidence{{Source: "tool.list_workloads", Outcome: EvidenceSuccess, Summary: raw}}); got != "" {
@@ -820,165 +696,32 @@ func TestRetainedObservationsSkipMalformedOrAbsentResult(t *testing.T) {
 	}
 }
 
-func TestAgentLoopPreservesLocallyValidatedCandidateOnOptionalReviewError(t *testing.T) {
-	for _, tc := range []struct {
-		name, source             string
-		required, priorRejection bool
-		wantStop                 string
-	}{
-		{"operator", SourceHTTPAsk, false, false, "advisory_review_unavailable"},
-		{"cli", SourceCLI, false, false, "advisory_review_unavailable"},
-		{"required", SourceHTTPAsk, true, false, "quality_review_error"},
-		{"previously rejected", SourceHTTPAsk, false, true, "quality_review_error"},
-		{"alert", SourceHTTPAlert, false, false, "quality_review_error"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
-			state := testAgentState(defaultTestBudget())
-			state.Definitions[0].Function.Name = "list_warning_events"
-			modelStep := func(_ context.Context, round int, _ time.Duration, _ AgentRequest) (AgentResponse, error) {
-				if round == 1 {
-					return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "events", Type: "function", Function: ToolCallFunction{Name: "list_warning_events", Arguments: "{}"}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
-				}
-				if round == 2 {
-					return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete."}, Usage: TokenUsage{TotalTokens: 10}}, nil
-				}
-				answer := `{"answer":"No retained warning event records were found in the current scan.","confidence":"medium","uncertainty":["Earlier warning events were not supplied."],"recommended_action":"Provide the earlier event records for advice.","evidence_used":["list_warning_events"]}`
-				if round >= 4 {
-					answer = `{"answer":"The current scan found no retained warning event records; the earlier records are unavailable.","confidence":"medium","uncertainty":["The previous warning details are unknown."],"recommended_action":"Provide the original event records.","evidence_used":["list_warning_events"]}`
-				}
-				return AgentResponse{Message: AgentMessage{Role: "assistant", Content: answer}, Usage: TokenUsage{TotalTokens: 10}}, nil
-			}
-			toolStep := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
-				return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"matched_count":0,"returned_count":0,"count_complete":true,"truncated":false,"items":[]}}`}), nil
-			}
-			reviews := 0
-			reviewStep := func(_ context.Context, _ int, _ QualityCandidate) (QualityReview, error) {
-				reviews++
-				if tc.priorRejection && reviews == 1 {
-					return QualityReview{Accepted: false, Gap: "weak_action", Feedback: "Clarify the evidence gap."}, nil
-				}
-				return QualityReview{}, context.DeadlineExceeded
-			}
-			got, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "what do you suggest we do to those 3 warning events?", Source: tc.source}, Decision{Action: "investigate", ReviewRequired: tc.required}, Evidence{Source: tc.source, Summary: "operator question"}, state, modelStep, toolStep, reviewStep)
-			if err != nil || got.Budget.StopReason != tc.wantStop || got.Budget.QualityReviewFailures != 1 || len(got.Evidence) != 1 || got.Budget.ToolCallsUsed != 1 {
-				t.Fatalf("unexpected review failure handling: %+v err=%v", got, err)
-			}
-			if tc.wantStop == "advisory_review_unavailable" {
-				if got.Budget.Outcome != "inconclusive" || got.Budget.QualityReviews != 0 || got.Confidence != "low" || !strings.Contains(got.Answer, "No retained warning event records") || !strings.Contains(got.RecommendedAction, "earlier event records") || !strings.Contains(strings.Join(got.Uncertainty, " "), "has not been externally reviewed") {
-					t.Fatalf("locally validated candidate was lost or overstated: %+v", got)
-				}
-			} else if got.Budget.Outcome != "execution_failed" || strings.Contains(got.Answer, "No retained warning event records were found") {
-				t.Fatalf("required or rejected review was bypassed: %+v", got)
-			}
-		})
-	}
-}
-
-func TestAgentLoopIncludesClassificationInTokenBudget(t *testing.T) {
-	service := &Service{tools: markerToolExecutor{}}
-	state := testAgentState(defaultTestBudget())
-	state.Classification = QueryClassification{Usage: TokenUsage{InputTokens: 20, OutputTokens: 10, TotalTokens: 30}, Attempts: 1}
-	state.Budget.MaxTokens = 30
-	modelStep := func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error) {
-		t.Fatal("fallback model must not run after classifier exhausted budget")
-		return AgentResponse{}, nil
-	}
-	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Source: SourceHTTPAsk, Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, state, modelStep, nil)
-	if err != nil || got.Budget.StopReason != "token_limit" || got.Budget.TotalTokens != 30 || got.Budget.InputTokens != 20 || got.Budget.OutputTokens != 10 || got.Budget.ModelAttempts != 1 {
-		t.Fatalf("classifier usage missing from fallback budget: %+v err=%v", got, err)
-	}
-}
-
-func TestAgentLoopAnswersSuppliedClickHouseWarningsWithoutLiveTools(t *testing.T) {
+func TestAgentLoopAcceptsToolFreeAdvisoryAnswer(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
 	state := testAgentState(defaultTestBudget())
-	state.Classification = QueryClassification{Intent: QueryIntentAdvisory, Recognized: true, Usage: TokenUsage{TotalTokens: 300}, Attempts: 1}
-	req := Request{Source: SourceHTTPAsk, Question: "What should I do about ClickHouse warnings involving a mismatch between the process user and data directory owner, disabled rseq, and disabled Linux delay accounting?"}
+	req := Request{Source: SourceHTTPAsk, Question: "What does a process-user and data-directory ownership mismatch mean?"}
 	modelStep := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
-		if round != 1 || len(request.Tools) != 0 || request.ToolChoice != "none" || !strings.Contains(request.Messages[0].Content, "no live tools") {
-			t.Fatalf("advice used live-tool planning: %+v", request)
+		if round != 1 || len(request.Tools) == 0 || request.ToolChoice != "auto" {
+			t.Fatalf("unified loop did not expose optional capabilities: %+v", request)
 		}
-		format := request.ResponseFormat.(map[string]any)["json_schema"].(map[string]any)["schema"].(map[string]any)
-		properties := format["properties"].(map[string]any)
-		if len(properties) != 3 || properties["confidence"] != nil || properties["evidence_used"] != nil {
-			t.Fatalf("advisory asks model for server-owned metadata: %+v", properties)
-		}
-		// Regression: a provider returning the literal label that previously
-		// caused round_limit must not discard otherwise valid advisory text.
-		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"If the reported owner mismatch is present, check the effective process UID/GID, volume ownership and security context before changing permissions. Disabled rseq is a performance optimization warning; disabled delay accounting limits I/O wait metrics. Neither alone proves an outage;","confidence":"medium","uncertainty":["Current state not verified."],"recommended_action":"Prioritize read-only ownership checks; change kernel settings only if the performance or telemetry benefit justifies it.","evidence_used":["operator trigger"]}`}, Usage: TokenUsage{TotalTokens: 400}}, nil
-	}
-	reviewer := func(context.Context, int, QualityCandidate) (QualityReview, error) {
-		t.Fatal("optional reviewer should not review unverified advice")
-		return QualityReview{}, nil
-	}
-	got, err := service.runAgentLoopWithSteps(context.Background(), req, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: req.Question}, state, modelStep, nil, reviewer)
-	if err != nil || got.Budget.ExecutionMode != "advisory" || got.Budget.StopReason != "advisory_only" || got.Budget.Outcome != "inconclusive" || got.Confidence != "unknown" || got.Budget.RoundsUsed != 1 || got.Budget.ToolCallsUsed != 0 || got.Budget.TotalTokens != 700 || got.Budget.ValidationFailures != 0 || len(got.ToolsUsed) != 0 || !strings.Contains(got.Answer, "no live cluster verification") || !strings.Contains(got.Answer, "rseq") || !strings.Contains(got.RecommendedAction, "ownership") {
-		t.Fatalf("advice was lost or overstated: %+v err=%v", got, err)
-	}
-}
-
-func TestAgentLoopStillRejectsZeroToolLiveFinding(t *testing.T) {
-	service := &Service{tools: markerToolExecutor{}}
-	state := testAgentState(defaultTestBudget())
-	state.Classification = QueryClassification{Intent: QueryIntentUnknown}
-	modelStep := func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error) {
-		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The cluster is healthy.","confidence":"high","uncertainty":[],"recommended_action":"No changes.","evidence_used":["http.ask"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
-	}
-	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Source: SourceHTTPAsk, Question: "Is the cluster healthy now?"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, state, modelStep, nil)
-	if err != nil || got.Budget.Outcome == "answered" || got.Budget.ExecutionMode == "advisory" || got.Budget.ValidationFailures != 1 || got.Budget.RoundsUsed != 2 || got.Budget.StopReason != "evidence_collection_not_started" || !strings.Contains(got.Budget.LastValidationError, "successful investigation tool") || strings.Contains(got.Answer, "The cluster is healthy.") {
-		t.Fatalf("live-state evidence requirement weakened: %+v err=%v", got, err)
-	}
-}
-
-func TestAdvisoryRejectsProviderTruncationEvenWithValidJSON(t *testing.T) {
-	service := &Service{tools: markerToolExecutor{}}
-	state := testAgentState(defaultTestBudget())
-	state.Budget.MaxRounds = 1
-	state.Classification = QueryClassification{Intent: QueryIntentAdvisory, Recognized: true}
-	req := Request{Source: SourceHTTPAsk, Question: "What does the reported ownership mismatch mean?"}
-	modelStep := func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error) {
-		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Check the reported ownership mismatch;","confidence":"unknown","uncertainty":["Current state not verified."],"recommended_action":"Verify ownership.","evidence_used":["http.ask"]}`}, FinishReason: "length", Usage: TokenUsage{TotalTokens: 100}}, nil
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"A user/owner mismatch can prevent writes or startup, but impact depends on effective UID/GID and volume permissions.","confidence":"unknown","uncertainty":["No live cluster state was requested or verified."],"recommended_action":"Compare effective process identity, security context, and mounted path ownership before changing permissions."}`}, Usage: TokenUsage{TotalTokens: 100}}, nil
 	}
 	got, err := service.runAgentLoopWithSteps(context.Background(), req, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: req.Question}, state, modelStep, nil)
-	if err != nil || got.Budget.StopReason != "model_output_limit" || got.Budget.OutputTruncations != 1 || strings.Contains(got.Answer, "Check the reported ownership mismatch") {
-		t.Fatalf("actual provider truncation was accepted: %+v err=%v", got, err)
+	if err != nil || got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 1 || got.Budget.ToolCallsUsed != 0 || len(got.ToolsUsed) != 0 || !strings.Contains(got.Answer, "UID/GID") {
+		t.Fatalf("tool-free advisory answer rejected: %+v err=%v", got, err)
 	}
 }
 
-func TestAgentFallbackRecoversMissingEvidenceWithCollectionOnlyRetry(t *testing.T) {
+func TestAgentLoopAcceptsExplicitCapabilityGapWithoutQuestionRouting(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}}
 	state := testAgentState(defaultTestBudget())
-	state.Classification = QueryClassification{Intent: QueryIntentPodIssues, Recognized: true, Arguments: QueryArguments{PodState: "restarting"}}
-	req := Request{Source: SourceHTTPAsk, Question: "Are there any workloads experiencing repeated container restarts, and what might be causing them?"}
-	modelStep := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
-		switch round {
-		case 1:
-			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Repeated restarts may indicate probe failures.","confidence":"unknown","uncertainty":["No observations."],"recommended_action":"Inspect Pod status.","evidence_used":["http.ask"]}`}, FinishReason: "stop", Usage: TokenUsage{TotalTokens: 100}}, nil
-		case 2:
-			if request.ToolChoice != "required" || request.ResponseFormat != nil || len(request.Tools) != len(state.Definitions) || !strings.Contains(request.Messages[len(request.Messages)-1].Content, "Collect relevant evidence now") {
-				t.Fatalf("missing collection-only recovery: %+v", request)
-			}
-			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "restart-discovery", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{"kind":"pod","pod_status":"restarting","min_restarts":2,"restart_window_seconds":600,"include_items":true}`}}}}, FinishReason: "tool_calls", Usage: TokenUsage{TotalTokens: 100}}, nil
-		case 3:
-			if request.ToolChoice != "none" || request.ResponseFormat == nil || len(request.Tools) != 0 {
-				t.Fatalf("collection recovery must lock next round to final synthesis: %+v", request)
-			}
-			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"One observed Pod has repeated restarts and a reported CrashLoopBackOff. The last termination was OOMKilled; memory pressure is a possible cause, but further investigation is needed.","confidence":"medium","uncertainty":["Root cause not independently verified."],"recommended_action":"Review memory limits and previous logs.","evidence_used":["list_workloads"]}`}, FinishReason: "stop", Usage: TokenUsage{TotalTokens: 100}}, nil
-		default:
-			t.Fatalf("unexpected extra round %d request=%+v", round, request)
-			return AgentResponse{}, nil
-		}
+	req := Request{Source: SourceHTTPAsk, Question: "How many times did every workload restart during the last seven days?"}
+	modelStep := func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error) {
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Available tools expose current Kubernetes state, not seven days of restart-counter history, so requested counts cannot be verified.","confidence":"unknown","uncertainty":["No historical metrics source is available in this investigation."],"recommended_action":"Use a historical metrics source that records restart counter changes over requested interval."}`}, Usage: TokenUsage{TotalTokens: 100}}, nil
 	}
-	toolStep := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
-		if call.Function.Name != "list_workloads" || !strings.Contains(call.Function.Arguments, `"pod_status":"restarting"`) {
-			t.Fatalf("unexpected tool: %+v", call)
-		}
-		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":[{"namespace":"apps","name":"api-0","kind":"Pod","restart_count":5,"reason":"CrashLoopBackOff","last_termination_reason":"OOMKilled"}]}`}), nil
-	}
-	got, err := service.runAgentLoopWithSteps(context.Background(), req, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: req.Question}, state, modelStep, toolStep)
-	if err != nil || got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 3 || got.Budget.ToolCallsUsed != 1 || got.Budget.ValidationFailures != 1 || !strings.Contains(got.Answer, "OOMKilled") {
-		t.Fatalf("recovery failed: %+v err=%v", got, err)
+	got, err := service.runAgentLoopWithSteps(context.Background(), req, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: req.Question}, state, modelStep, nil)
+	if err != nil || got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 1 || got.Budget.ToolCallsUsed != 0 || !strings.Contains(got.Answer, "cannot be verified") {
+		t.Fatalf("capability gap required special routing: %+v err=%v", got, err)
 	}
 }
 
@@ -997,21 +740,11 @@ func TestAgentLoopUsesStructuredPartialEvidenceWithoutModelCitations(t *testing.
 				if round == 1 {
 					return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "one", Type: "function", Function: ToolCallFunction{Name: tc.name, Arguments: "{}"}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
 				}
-				if round == 2 {
-					if request.ResponseFormat != nil || len(request.Tools) == 0 {
-						t.Fatalf("expected collection phase without synthesis schema: %+v", request)
-					}
-					return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete."}, Usage: TokenUsage{TotalTokens: 10}}, nil
+				if round == 2 && len(request.Tools) == 0 {
+					t.Fatal("model lost available tools before choosing whether evidence is sufficient")
 				}
-				if round != 3 {
-					t.Fatalf("unexpected synthesis retry: %d", round)
-				}
-				if request.ResponseFormat == nil {
-					t.Fatal("synthesis response format is nil")
-				}
-				schema := request.ResponseFormat.(map[string]any)["json_schema"].(map[string]any)["schema"].(map[string]any)
-				if schema["properties"].(map[string]any)["evidence_used"] != nil {
-					t.Fatal("model is still responsible for evidence provenance")
+				if round != 2 {
+					t.Fatalf("unexpected extra model call: %d", round)
 				}
 				// Legacy metadata is deliberately incorrect. Go owns the actual
 				// observed-tool record; the answer still has to pass grounding.
@@ -1021,46 +754,41 @@ func TestAgentLoopUsesStructuredPartialEvidenceWithoutModelCitations(t *testing.
 				return completedTool(ToolResult{CallID: call.ID, Name: tc.name, Content: tc.content}), nil
 			}
 			got, err := service.runAgentLoopWithSteps(context.Background(), Request{Source: SourceHTTPAsk, Question: tc.question}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: tc.question}, state, model, tool)
-			if err != nil || got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 3 || got.Budget.ToolCallsUsed != 1 || got.Budget.ValidationFailures != 0 || got.Confidence != "medium" || len(got.ToolsUsed) != 1 || got.ToolsUsed[0] != tc.name || len(got.Evidence) != 1 || got.Evidence[0].Outcome != EvidencePartial || !strings.Contains(strings.Join(got.Uncertainty, " "), "partial") {
+			if err != nil || got.Budget.Outcome != "answered" || got.Budget.RoundsUsed != 2 || got.Budget.ToolCallsUsed != 1 || got.Budget.ValidationFailures != 0 || got.Confidence != "medium" || len(got.ToolsUsed) != 1 || got.ToolsUsed[0] != tc.name || len(got.Evidence) != 1 || got.Evidence[0].Outcome != EvidencePartial || !strings.Contains(strings.Join(got.Uncertainty, " "), "partial") {
 				t.Fatalf("partial evidence was discarded or overstated: %+v err=%v", got, err)
 			}
 		})
 	}
 }
 
-func TestAgentLoopCompactsOneGroundingRepair(t *testing.T) {
+func TestAgentLoopKeepsToolChoiceAfterValidationFailure(t *testing.T) {
 	service := &Service{tools: markerToolExecutor{}}
 	state := testAgentState(defaultTestBudget())
+	state.Definitions = append(state.Definitions, ToolDefinition{Type: "function", Function: ToolFunction{Name: "get_cluster_health", Parameters: map[string]any{"type": "object", "additionalProperties": false}}})
 	model := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
-		if round == 1 {
+		switch round {
+		case 1:
 			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "one", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: "{}"}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
-		}
-		if round == 2 {
-			if len(request.Tools) == 0 || request.ResponseFormat != nil {
-				t.Fatalf("expected collection phase without synthesis schema: %+v", request)
+		case 2:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Pod 'apps/fake' failed.","confidence":"high","uncertainty":[],"recommended_action":"Inspect it."}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		case 3:
+			if len(request.Tools) != 2 || request.ToolChoice != "auto" || request.ResponseFormat != nil {
+				t.Fatalf("validation failure forced synthesis: %+v", request)
 			}
-			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete."}, Usage: TokenUsage{TotalTokens: 10}}, nil
+			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "health", Type: "function", Function: ToolCallFunction{Name: "get_cluster_health", Arguments: "{}"}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		default:
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Observed Pod apps/real; cluster reports healthy.","confidence":"medium","uncertainty":["Workload listing was truncated."],"recommended_action":"Review the observed Pod and retained cluster health."}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 		}
-		if round == 4 {
-			if len(request.Tools) != 0 || request.ToolChoice != "none" || !strings.Contains(request.Messages[len(request.Messages)-1].Content, "unobserved resource") {
-				t.Fatalf("repair was not compact synthesis: %+v", request)
-			}
-			for _, message := range request.Messages {
-				if message.Role == "assistant" || message.Role == "tool" {
-					t.Fatalf("rejected transcript retained: %+v", request)
-				}
-			}
-		}
-		if round > 4 {
-			t.Fatal("unbounded final-answer repair")
-		}
-		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Pod 'apps/fake' failed in round ` + string(rune('0'+round)) + `.","confidence":"high","uncertainty":[],"recommended_action":"Inspect it."}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
 	}
 	tool := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
-		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"items":[{"namespace":"apps","name":"real"}],"truncated":true}}`}), nil
+		content := `{"ok":true,"result":{"items":[{"namespace":"apps","name":"real"}],"truncated":true}}`
+		if call.Function.Name == "get_cluster_health" {
+			content = `{"ok":true,"result":{"status":"healthy"}}`
+		}
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: content}), nil
 	}
 	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, state, model, tool)
-	if err != nil || got.Budget.Outcome == "answered" || got.Budget.StopReason != "no_progress" || got.Budget.SynthesisCompactions != 2 || got.Budget.ValidationFailures != 2 || got.Budget.RoundsUsed != 4 || strings.Contains(got.Answer, "apps/fake") {
-		t.Fatalf("invalid repair was accepted or retried: %+v err=%v", got, err)
+	if err != nil || got.Budget.Outcome != "answered" || got.Budget.ValidationFailures != 1 || got.Budget.ToolCallsUsed != 2 || got.Budget.RoundsUsed != 4 || strings.Contains(got.Answer, "apps/fake") {
+		t.Fatalf("model could not recover through available tools: %+v err=%v", got, err)
 	}
 }

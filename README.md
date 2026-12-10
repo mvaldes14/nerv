@@ -19,7 +19,7 @@ NERV starts the same investigation workflow from two inputs:
 - client-go informers for sustained Pod, workload, and optional Flux reconciliation failures
 - the embedded private operator UI at `/`
 
-For non-suppressed work, typed queries and exact-target diagnostic plans run deterministic reads. The bounded durable agent loop handles other questions and chooses approved read-only tools for cluster health, status, events, logs, owner chains, nodes, Flux reconciliation, Service backend dependencies, and optional Kubernetes Metrics API utilization. Operator questions receive local `investigate` decision; alerts and autonomous detections optionally use Decision Gateway for disposition; an unavailable gateway falls back to local investigation. Every model round and tool execution is separate DBOS checkpoint. NERV persists executed evidence, structured finding, budget accounting, and Gotify notification.
+Every non-suppressed request runs through one bounded durable model/tool loop. The model receives request context and approved read-only tool schemas, chooses whether to answer or collect evidence, and can correlate multiple tools. Go validates and executes tools, preserves evidence provenance and completeness, and enforces configured execution budgets. Operator questions receive local `investigate` decision; alerts and autonomous detections optionally use Decision Gateway for disposition; an unavailable gateway falls back to local investigation. Each model round and tool execution is a DBOS checkpoint. NERV persists evidence, structured finding, budget accounting, and Gotify notification.
 
 ```text
 question or alert

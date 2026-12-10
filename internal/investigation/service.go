@@ -39,17 +39,6 @@ type Target struct {
 	Container string `json:"container,omitempty"`
 }
 
-func requiresHistoricalRestartCapabilityGap(question string, definitions []ToolDefinition) bool {
-	return isStandaloneHistoricalRestartMetric(question) && !hasHistoricalRestartDataSource(definitions)
-}
-
-func configuredToolDefinitions(tools ToolExecutor) []ToolDefinition {
-	if tools == nil {
-		return nil
-	}
-	return tools.Definitions()
-}
-
 type Evidence struct {
 	// Ordinal is zero-based in durable Finding.Evidence; operator trigger uses 0.
 	Ordinal       int             `json:"ordinal,omitempty"`
@@ -104,13 +93,11 @@ type QualityCandidate struct {
 }
 
 type QualityReview struct {
-	Gap                   string `json:"gap,omitempty"`
-	RequiredTool          string `json:"required_tool,omitempty"`
-	ToolSelectionProvided bool   `json:"tool_selection_provided,omitempty"`
-	Accepted              bool   `json:"accepted"`
-	Feedback              string `json:"feedback,omitempty"`
-	Provider              string `json:"provider,omitempty"`
-	RequestID             string `json:"request_id,omitempty"`
+	Gap       string `json:"gap,omitempty"`
+	Accepted  bool   `json:"accepted"`
+	Feedback  string `json:"feedback,omitempty"`
+	Provider  string `json:"provider,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
 }
 
 type QualityReviewer interface {
@@ -216,14 +203,6 @@ const (
 	MaxIncidentOffset    = 10000
 )
 
-type LLM interface {
-	Generate(ctx context.Context, prompt string, evidence []Evidence) (answer string, provider string, model string, err error)
-}
-
-type Collector interface {
-	Collect(ctx context.Context, req Request) ([]Evidence, error)
-}
-
 type DecisionEngine interface {
 	Evaluate(ctx context.Context, req Request, evidence []Evidence) (Decision, error)
 }
@@ -291,13 +270,11 @@ type Notifier interface {
 
 type Dependencies struct {
 	DBOS             dbos.Context
-	LLM              LLM
-	Collector        Collector
+	LLM              AgentLLM
 	Tools            ToolExecutor
 	AgentBudget      AgentBudget
 	Decision         DecisionEngine
 	QualityReviewer  QualityReviewer
-	QueryClassifier  QueryClassifier
 	Store            Store
 	Notifier         Notifier
 	AgentProvider    string
@@ -308,13 +285,11 @@ type Dependencies struct {
 
 type Service struct {
 	dbos             dbos.Context
-	llm              LLM
-	collector        Collector
+	agent            AgentLLM
 	tools            ToolExecutor
 	agentBudget      AgentBudget
 	decision         DecisionEngine
 	qualityReviewer  QualityReviewer
-	queryClassifier  QueryClassifier
 	store            Store
 	notifier         Notifier
 	agentProvider    string
@@ -343,27 +318,19 @@ func NewService(deps Dependencies) (*Service, error) {
 	}
 	budget := deps.AgentBudget
 	if budget.MaxRounds == 0 {
-		budget = AgentBudget{MaxRounds: 4, MaxToolCalls: 6, Timeout: 75 * time.Second, MaxTokens: 12000, ToolConcurrency: 2, ModelTimeout: 30 * time.Second, ToolTimeout: 30 * time.Second, MaxEvidenceBytes: 32 * 1024}
+		budget = AgentBudget{MaxRounds: 4, MaxToolCalls: 6, Timeout: 75 * time.Second, MaxTokens: 12000, FinalAnswerTokenReserve: 2048, ToolConcurrency: 2, ModelTimeout: 30 * time.Second, ToolTimeout: 30 * time.Second, MaxEvidenceBytes: 32 * 1024}
 	}
 	admission := deps.AdmissionPolicy
 	if admission.MaxConcurrent == 0 {
 		admission = AdmissionPolicy{MaxConcurrent: 2, LeaseTTL: 10 * time.Minute, AskPerMinute: 6, AlertPerMinute: 30, DetectorPerMinute: 30, DailyMaxTokens: 240000}
 	}
-	queryClassifier := deps.QueryClassifier
-	if queryClassifier == nil {
-		if agentLLM, ok := deps.LLM.(AgentLLM); ok {
-			queryClassifier = newLLMQueryClassifier(agentLLM)
-		}
-	}
 	s := &Service{
 		dbos:             deps.DBOS,
-		llm:              deps.LLM,
-		collector:        deps.Collector,
+		agent:            deps.LLM,
 		tools:            deps.Tools,
 		agentBudget:      budget,
 		decision:         decision,
 		qualityReviewer:  deps.QualityReviewer,
-		queryClassifier:  queryClassifier,
 		store:            deps.Store,
 		notifier:         notifier,
 		agentProvider:    deps.AgentProvider,
@@ -583,17 +550,8 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 	}
 	incidentPersisted = true
 
-	evidence, err := dbos.RunAsStep(ctx, func(stepCtx context.Context) ([]Evidence, error) {
-		base := []Evidence{{Source: req.Source, Summary: triggerSummary(req)}}
-		if _, bounded := s.llm.(AgentLLM); bounded || s.collector == nil {
-			return base, nil
-		}
-		collected, collectErr := s.collector.Collect(telemetry.WithSpan(stepCtx, agentCtx), req)
-		if collectErr != nil {
-			base = append(base, Evidence{Source: "kubernetes", Summary: "evidence collection failed: " + collectErr.Error()})
-			return base, nil
-		}
-		return append(base, collected...), nil
+	evidence, err := dbos.RunAsStep(ctx, func(context.Context) ([]Evidence, error) {
+		return []Evidence{{Source: req.Source, Summary: triggerSummary(req)}}, nil
 	}, dbos.WithStepName("prepare-trigger-evidence"), dbos.WithStepMaxRetries(2))
 	if err != nil {
 		return Finding{}, err
@@ -606,102 +564,20 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 		return Finding{}, err
 	}
 
-	historicalRestartGap := requiresHistoricalRestartCapabilityGap(req.Question, configuredToolDefinitions(s.tools))
-	classification := QueryClassification{Intent: QueryIntentUnknown}
-	classificationAttempted := !historicalRestartGap && s.queryClassifier != nil && (req.Source == SourceHTTPAsk || req.Source == SourceCLI)
-	if classificationAttempted {
-		classification, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (QueryClassification, error) {
-			classified, classifyErr := s.queryClassifier.Classify(telemetry.WithSpan(stepCtx, agentCtx), req)
-			if classifyErr != nil {
-				classified.Intent = QueryIntentUnknown
-				classified.Recognized = false
-				classified.FailureReason = "classifier_error"
-				return classified, nil
-			}
-			return classified, nil
-		}, dbos.WithStepName("classify-typed-query"), dbos.WithStepMaxRetries(2))
-		if err != nil {
-			return Finding{}, err
-		}
-	}
-	diagnostic, useDiagnostic := prepareDiagnosticPlan(req, classification, s.tools != nil, s.agentBudget.MaxEvidenceBytes)
-	classification, _, classificationOutcome, useTypedQuery := prepareTypedQuery(req, classification, s.tools != nil, s.agentBudget.MaxEvidenceBytes)
-	if useDiagnostic && classificationAttempted {
-		classificationOutcome = "recognized"
-	}
-	if historicalRestartGap {
-		classificationOutcome = "historical_restart_data_unavailable"
+	decision, err := dbos.RunAsStep(ctx, func(stepCtx context.Context) (Decision, error) {
+		return s.decision.Evaluate(stepCtx, req, evidence)
+	}, dbos.WithStepName("decision-gateway"), dbos.WithStepMaxRetries(2))
+	if err != nil {
+		return Finding{}, err
 	}
 
-	decision := Decision{}
 	var generation Generation
-	executionMode := "agent"
-	if historicalRestartGap {
-		executionMode = "capability_gap"
-	} else if classificationAttempted && !useTypedQuery {
-		executionMode = "agent_fallback"
-	}
-	if historicalRestartGap {
-		decision = Decision{Action: "investigate", Reason: "No approved historical restart-counter source is available."}
-	} else if useTypedQuery {
-		generation, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (Generation, error) {
-			toolCtx, cancel := context.WithTimeout(telemetry.WithSpan(stepCtx, agentCtx), s.agentBudget.ToolTimeout)
-			defer cancel()
-			_, typedGeneration, _, executed := ExecuteTypedQuery(toolCtx, req, classification, s.tools, s.agentBudget.MaxEvidenceBytes)
-			if !executed {
-				return Generation{}, fmt.Errorf("prepared typed query could not be executed")
-			}
-			return typedGeneration, nil
-		}, dbos.WithStepName("execute-typed-query"), dbos.WithStepMaxRetries(2))
-		if err != nil {
-			return Finding{}, err
-		}
-		generation.Budget.MaxTokens = s.agentBudget.MaxTokens
-		generation.Budget.TimeoutMillis = (s.agentBudget.ModelTimeout + s.agentBudget.ToolTimeout).Milliseconds()
-		generation.Budget.CostUSD, generation.Budget.CostAccounting = calculateCost(s.agentBudget, generation.Budget.InputTokens, generation.Budget.OutputTokens)
-		for i := range generation.Evidence {
-			generation.Evidence[i].Ordinal = len(evidence) + i
-		}
-		evidence = append(evidence, generation.Evidence...)
-		_, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
-			return "persisted", s.store.SaveEvidence(stepCtx, req.ID, evidence)
-		}, dbos.WithStepName("persist-typed-query-evidence"), dbos.WithStepMaxRetries(3))
-		if err != nil {
-			return Finding{}, err
-		}
-		decision = Decision{Action: "query", Reason: "recognized read-only typed query", Provider: classification.Provider, RequestID: classification.RequestID}
-		executionMode = "typed_query"
-	} else {
-		decision, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (Decision, error) {
-			return s.decision.Evaluate(stepCtx, req, evidence)
-		}, dbos.WithStepName("decision-gateway"), dbos.WithStepMaxRetries(2))
-		if err != nil {
-			return Finding{}, err
-		}
-	}
-
-	if executionMode == "typed_query" {
-		// Deterministic typed result already rendered.
-	} else if decision.Action == "suppress" {
+	executionMode := "unified_agent"
+	if decision.Action == "suppress" {
 		executionMode = "suppressed"
 		generation = Generation{Answer: suppressionAnswer(decision), Confidence: "unknown", Provider: decision.Provider}
-	} else if useDiagnostic {
-		executionMode = "diagnostic_workflow"
-		generation, err = s.runDiagnosticWorkflow(ctx, agentCtx, diagnostic, classification)
-		if err != nil {
-			return Finding{}, err
-		}
-		evidence = append(evidence, generation.Evidence...)
-		_, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
-			return "persisted", s.store.SaveEvidence(stepCtx, req.ID, evidence)
-		}, dbos.WithStepName("persist-diagnostic-evidence"), dbos.WithStepMaxRetries(3))
-		if err != nil {
-			return Finding{}, err
-		}
-	} else if historicalRestartGap {
-		generation = historicalRestartCapabilityFinding()
-	} else if agentLLM, ok := s.llm.(AgentLLM); ok {
-		generation, err = s.runAgentLoop(ctx, agentCtx, agentLLM, req, decision, evidence[0], classification)
+	} else {
+		generation, err = s.runAgentLoop(ctx, agentCtx, s.agent, req, decision, evidence[0])
 		if err != nil {
 			return Finding{}, err
 		}
@@ -712,21 +588,10 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 		if err != nil {
 			return Finding{}, err
 		}
-	} else {
-		generation, err = dbos.RunAsStep(ctx, func(stepCtx context.Context) (Generation, error) {
-			answer, provider, model, generateErr := s.llm.Generate(telemetry.WithSpan(stepCtx, agentCtx), buildPrompt(req, decision), evidence)
-			return Generation{Answer: answer, Confidence: "unknown", Provider: provider, Model: model}, generateErr
-		}, dbos.WithStepName("agentgateway-llm"), dbos.WithStepMaxRetries(2))
-		if err != nil {
-			return Finding{}, err
-		}
 	}
 
 	if generation.Budget.ExecutionMode == "" {
 		generation.Budget.ExecutionMode = executionMode
-	}
-	if classificationAttempted {
-		applyClassificationBudget(&generation.Budget, classification, classificationOutcome)
 	}
 	finding, err = dbos.RunAsStep(ctx, func(context.Context) (Finding, error) {
 		confidence := generation.Confidence
@@ -880,10 +745,6 @@ func normalizeRequest(req Request) Request {
 }
 
 func workflowID(req Request) string { return "incident-" + req.ID }
-
-func buildPrompt(req Request, decision Decision) string {
-	return fmt.Sprintf("Investigate this Kubernetes/SRE incident using only supplied evidence. Decision action: %s. Question: %s. Return concise diagnosis, evidence, uncertainty, and recommended next action.", decision.Action, req.Question)
-}
 
 func triggerSummary(req Request) string {
 	parts := []string{req.Question}

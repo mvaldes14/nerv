@@ -94,7 +94,7 @@ func buildService(ctx context.Context, cfg config.Config, logger *slog.Logger) (
 		return nil, nil, nil, nil, fmt.Errorf("create DBOS context: %w", err)
 	}
 
-	var provider investigation.LLM
+	var provider investigation.AgentLLM
 	if cfg.LLMProvider == "echo" {
 		provider = llm.NewEchoProvider("echo", cfg.LLMModel)
 	} else {
@@ -103,14 +103,12 @@ func buildService(ctx context.Context, cfg config.Config, logger *slog.Logger) (
 		provider = client
 	}
 
-	var collector investigation.Collector
 	var toolExecutor investigation.ToolExecutor
 	kubeClient, err := k8stools.New(cfg.Kubeconfig)
 	if err != nil {
 		logger.Warn("Kubernetes tools disabled", "error", err)
 	} else {
 		kubeClient.ConfigureAgentTools(cfg.AgentMaxToolOutputBytes, 1000)
-		collector = kubeClient
 		toolExecutor = kubeClient
 	}
 
@@ -130,22 +128,22 @@ func buildService(ctx context.Context, cfg config.Config, logger *slog.Logger) (
 	}
 
 	svc, err := investigation.NewService(investigation.Dependencies{
-		DBOS:      dbosCtx,
-		LLM:       provider,
-		Collector: collector,
-		Tools:     toolExecutor,
+		DBOS:  dbosCtx,
+		LLM:   provider,
+		Tools: toolExecutor,
 		AgentBudget: investigation.AgentBudget{
-			MaxRounds:        cfg.AgentMaxRounds,
-			MaxToolCalls:     cfg.AgentMaxToolCalls,
-			Timeout:          cfg.AgentTimeout,
-			MaxTokens:        cfg.AgentMaxTokens,
-			ToolConcurrency:  cfg.AgentToolConcurrency,
-			ModelTimeout:     cfg.AgentModelTimeout,
-			ToolTimeout:      cfg.AgentToolTimeout,
-			MaxEvidenceBytes: cfg.AgentMaxEvidenceBytes,
-			MaxCostUSD:       cfg.AgentMaxCostUSD,
-			InputPricePerM:   cfg.AgentInputPricePerMTokens,
-			OutputPricePerM:  cfg.AgentOutputPricePerMTokens,
+			MaxRounds:               cfg.AgentMaxRounds,
+			MaxToolCalls:            cfg.AgentMaxToolCalls,
+			Timeout:                 cfg.AgentTimeout,
+			MaxTokens:               cfg.AgentMaxTokens,
+			FinalAnswerTokenReserve: cfg.AgentFinalAnswerReserveTokens,
+			ToolConcurrency:         cfg.AgentToolConcurrency,
+			ModelTimeout:            cfg.AgentModelTimeout,
+			ToolTimeout:             cfg.AgentToolTimeout,
+			MaxEvidenceBytes:        cfg.AgentMaxEvidenceBytes,
+			MaxCostUSD:              cfg.AgentMaxCostUSD,
+			InputPricePerM:          cfg.AgentInputPricePerMTokens,
+			OutputPricePerM:         cfg.AgentOutputPricePerMTokens,
 		},
 		Decision:         decisionEngine,
 		QualityReviewer:  qualityReviewer,

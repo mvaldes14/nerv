@@ -55,8 +55,7 @@ func TestQualityReviewMapsRetryAndFeedback(t *testing.T) {
 	}
 }
 
-func TestQualityReviewV3SelectsOnlyAvailableNextTool(t *testing.T) {
-	candidate := investigation.QualityCandidate{AvailableTools: []investigation.ToolCapability{{Name: "list_workloads"}, {Name: "get_resource_utilization"}}}
+func TestQualityReviewV3DoesNotRouteToolSelection(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/decisions/investigation-quality/versions/v3:execute" {
 			t.Errorf("unexpected path %s", r.URL.Path)
@@ -66,36 +65,9 @@ func TestQualityReviewV3SelectsOnlyAvailableNextTool(t *testing.T) {
 	defer server.Close()
 
 	client := NewQualityClient(server.URL, "", "investigation-quality", "v3", time.Second)
-	review, err := client.Review(context.Background(), candidate)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if review.Accepted || !review.ToolSelectionProvided || review.RequiredTool != "get_resource_utilization" {
-		t.Fatalf("unexpected v3 review: %#v", review)
-	}
-}
-
-func TestQualityReviewV3RequiresToolDecision(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"results":{"verdict":{"choice":"retry"},"gap":{"choice":"insufficient_evidence"}}}`))
-	}))
-	defer server.Close()
-	client := NewQualityClient(server.URL, "", "investigation-quality", "v3", time.Second)
-	_, err := client.Review(context.Background(), investigation.QualityCandidate{})
-	if err == nil || !strings.Contains(err.Error(), "missing required_tool") {
-		t.Fatalf("error=%v, want missing required_tool", err)
-	}
-}
-
-func TestQualityReviewV3RejectsUnavailableTool(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"results":{"verdict":{"choice":"retry"},"gap":{"choice":"insufficient_evidence"},"required_tool":{"choice":"exec"}}}`))
-	}))
-	defer server.Close()
-	client := NewQualityClient(server.URL, "", "investigation-quality", "v3", time.Second)
-	_, err := client.Review(context.Background(), investigation.QualityCandidate{AvailableTools: []investigation.ToolCapability{{Name: "get_resource_utilization"}}})
-	if err == nil || !strings.Contains(err.Error(), "unavailable tool") {
-		t.Fatalf("error=%v, want unavailable tool", err)
+	review, err := client.Review(context.Background(), investigation.QualityCandidate{AvailableTools: []investigation.ToolCapability{{Name: "list_workloads"}}})
+	if err != nil || review.Accepted || review.Gap != "unanswered_question" {
+		t.Fatalf("unexpected v3 review: %#v err=%v", review, err)
 	}
 }
 

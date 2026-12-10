@@ -14,7 +14,7 @@ func TestLoadAgentDefaultsAndFallbackDisabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.AgentMaxRounds != 4 || cfg.AgentMaxToolCalls != 6 || cfg.AgentMaxTokens != 12000 || cfg.AgentToolConcurrency != 2 {
+	if cfg.AgentMaxRounds != 4 || cfg.AgentMaxToolCalls != 6 || cfg.AgentMaxTokens != 12000 || cfg.AgentFinalAnswerReserveTokens != 2048 || cfg.AgentToolConcurrency != 2 {
 		t.Fatalf("unexpected defaults: %#v", cfg)
 	}
 	if cfg.NotificationDebounce.String() != "2m0s" {
