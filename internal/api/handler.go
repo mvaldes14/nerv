@@ -15,6 +15,7 @@ import (
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
+	"github.com/mvaldes14/nerv/internal/config"
 	"github.com/mvaldes14/nerv/internal/detection"
 	"github.com/mvaldes14/nerv/internal/investigation"
 	"github.com/mvaldes14/nerv/internal/remediation"
@@ -43,20 +44,24 @@ type remediationService interface {
 }
 
 type Dependencies struct {
-	Service     investigationService
-	Remediation remediationService
-	AuthToken   string
-	AskTimeout  time.Duration
-	Logger      *slog.Logger
+	Dashboard          func(context.Context) (investigation.DashboardUsage, error)
+	DashboardSettings []config.OperationalSetting
+	Service            investigationService
+	Remediation        remediationService
+	AuthToken          string
+	AskTimeout         time.Duration
+	Logger             *slog.Logger
 }
 
 type Handler struct {
-	mux         *http.ServeMux
-	service     investigationService
-	remediation remediationService
-	authToken   string
-	logger      *slog.Logger
-	askTimeout  time.Duration
+	dashboard          func(context.Context) (investigation.DashboardUsage, error)
+	dashboardSettings []config.OperationalSetting
+	mux                *http.ServeMux
+	service            investigationService
+	remediation        remediationService
+	authToken          string
+	logger             *slog.Logger
+	askTimeout         time.Duration
 }
 
 func NewHandler(deps Dependencies) http.Handler {
@@ -68,7 +73,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	if askTimeout <= 0 {
 		askTimeout = 90 * time.Second
 	}
-	h := &Handler{mux: http.NewServeMux(), service: deps.Service, remediation: deps.Remediation, authToken: deps.AuthToken, logger: logger, askTimeout: askTimeout}
+	h := &Handler{mux: http.NewServeMux(), service: deps.Service, remediation: deps.Remediation, authToken: deps.AuthToken, logger: logger, askTimeout: askTimeout, dashboard: deps.Dashboard, dashboardSettings: deps.DashboardSettings}
 	h.routes()
 	return otelhttp.NewHandler(h, "nerv.http")
 }
@@ -79,6 +84,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /healthz", h.health)
 	h.mux.HandleFunc("GET /readyz", h.ready)
 	h.mux.Handle("GET /auth/check", h.requireAuth(http.HandlerFunc(h.authCheck)))
+	h.mux.Handle("GET /api/stats", h.requireAuth(http.HandlerFunc(h.getDashboard)))
 	h.mux.Handle("GET /", h.uiHandler())
 	h.mux.Handle("POST /ask", h.requireAuth(http.HandlerFunc(h.ask)))
 	h.mux.Handle("POST /alert", h.requireAuth(http.HandlerFunc(h.alert)))

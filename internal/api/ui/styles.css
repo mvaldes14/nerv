@@ -167,3 +167,12 @@ button.danger { color: #fff; background: #9f2942; border: 1px solid #d65670; }
   .dashboard-metric { padding: 12px; }
   .dashboard-metric > strong { font-size: 1.2rem; }
 }
+
+.dashboard-budget { grid-column: span 2; }
+.dashboard-budget progress { width: 100%; height: 12px; accent-color: var(--good); }
+.dashboard-budget progress.budget-exhausted { accent-color: var(--accent); }
+.dashboard-config-group { padding: 12px 0; border-bottom: 1px solid var(--line); }
+.dashboard-config-group summary { cursor: pointer; color: var(--text); font-weight: 650; }
+@media (max-width: 600px) {
+  .dashboard-budget { grid-column: 1 / -1; }
+}

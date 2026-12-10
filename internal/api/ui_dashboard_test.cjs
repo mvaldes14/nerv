@@ -11,6 +11,7 @@ class Element {
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; this.value = ''; }
   reset() {}
+  setAttribute(key, value) { this[key] = value; }
 }
 
 function harness() {
@@ -32,84 +33,79 @@ function harness() {
   const source = fs.readFileSync(path.join(__dirname, 'ui/app.js'), 'utf8');
   const setup = source.slice(0, source.indexOf("  $('#auth-form').addEventListener"));
   vm.runInContext(setup + `
-    globalThis.dashboardTest = {summarizeDashboard, renderDashboard, loadDashboard,
+    globalThis.dashboardTest = {renderDashboard, loadDashboard,
       resetOperatorState, saveToken, setApi: fn => { api = fn; }};
   })();`, context);
   return {...context.dashboardTest, document};
 }
 
-const day = '2026-12-10T20:00:00Z';
-const prior = '2026-12-09T20:00:00Z';
-const item = (id, source, status) => ({id, source, status, created_at: day, updated_at: '2026-12-10T20:00:04Z'});
-const a = item('a', 'http.ask', 'completed');
-const b = item('b', 'kubernetes.detector', 'completed');
-const c = item('c', 'http.alert', 'failed');
-const detail = (incident, created_at, total_tokens, evidence, tools_used = []) => ({
-  incident, finding: {created_at, provider: 'agentgateway', model: 'sol',
-    budget: {total_tokens, max_tokens: 24000}, tools_used}, evidence
-});
+const snapshot = {
+  usage: {
+    observed_at:'2026-12-10T20:00:00Z', reset_at:'2026-12-11T00:00:00Z', window_start:'2026-12-04T00:00:00Z',
+    daily_tokens:850, daily_token_limit:1000, remaining_tokens:150, active:1, active_limit:2,
+    daily_cost:0, daily_cost_limit:0,
+    activity:{asked:100,other_investigations:20,completed:110,incident_completed:15,inconclusive:8,failed:2,other:0,mean_elapsed_seconds:4,elapsed_count:120},
+    models:[{provider:'agentgateway',model:'sol',findings:5,input_tokens:100,output_tokens:20,total_tokens:120}],
+    tools:[{name:'list_workloads',investigations:4,recorded_results:5,estimated_evidence_tokens:100}]
+  },
+  settings:[{group:'Admission',key:'NERV_ADMISSION_DAILY_MAX_TOKENS',value:1000},{group:'Routing',key:'NERV_AGENTGATEWAY_URL',value:true}]
+};
 
-test('counts history, UTC recorded tokens and distinct tool use without double counting', () => {
-  const {summarizeDashboard} = harness();
-  const data = summarizeDashboard([a,b,c], [
-    detail(a, day, 100, [{source:'tool.list_workloads',summary:'abc'}, {source:'tool.list_workloads',summary:'é'}], ['list_workloads','describe_resource']),
-    detail(b, prior, 200, [{source:'tool.list_workloads',summary:'abc'}], ['list_workloads']),
-    {incident:c,evidence:[{source:'tool.describe_resource',summary:'abc'}]}
-  ], new Date(day));
-  assert.equal(data.counts.asked, 1);
-  assert.equal(data.counts.completed, 2);
-  assert.equal(data.counts.incidentCompleted, 1);
-  assert.equal(data.counts.failed, 1);
-  assert.equal(data.tokensToday, 100);
-  assert.equal(data.models[0].tokens, 300);
-  assert.equal(data.tools[0].name, 'list_workloads');
-  assert.equal(data.tools[0].investigations, 2);
-  assert.equal(data.tools[0].results, 3);
-  assert.equal(data.tools[0].evidenceTokens, 3);
-  assert.equal(data.tools[1].investigations, 2);
-  assert.equal(data.elapsedCount, 3);
-  assert.equal(data.elapsedTotal, 12000);
-});
-
-test('empty and partial snapshots do not invent settings or claim complete coverage', () => {
+test('shows the actual daily accounting, retained history, and safe settings', () => {
   const {renderDashboard,document} = harness();
-  renderDashboard([a], [], true, 1);
+  renderDashboard(snapshot);
   const output = document.querySelector('#dashboard-content').textContent;
-  for (const value of ['older history excluded','1 failed to load','Not exposed','Not recorded','not confirmed resolved']) {
+  for (const value of ['150 remaining','850 used / 1,000','Questions asked','100','Incident investigations completed','not confirmed resolved','list_workloads','sol','NERV_ADMISSION_DAILY_MAX_TOKENS','Configured','in-flight tokens','Individual tool durations are not recorded']) {
     assert.ok(output.includes(value), value);
   }
 });
 
-test('dashboard uses bounded read-only detail requests and keeps failures visible', async () => {
-  const h = harness();
-  h.saveToken('test-token');
-  let active = 0, peak = 0, reads = 0;
-  h.setApi(async (url, options) => {
-    assert.ok(!options.method || options.method === 'GET');
-    if (url.startsWith('/investigations?')) return {items:Array.from({length:60},(_,i)=>item(String(i),'http.ask','completed')),has_more:true};
-    reads++;
-    active++;
-    peak = Math.max(peak, active);
-    await new Promise(resolve => setImmediate(resolve));
-    active--;
-    if (url.endsWith('/0')) throw Error('missing');
-    return detail(a, day, 100, []);
-  });
-  await h.loadDashboard();
-  assert.equal(reads, 50);
-  assert.ok(peak <= 4);
-  assert.match(h.document.querySelector('#dashboard-content').textContent, /1 failed to load/);
-  assert.match(h.document.querySelector('#dashboard-status').textContent, /Partial snapshot/);
+test('exhausted and unlimited budgets are distinct and no model usage is invented', () => {
+  const {renderDashboard,document} = harness();
+  renderDashboard({...snapshot,usage:{...snapshot.usage,daily_tokens:1200,remaining_tokens:0}});
+  assert.match(document.querySelector('#dashboard-content').textContent,/0 remaining/);
+  renderDashboard({...snapshot,usage:{...snapshot.usage,daily_token_limit:0,remaining_tokens:null,models:[],tools:[]}});
+  assert.match(document.querySelector('#dashboard-content').textContent,/Unlimited/);
+  assert.match(document.querySelector('#dashboard-content').textContent,/No model usage recorded/);
 });
 
-test('disconnect invalidates an outstanding dashboard response', async () => {
+test('uses a single authenticated API read and surfaces read failure', async () => {
+  const h = harness();
+  h.saveToken('test-token');
+  let reads = 0;
+  h.setApi(async (url, options) => {
+    assert.equal(url, '/api/stats');
+    assert.ok(!options.method || options.method === 'GET');
+    assert.ok(options.signal);
+    reads++;
+    return snapshot;
+  });
+  await h.loadDashboard();
+  assert.equal(reads, 1);
+  assert.match(h.document.querySelector('#dashboard-status').textContent,/Snapshot/);
+  h.setApi(async () => {throw Error('stats unavailable');});
+  await h.loadDashboard();
+  assert.match(h.document.querySelector('#dashboard-status').textContent,/stats unavailable/);
+  assert.equal(h.document.querySelector('#dashboard-content').children.length, 0);
+});
+
+test('disconnect and newer refresh invalidate outstanding responses', async () => {
   const h = harness();
   h.saveToken('test-token');
   let finish;
   h.setApi(() => new Promise(resolve => {finish = resolve;}));
   const pending = h.loadDashboard();
   h.resetOperatorState();
-  finish({items:[a],has_more:false});
+  finish(snapshot);
   await pending;
   assert.equal(h.document.querySelector('#dashboard-content').children.length, 0);
+  let finishOld;
+  h.setApi(() => new Promise(resolve => {finishOld = resolve;}));
+  const old = h.loadDashboard();
+  h.setApi(async () => ({...snapshot,usage:{...snapshot.usage,remaining_tokens:25}}));
+  await h.loadDashboard();
+  finishOld(snapshot);
+  await old;
+  assert.match(h.document.querySelector('#dashboard-content').textContent,/25 remaining/);
+  assert.doesNotMatch(h.document.querySelector('#dashboard-content').textContent,/150 remaining/);
 });
