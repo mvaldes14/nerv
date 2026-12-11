@@ -20,7 +20,6 @@ type agentLoopStart struct {
 
 type agentModelStep func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error)
 type agentToolStep func(context.Context, int, time.Duration, ToolCall) (<-chan dbos.StepOutcome[ToolResult], error)
-type agentReviewStep func(context.Context, int, QualityCandidate) (QualityReview, error)
 
 func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, client AgentLLM, req Request, decision Decision, trigger Evidence) (Generation, error) {
 	configuredDefinitions := []ToolDefinition(nil)
@@ -61,21 +60,7 @@ func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, c
 			return s.tools.Execute(toolCtx, call), nil
 		}, dbos.WithStepName(fmt.Sprintf("execute-tool-%02d", ordinal)))
 	}
-	var reviewStep agentReviewStep
-	if s.qualityReviewer != nil {
-		reviewStep = func(parent context.Context, round int, candidate QualityCandidate) (QualityReview, error) {
-			return dbos.RunAsStep(ctx, func(stepCtx context.Context) (QualityReview, error) {
-				reviewCtx := telemetry.WithSpan(stepCtx, parent)
-				if deadline, ok := parent.Deadline(); ok {
-					var cancel context.CancelFunc
-					reviewCtx, cancel = context.WithDeadline(reviewCtx, deadline)
-					defer cancel()
-				}
-				return s.qualityReviewer.Review(reviewCtx, candidate)
-			}, dbos.WithStepName(fmt.Sprintf("quality-gate-round-%02d", round)), dbos.WithStepMaxRetries(2))
-		}
-	}
-	return s.runAgentLoopWithSteps(workflowSpan, req, decision, trigger, state, modelStep, toolStep, reviewStep)
+	return s.runAgentLoopWithSteps(workflowSpan, req, decision, trigger, state, modelStep, toolStep)
 }
 
 func estimateRequestTokens(request AgentRequest) int {
@@ -90,7 +75,7 @@ func estimateRequestTokens(request AgentRequest) int {
 	return (len(encoded)+2)/3 + len(request.Messages)*4 + 32
 }
 
-func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Request, decision Decision, trigger Evidence, state agentLoopStart, modelStep agentModelStep, toolStep agentToolStep, reviewSteps ...agentReviewStep) (generation Generation, loopErr error) {
+func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Request, decision Decision, trigger Evidence, state agentLoopStart, modelStep agentModelStep, toolStep agentToolStep) (generation Generation, loopErr error) {
 	startedAt, limits, definitions := state.StartedAt, state.Budget, state.Definitions
 	systemPrompt := agentSystemPrompt()
 	agentCtx, agentSpan := telemetry.StartAgent(workflowSpan, s.agentProvider, s.agentModel, limits.MaxRounds, limits.MaxToolCalls, limits.MaxTokens)
@@ -116,17 +101,11 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 	seenAttempts := map[string]bool{}
 	seenTools := map[string]bool{}
 	allowedTools := make(map[string]bool, len(definitions))
-	capabilities := make([]ToolCapability, 0, len(definitions))
 	for _, definition := range definitions {
 		allowedTools[definition.Function.Name] = true
-		capabilities = append(capabilities, ToolCapability{Name: definition.Function.Name, Description: definition.Function.Description})
 	}
 	seenCallIDs := map[string]bool{}
 	seenCalls := map[string]bool{}
-	var reviewStep agentReviewStep
-	if len(reviewSteps) > 0 {
-		reviewStep = reviewSteps[0]
-	}
 	lastProvider, lastModel := s.agentProvider, s.agentModel
 	lastRejectedCandidate := ""
 	lastRejectedToolCount := -1
@@ -139,7 +118,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		budget.StopReason = reason
 		budget.Outcome = "inconclusive"
 		switch reason {
-		case "model_error", "quality_review_error", "tool_error":
+		case "model_error", "tool_error":
 			budget.Outcome = "execution_failed"
 		case "time_limit", "token_limit", "token_limit_evidence_required", "cost_limit", "round_limit":
 			budget.Outcome = "budget_exhausted"
@@ -342,41 +321,6 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				instruction := "Return only a complete grounded structured finding or request approved tools."
 				messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("Previous response failed final-answer validation: %v. %s", parseErr, instruction)})
 				continue
-			}
-			if reviewStep != nil && decision.ReviewRequired {
-				remaining := limits.Timeout - time.Since(startedAt)
-				if remaining <= 0 {
-					return stop("time_limit"), nil
-				}
-				reviewCtx, cancel := context.WithTimeout(agentCtx, remaining)
-				reviewEvidence := append([]Evidence{trigger}, visibleEvidence...)
-				review, reviewErr := reviewStep(reviewCtx, round, QualityCandidate{
-					Question: req.Question, Source: req.Source, Action: decision.Action,
-					Answer: answer.Answer, Confidence: answer.Confidence, Uncertainty: answer.Uncertainty,
-					RecommendedAction: answer.RecommendedAction, EvidenceUsed: answer.EvidenceUsed, ToolsUsed: visibleTools, Evidence: reviewEvidence,
-					AvailableTools: capabilities,
-				})
-				cancel()
-				if reviewErr != nil {
-					budget.QualityReviewFailures++
-					return stop("quality_review_error"), nil
-				}
-				if time.Since(startedAt) >= limits.Timeout {
-					return stop("time_limit"), nil
-				}
-				budget.QualityReviews++
-				budget.QualityProvider = review.Provider
-				budget.QualityRequestID = review.RequestID
-				if !review.Accepted {
-					budget.QualityRejections++
-					lastRejectedCandidate, lastRejectedToolCount = candidateText, budget.ToolCallsUsed
-					feedback := strings.TrimSpace(review.Feedback)
-					if feedback == "" {
-						feedback = "Decision Gateway judged the finding unsatisfactory. Gather stronger evidence or produce a more conclusive grounded answer."
-					}
-					messages = append(messages, AgentMessage{Role: "user", Content: "Decision Gateway rejected the candidate finding: " + feedback})
-					continue
-				}
 			}
 			cost, accounting := calculateCost(limits, budget.InputTokens, budget.OutputTokens)
 			budget.CostUSD, budget.CostAccounting = cost, accounting

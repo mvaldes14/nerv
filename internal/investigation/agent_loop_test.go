@@ -495,55 +495,6 @@ func TestAgentLoopStillRejectsUnobservedResourceWithoutModelProvenance(t *testin
 	}
 }
 
-func TestAgentLoopRetriesDecisionGatewayRejectedFinding(t *testing.T) {
-	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
-	modelCalls := 0
-	modelStep := func(_ context.Context, _ int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
-		modelCalls++
-		switch modelCalls {
-		case 1:
-			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "pods", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
-		case 2:
-			if len(request.Tools) == 0 || request.ResponseFormat != nil {
-				t.Fatalf("expected collection phase without synthesis schema: %+v", request)
-			}
-			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete."}, Usage: TokenUsage{TotalTokens: 10}}, nil
-		case 3:
-			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The Pod is Running and Ready.","confidence":"medium","uncertainty":[],"recommended_action":"Monitor it.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
-		default:
-			conversation := ""
-			for _, message := range request.Messages {
-				conversation += message.Content + "\n"
-			}
-			if !strings.Contains(conversation, "does not directly answer") {
-				t.Fatalf("quality feedback missing: %#v", request.Messages)
-			}
-			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"The inspected Pod is Running and Ready.","confidence":"high","uncertainty":[],"recommended_action":"No immediate action; continue monitoring.","evidence_used":["list_workloads"]}`}, Usage: TokenUsage{TotalTokens: 10}}, nil
-		}
-	}
-	toolStep := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
-		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":[{"namespace":"apps","name":"n8n-0","phase":"Running","ready":true}]}`}), nil
-	}
-	reviews := 0
-	reviewStep := func(_ context.Context, _ int, _ QualityCandidate) (QualityReview, error) {
-		reviews++
-		if reviews == 1 {
-			return QualityReview{Accepted: false, Feedback: "Candidate does not directly answer the incident question.", Provider: "laya", RequestID: "review-1"}, nil
-		}
-		return QualityReview{Accepted: true, Provider: "laya", RequestID: "review-2"}, nil
-	}
-	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "Is the n8n pod healthy?"}, Decision{Action: "investigate", ReviewRequired: true}, Evidence{Source: SourceHTTPAlert, Summary: "pod alert"}, testAgentState(defaultTestBudget()), modelStep, toolStep, reviewStep)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if generation.Answer != "The inspected Pod is Running and Ready." || reviews != 2 {
-		t.Fatalf("reviews=%d generation=%#v", reviews, generation)
-	}
-	if generation.Budget.QualityReviews != 2 || generation.Budget.QualityRejections != 1 || generation.Budget.QualityRequestID != "review-2" {
-		t.Fatalf("unexpected quality budget: %#v", generation.Budget)
-	}
-}
-
 func TestAgentLoopRetriesTruncatedModelResponse(t *testing.T) {
 	service := &Service{agentProvider: "test", agentModel: "model"}
 	rounds := 0

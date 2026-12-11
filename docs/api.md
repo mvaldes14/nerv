@@ -44,7 +44,7 @@ Starts an investigation and waits for finding. Server wait timeout is agent budg
 }
 ```
 
-Only `question` is required; it is limited to 4,000 characters, and target fields are limited to 253 characters. Without a target, bounded agent loop can discover relevant workloads with approved all-namespace or namespace-scoped list tools. `/ask` represents explicit operator intent, so it bypasses Decision Gateway and receives local `investigate` decision with provider `nerv.local` and no external request ID. CLI `ask` command uses same decision path.
+Only `question` is required; it is limited to 4,000 characters, and target fields are limited to 253 characters. Without a target, bounded agent loop can discover relevant workloads with approved all-namespace or namespace-scoped list tools. All supported request sources use local `investigate` policy with provider `nerv.local`. CLI `ask` command uses same policy.
 
 ```bash
 curl -sS http://127.0.0.1:8080/ask \
@@ -121,7 +121,7 @@ Example response:
 }
 ```
 
-NERV derives the incident ID from the alert fingerprint. Replaying the same fingerprint returns the existing workflow. Alert requests use the configured Decision Gateway and retain the documented disposition mapping. Autonomous `kubernetes.detector` requests use that same remote path.
+NERV derives the incident ID from the alert fingerprint. Replaying the same fingerprint returns the existing workflow. Alert and autonomous `kubernetes.detector` requests use local `investigate` policy.
 
 ## Incident history
 
@@ -164,7 +164,7 @@ Autonomous detections, alerts, and operator questions share this endpoint and th
 
 ### `GET /investigations/{id}`
 
-Returns the product status and any persisted finding.
+Returns product status and persisted finding. Historical findings may retain policy actions and provider metadata from removed integrations.
 
 ```bash
 curl -sS http://127.0.0.1:8080/investigations/<incident-id> \
@@ -204,9 +204,9 @@ curl -sS http://127.0.0.1:8080/investigations/<incident-id> \
 }
 ```
 
-Evidence/tool output is returned separately from finding and is explicitly executed evidence, not suggested follow-up. `confidence`, `uncertainty`, `recommended_action`, `tools_used`, and `budget` expose structured result and accounting. Older persisted findings may contain `budget.initial_tool`, `tool_route_provider`, and `tool_route_request_id`; new executions do not use external first-tool routing. `budget.quality_review_failures` counts unsuccessful review invocations. `budget.model_finish_reason` records the provider's final completion reason; validation, truncation, and Decision Gateway review counters expose rejected responses; and `budget.stop_reason` is present when the loop ends on a limit or repeated quality rejection. Quality review also records provider and request ID. Cost accounting is `unknown_disabled` unless both configured prices are available. Decision metadata remains backward-compatible under `finding.decision`: `action`, `reason`, `review_required`, `provider`, and `request_id` are present when available.
+Evidence/tool output is returned separately from finding and is explicitly executed evidence, not suggested follow-up. `confidence`, `uncertainty`, `recommended_action`, `tools_used`, and `budget` expose structured result and accounting. Older persisted findings may contain `budget.initial_tool`, `tool_route_provider`, and `tool_route_request_id`; new executions do not use external first-tool routing. `budget.model_finish_reason` records the provider's final completion reason; validation and truncation counters expose rejected responses; `budget.stop_reason` is present when the loop ends on a limit or repeated no-progress response. Cost accounting is `unknown_disabled` unless both configured prices are available. Decision metadata remains backward-compatible under `finding.decision`: `action`, `reason`, `review_required`, `provider`, and `request_id` are present when available.
 
-For `suppress`, NERV does not call Agentgateway. It persists a human-readable policy outcome with the reason and available provider/request metadata, and the UI labels it **Policy outcome** rather than model-generated output. A remote `duplicate` classification does not prove that another incident exists. Only PostgreSQL/DBOS correlation can reuse an incident, and NERV never fabricates an incident link from decision metadata.
+Historical findings with `decision.action` values such as `suppress`, `escalate`, or `research` remain readable with their original metadata. Current requests always use local `investigate` policy; new external classifications and quality reviews are not performed.
 
 ### `POST /investigations/{id}/cancel`
 

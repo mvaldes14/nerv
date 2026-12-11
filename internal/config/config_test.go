@@ -26,11 +26,20 @@ func TestLoadAgentDefaultsAndFallbackDisabled(t *testing.T) {
 	if cfg.LLMFallbackModel != "" {
 		t.Fatalf("fallback model = %q, want disabled", cfg.LLMFallbackModel)
 	}
-	if cfg.QualityDecisionName != "" || cfg.QualityDecisionVersion != "v1" {
-		t.Fatalf("unexpected quality decision defaults: name=%q version=%q", cfg.QualityDecisionName, cfg.QualityDecisionVersion)
-	}
 	if cfg.DetectionFluxEnabled {
 		t.Fatal("Flux detection enabled by default")
+	}
+}
+
+func TestLoadIgnoresRemovedDecisionGatewaySettings(t *testing.T) {
+	for _, key := range []string{
+		"NERV_DECISION_GATEWAY_URL", "NERV_DECISION_GATEWAY_TOKEN", "NERV_DECISION_NAME",
+		"NERV_DECISION_VERSION", "NERV_QUALITY_DECISION_NAME", "NERV_QUALITY_DECISION_VERSION",
+	} {
+		t.Setenv(key, "obsolete-value")
+	}
+	if _, err := Load(); err != nil {
+		t.Fatalf("obsolete settings affected configuration: %v", err)
 	}
 }
 
@@ -76,7 +85,6 @@ func TestLoadRejectsUnsafeAgentConfiguration(t *testing.T) {
 		{key: "NERV_UI_URL", value: "ftp://nerv.example.com"},
 		{key: "NERV_UI_URL", value: "https://user:secret@nerv.example.com"},
 		{key: "NERV_UI_URL", value: "https://nerv.example.com/?token=secret"},
-		{key: "NERV_QUALITY_DECISION_NAME", value: "investigation-quality"},
 	}
 	for _, test := range tests {
 		t.Run(test.key+"="+test.value, func(t *testing.T) {

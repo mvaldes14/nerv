@@ -12,7 +12,6 @@ NERV is a Go service that runs inside Kubernetes. It uses DBOS for durable execu
 | PostgreSQL | Store DBOS state, NERV reporting tables, and remediation approval state |
 | Remediation domain | Validate allowlisted GitOps targets, render deterministic projections/diffs, and record human decisions |
 | Kubernetes tools | Read pods, workloads, nodes, events, logs, owner references, and optional Metrics API utilization |
-| Decision Gateway | Classify alert disposition and urgency |
 | Agentgateway | Route OpenAI-compatible LLM requests |
 | Gotify | Deliver investigation findings |
 | OpenTelemetry | Export HTTP, service, and GenAI semantic-convention traces |
@@ -24,15 +23,14 @@ NERV is a Go service that runs inside Kubernetes. It uses DBOS for durable execu
 1. Normalize the request and assign an incident ID.
 2. Start the workflow with a stable DBOS workflow ID.
 3. Persist the incident in the `nerv` PostgreSQL schema.
-4. Persist normalized trigger evidence and route the decision by explicit intake source. Operator questions (`http.ask` and `cli`) receive a local `investigate` decision; alerts and autonomous Kubernetes failures use configured Decision Gateway.
-5. Skip Agentgateway when decision is `suppress` and build policy outcome containing decision reason, provider, and request ID when available.
-6. Otherwise start bounded agent loop with question, trigger evidence, optional target, strict read-only tool definitions, and structured finding schema.
-7. The model chooses the first tool from the approved definitions. No external initial tool routing is used.
-8. Run each model round as deterministic DBOS step and validate every tool call. Unknown, malformed, unsafe, duplicate, and over-budget calls return bounded error results and never reach Kubernetes.
-9. Run independent tool calls as named DBOS steps with concurrency cap, append results as untrusted tool messages, and persist tool evidence.
-10. Validate final findings against retained observations and observed quoted `namespace/name` identities. NERV owns tool provenance rather than asking the model to generate citation strings. Valid bounded structured partial results support qualified observations and independently complete counts, while failed or generic truncation envelopes do not. An explicit reviewer request still requires successful evidence. With no external reviewer, a rejected finding with usable evidence gets at most one compact final-answer repair without tool schemas or prior rejected candidates. Reject empty required text, malformed or oversized structured responses, and provider output-limit finishes, then retry within budget. Final punctuation alone is not a reliable indication of truncation.
-11. Stop deterministically on grounded structured finding or round, tool, token, time, model-output, or known-cost budget boundary.
-12. Persist finding, conditionally notify event-driven sources through Gotify, and mark incident complete or inconclusive.
+4. Persist normalized trigger evidence and apply local `investigate` policy to every supported intake source.
+5. Start bounded agent loop with question, trigger evidence, optional target, strict read-only tool definitions, and structured finding schema.
+6. The model chooses tools from the approved definitions.
+7. Run each model round as deterministic DBOS step and validate every tool call. Unknown, malformed, unsafe, duplicate, and over-budget calls return bounded error results and never reach Kubernetes.
+8. Run independent tool calls as named DBOS steps with concurrency cap, append results as untrusted tool messages, and persist tool evidence.
+9. Validate final findings against retained observations and observed quoted `namespace/name` identities. NERV owns tool provenance rather than asking the model to generate citation strings. Valid bounded structured partial results support qualified observations and independently complete counts, while failed or generic truncation envelopes do not. An explicit reviewer request still requires successful evidence. With no external reviewer, a rejected finding with usable evidence gets at most one compact final-answer repair without tool schemas or prior rejected candidates. Reject empty required text, malformed or oversized structured responses, and provider output-limit finishes, then retry within budget. Final punctuation alone is not a reliable indication of truncation.
+10. Stop deterministically on grounded structured finding or round, tool, token, time, model-output, or known-cost budget boundary.
+11. Persist finding, conditionally notify event-driven sources through Gotify, and mark incident complete or inconclusive.
 
 Completed model and tool steps replay from DBOS state after recovery instead of repeating external calls. Before upgrading from a release with external first-tool routing, drain active investigations: removing that durable step changes the workflow execution sequence. Historical finding metadata remains readable.
 
@@ -54,7 +52,7 @@ Telemetry conformance will be checked against a pinned GenAI semantic-convention
 
 ## Incident identity
 
-Operator questions receive a new UUID unless the caller supplies `idempotency_key`. Idempotency keys are source-independent. Autonomous failures use a canonical key containing namespace, kind, name, container, and deterministic failure class. Recognized external alerts build the same key; other alerts retain their Alertmanager fingerprint. PostgreSQL resolves that key to one active incident ID transactionally, and DBOS uses the incident ID as workflow identity. This suppresses overlapping watcher, reconnect, and external intake across process restarts. PostgreSQL/DBOS correlation is the only authority for reusing an incident; a Decision Gateway `duplicate` disposition only selects `suppress` and does not prove an existing incident or create an incident link.
+Operator questions receive a new UUID unless the caller supplies `idempotency_key`. Idempotency keys are source-independent. Autonomous failures use a canonical key containing namespace, kind, name, container, and deterministic failure class. Recognized external alerts build the same key; other alerts retain their Alertmanager fingerprint. PostgreSQL resolves that key to one active incident ID transactionally, and DBOS uses the incident ID as workflow identity. This suppresses overlapping watcher, reconnect, and external intake across process restarts. PostgreSQL/DBOS correlation is the only authority for reusing an incident.
 
 Detector state also suppresses repeated informer updates while a condition remains active. Recovery clears in-memory active state. Completed correlations remain mapped to their incident through the configured cooldown, then may resolve to a new incident ID. Correlations whose workflows are still running remain active, preventing downstream PostgreSQL or AI failures from causing unbounded new work.
 
@@ -70,7 +68,7 @@ Shared client-go informers watch Pods, Deployments, StatefulSets, and DaemonSets
 
 Pure rules detect CrashLoopBackOff, image pull failures, sustained unschedulable Pending Pods, repeated unexpected container restarts, failed or unavailable Deployments, and unavailable StatefulSets or DaemonSets. Observed workload generation must be current. Kubernetes Events are not used as historical state. Maintenance annotations suppress resource evaluation.
 
-Conditions must persist for a configured threshold. Brief recovery clears pending state. Qualified requests go through `Service.Accept` and the same DBOS workflow as HTTP intake. Acceptance errors remain retryable on later resync; accepted work is suppressed before Decision Gateway or LLM calls.
+Conditions must persist for a configured threshold. Brief recovery clears pending state. Qualified requests go through `Service.Accept` and the same DBOS workflow as HTTP intake. Acceptance errors remain retryable on later resync; accepted work is suppressed before LLM calls.
 
 ## Human-approved remediation executors
 
@@ -103,44 +101,17 @@ Schemas reject extra properties and bound selectors, discovery count, restart wi
 
 Metrics results preserve their structured `result` object when output limits require dropping workload rows. Previously, generic byte bounding replaced oversized utilization results with a string `preview`; downstream structured consumers then observed a missing `result` and interpreted its zero-value workload count as no data even though Metrics API retrieval succeeded. Utilization output now retains counts and state while setting `truncated`, and distinguishes API data, an empty Metrics API response, unmatched Pod/container correlation, unparseable usage, and API errors. Correlation keys are namespace, Pod name, and container name. Usage remains reportable when requests or limits are absent; only corresponding utilization percentages are omitted.
 
-## Source-aware decision routing
+## Local investigation policy
 
-NERV routes decisions by exact source values:
-
-| Request source | Decision path |
-| --- | --- |
-| `http.ask` | Local `investigate` decision with provider `nerv.local` |
-| `cli` | Local `investigate` decision with provider `nerv.local` |
-| `http.alert` | Configured Decision Gateway `alert-disposition/v1` contract |
-| `kubernetes.detector` | Configured Decision Gateway `alert-disposition/v1` contract |
-
-Unknown sources fail before any remote decision call. When Decision Gateway is not configured, alert and detector sources retain the existing local `investigate` fallback.
-
-For remote sources, NERV maps disposition and urgency to a workflow action:
-
-| Disposition | Urgency | NERV action |
-| --- | --- | --- |
-| `noisy`, `duplicate`, `informational` | any | `suppress` |
-| `actionable` | `immediate` | `escalate` |
-| `actionable` | `soon` | `investigate` |
-| `actionable` | `backlog` | `research` |
-| `actionable` | `none` | `suppress` |
-
-A genuine `suppress` result persists a policy outcome rather than model output. The answer includes the policy reason and available provider/request metadata, while `finding.decision` remains the structured source of those fields. Suppression never fabricates an existing incident ID or link.
+All supported request sources (`http.ask`, `cli`, `http.alert`, and `kubernetes.detector`) receive the same local `investigate` decision with provider `nerv.local`. Intake-specific admission controls, deduplication, detector persistence and cooldowns, and notification behavior remain in place. No external classification or quality-review service participates in routing or agent completion.
 
 ## Investigation quality gate
 
-Every non-suppressed request uses one durable model/tool loop. The model receives the request, context, and approved tool schemas; it can answer from supplied context or choose one or more tools. Go validates tool authorization and arguments, executes read-only tools, retains provenance and completeness metadata, and returns results to the model. The loop continues until the model returns a valid finding or configured round, tool-call, token, cost, or wall-clock budget is exhausted. The final configured model round is reserved for synthesis; no-evidence answers are retained but remain inconclusive, not completed. No question classifier, intent-specific renderer, or separate diagnostic execution path chooses tools. Local validation enforces response structure, resource identity, evidence integrity, and untrusted-output boundaries; it does not prescribe tool selection by question. Tool-free answers are allowed, while any claims based on current state must be grounded in retained successful or usable partial tool output.
-
-When `NERV_QUALITY_DECISION_NAME` is configured and policy explicitly requires review, candidates are reviewed through the Decision Gateway `investigation-quality/v1` contract. Its verdict and feedback are returned to the model as context; Go does not route or force a particular next tool. Each review is a named DBOS step, so recovery replays the recorded review instead of issuing it again.
-
-Quality retries consume the existing round, token, cost, and wall-clock budgets. Exhaustion persists the best bounded stop result with incident status `inconclusive`, not `completed`. The reference Decision Gateway definition is `deploy/decision-gateway/investigation-quality.yaml`.
+Every request uses one durable model/tool loop. The model receives the request, context, and approved tool schemas; it can answer from supplied context or choose one or more tools. Go validates tool authorization and arguments, executes read-only tools, retains provenance and completeness metadata, and returns results to the model. The loop continues until the model returns a valid finding or configured round, tool-call, token, cost, or wall-clock budget is exhausted. The final configured model round is reserved for synthesis; no-evidence answers are retained but remain inconclusive, not completed. No question classifier, intent-specific renderer, or separate diagnostic execution path chooses tools. Local validation enforces response structure, resource identity, evidence integrity, and untrusted-output boundaries; it does not prescribe tool selection by question. Tool-free answers are allowed, while any claims based on current state must be grounded in retained successful or usable partial tool output.
 
 ### Reliability boundaries
 
-Quality contract v2 (`deploy/decision-gateway/investigation-quality-v2.yaml`) adds available tool names and descriptions to review input. Quality contract v3 retains that capability context but no longer asks the reviewer to select an exact next tool. v1 requests omit `available_tools`; v2 remains compatible. Empty review lists serialize as arrays, never null.
-
-Model, review, and tool-step errors preserve already collected evidence and token accounting. `budget.outcome` distinguishes answered, capability unavailable, budget exhausted, execution failed, and other inconclusive results. Tool output discarded or changed by aggregate evidence bounding is not credited as successful grounding. Current-state claims must be supported by successful or usable partial retained evidence.
+Model and tool-step errors preserve already collected evidence and token accounting. `budget.outcome` distinguishes answered, capability unavailable, budget exhausted, execution failed, and other inconclusive results. Tool output discarded or changed by aggregate evidence bounding is not credited as successful grounding. Current-state claims must be supported by successful or usable partial retained evidence.
 
 Metrics output includes workload aggregates plus individual `pod_leaders` for CPU and memory, computed before workload count/byte limits. Leaders sum all measured regular containers per Pod. Coverage is explicit: missing or partial Pod metrics and paginated API lists make `pod_leaders.complete=false`. Ties report counts and select the lexicographically first namespace/name. Rankings describe observed samples, not historical peaks or a combined CPU/memory score.
 
@@ -183,7 +154,6 @@ NERV does not expose a shell tool or a generic Kubernetes mutation client to the
 - PostgreSQL unavailable at startup: NERV fails to start.
 - PostgreSQL unavailable after startup: readiness fails, workflow steps retry according to DBOS policy, and detector acceptance retries only on bounded informer resyncs.
 - Kubernetes API unavailable: tool returns bounded error evidence and model may continue or report uncertainty.
-- Decision Gateway unavailable: its step retries, then the workflow fails if retries are exhausted.
 - Agentgateway unavailable: primary retries are bounded; configured fallback runs once only for eligible transport/provider failure. With no fallback or failed fallback, workflow fails.
 - Gotify unavailable: notification retries without rerunning completed investigation steps.
 - NERV restarts: DBOS resumes incomplete workflows from PostgreSQL; informer startup reconciliation re-evaluates current cluster state without multiplying stable workflow identities.
