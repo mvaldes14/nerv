@@ -19,7 +19,7 @@ NERV starts the same investigation workflow from two inputs:
 - client-go informers for sustained Pod, workload, and optional Flux reconciliation failures
 - the embedded private operator UI at `/`
 
-Every non-suppressed request runs through one bounded durable model/tool loop. The model receives request context and approved read-only tool schemas, chooses whether to answer or collect evidence, and can correlate multiple tools. Go validates and executes tools, preserves evidence provenance and completeness, and enforces configured execution budgets. Operator questions receive local `investigate` decision; alerts and autonomous detections optionally use Decision Gateway for disposition; an unavailable gateway falls back to local investigation. Each model round and tool execution is a DBOS checkpoint. NERV persists evidence, structured finding, budget accounting, and Gotify notification.
+Every request runs through one bounded durable model/tool loop. NERV applies local `investigate` policy for operator questions, alerts, and autonomous detections. The model receives request context and approved read-only tool schemas, chooses whether to answer or collect evidence, and can correlate multiple tools. Go validates and executes tools, preserves evidence provenance and completeness, and enforces configured execution budgets. Each model round and tool execution is a DBOS checkpoint. NERV persists evidence, structured finding, budget accounting, and Gotify notification.
 
 ```text
 question or alert
@@ -28,7 +28,6 @@ question or alert
   DBOS workflow ------> PostgreSQL
        |
        +----> Kubernetes API
-       +----> Decision Gateway
        +----> Agentgateway
        +----> Gotify
        +----> GitHub App (approved remediation PRs)
@@ -38,7 +37,7 @@ See [docs/architecture.md](docs/architecture.md) for workflow and component deta
 
 ## Local Kubernetes test
 
-The local stack runs in Docker Desktop Kubernetes. It includes ephemeral PostgreSQL and uses the echo provider, so it does not call Agentgateway, Decision Gateway, or Gotify.
+The local stack runs in Docker Desktop Kubernetes. It includes ephemeral PostgreSQL and uses the echo provider, so it does not call Agentgateway or Gotify.
 
 ```bash
 task local:up
@@ -125,7 +124,7 @@ Before deploying to a shared cluster:
 2. Create a dedicated PostgreSQL database and user.
 3. Replace `deploy/base/secret.example.yaml` with Vault and External Secrets configuration.
 4. Set the Gotify application token.
-5. Confirm Agentgateway, Decision Gateway, PostgreSQL, Gotify, and OTLP service addresses.
+5. Confirm Agentgateway, PostgreSQL, Gotify, and OTLP service addresses.
 
 Do not apply the example secret to a shared cluster.
 
@@ -144,7 +143,6 @@ cmd/nerv/             CLI and HTTP server
 internal/api/         HTTP routes and authentication
 internal/investigation/ DBOS workflow
 internal/kubernetes/  read-only Kubernetes tools
-internal/decision/    Decision Gateway client
 internal/llm/         Agentgateway and echo providers
 internal/notify/      Gotify client
 internal/remediation/ Proposal, approval, GitOps, and Kubernetes-native execution policy

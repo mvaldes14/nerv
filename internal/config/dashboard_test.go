@@ -10,14 +10,14 @@ func TestOperationalSettingsRedactSecretsAndURLs(t *testing.T) {
 	cfg := Config{
 		AuthToken: "auth-secret", DatabaseURL: "database-secret", AgentgatewayToken: "gateway-secret",
 		AgentgatewayURL: "https://user:password@internal.example", GotifyToken: "gotify-secret",
-		GotifyURL: "https://gotify.internal", DecisionGatewayURL: "https://decision.internal",
-		LLMModel: "test-model", AdmissionDailyMaxTokens: 1000000,
+		GotifyURL: "https://gotify.internal",
+		LLMModel:  "test-model", AdmissionDailyMaxTokens: 1000000,
 	}
 	data, err := json.Marshal(cfg.OperationalSettings())
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{"auth-secret", "database-secret", "gateway-secret", "gotify-secret", "password", "internal.example", "gotify.internal", "decision.internal"} {
+	for _, secret := range []string{"auth-secret", "database-secret", "gateway-secret", "gotify-secret", "password", "internal.example", "gotify.internal"} {
 		if strings.Contains(string(data), secret) {
 			t.Fatalf("exposed sensitive configuration: %s", secret)
 		}
@@ -25,6 +25,11 @@ func TestOperationalSettingsRedactSecretsAndURLs(t *testing.T) {
 	for _, expected := range []string{"test-model", "NERV_ADMISSION_DAILY_MAX_TOKENS", "1000000"} {
 		if !strings.Contains(string(data), expected) {
 			t.Fatalf("missing setting: %s", expected)
+		}
+	}
+	for _, obsolete := range []string{"NERV_DECISION_GATEWAY_URL", "NERV_DECISION_NAME", "NERV_QUALITY_DECISION_NAME"} {
+		if strings.Contains(string(data), obsolete) {
+			t.Fatalf("exposed obsolete setting: %s", obsolete)
 		}
 	}
 }

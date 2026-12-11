@@ -73,37 +73,6 @@ type Generation struct {
 	Budget            BudgetMetadata `json:"budget"`
 }
 
-type ToolCapability struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-}
-
-type QualityCandidate struct {
-	AvailableTools    []ToolCapability `json:"available_tools,omitempty"`
-	Question          string           `json:"question"`
-	Source            string           `json:"source"`
-	Action            string           `json:"action"`
-	Answer            string           `json:"answer"`
-	Confidence        string           `json:"confidence"`
-	Uncertainty       []string         `json:"uncertainty"`
-	RecommendedAction string           `json:"recommended_action"`
-	EvidenceUsed      []string         `json:"evidence_used"`
-	ToolsUsed         []string         `json:"tools_used"`
-	Evidence          []Evidence       `json:"evidence"`
-}
-
-type QualityReview struct {
-	Gap       string `json:"gap,omitempty"`
-	Accepted  bool   `json:"accepted"`
-	Feedback  string `json:"feedback,omitempty"`
-	Provider  string `json:"provider,omitempty"`
-	RequestID string `json:"request_id,omitempty"`
-}
-
-type QualityReviewer interface {
-	Review(context.Context, QualityCandidate) (QualityReview, error)
-}
-
 type Finding struct {
 	ID                string         `json:"id"`
 	WorkflowID        string         `json:"workflow_id"`
@@ -203,10 +172,6 @@ const (
 	MaxIncidentOffset    = 10000
 )
 
-type DecisionEngine interface {
-	Evaluate(ctx context.Context, req Request, evidence []Evidence) (Decision, error)
-}
-
 type AdmissionPolicy struct {
 	MaxConcurrent     int
 	LeaseTTL          time.Duration
@@ -273,8 +238,6 @@ type Dependencies struct {
 	LLM              AgentLLM
 	Tools            ToolExecutor
 	AgentBudget      AgentBudget
-	Decision         DecisionEngine
-	QualityReviewer  QualityReviewer
 	Store            Store
 	Notifier         Notifier
 	AgentProvider    string
@@ -288,8 +251,6 @@ type Service struct {
 	agent            AgentLLM
 	tools            ToolExecutor
 	agentBudget      AgentBudget
-	decision         DecisionEngine
-	qualityReviewer  QualityReviewer
 	store            Store
 	notifier         Notifier
 	agentProvider    string
@@ -308,10 +269,6 @@ func NewService(deps Dependencies) (*Service, error) {
 		return nil, fmt.Errorf("LLM and store are required")
 	}
 
-	decision := deps.Decision
-	if decision == nil {
-		decision = defaultDecisionEngine{}
-	}
 	notifier := deps.Notifier
 	if notifier == nil {
 		notifier = noopNotifier{}
@@ -329,8 +286,6 @@ func NewService(deps Dependencies) (*Service, error) {
 		agent:            deps.LLM,
 		tools:            deps.Tools,
 		agentBudget:      budget,
-		decision:         decision,
-		qualityReviewer:  deps.QualityReviewer,
 		store:            deps.Store,
 		notifier:         notifier,
 		agentProvider:    deps.AgentProvider,
@@ -564,8 +519,9 @@ func (s *Service) Investigate(ctx dbos.Context, req Request) (finding Finding, w
 		return Finding{}, err
 	}
 
-	decision, err := dbos.RunAsStep(ctx, func(stepCtx context.Context) (Decision, error) {
-		return s.decision.Evaluate(stepCtx, req, evidence)
+	// Keep historical step name so durable workflows replay existing checkpoints.
+	decision, err := dbos.RunAsStep(ctx, func(context.Context) (Decision, error) {
+		return defaultDecisionEngine{}.Evaluate(req), nil
 	}, dbos.WithStepName("decision-gateway"), dbos.WithStepMaxRetries(2))
 	if err != nil {
 		return Finding{}, err
@@ -700,8 +656,8 @@ func policyMetadataValue(value string, limit int) string {
 
 type defaultDecisionEngine struct{}
 
-func (defaultDecisionEngine) Evaluate(context.Context, Request, []Evidence) (Decision, error) {
-	return Decision{Action: "investigate", Reason: "default NERV policy", Provider: "nerv.local"}, nil
+func (defaultDecisionEngine) Evaluate(Request) Decision {
+	return Decision{Action: "investigate", Reason: "default NERV policy", Provider: "nerv.local"}
 }
 
 func shouldNotifySource(source string) bool {

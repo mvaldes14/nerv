@@ -17,7 +17,6 @@ import (
 	"github.com/dbos-inc/dbos-transact-golang/dbos"
 	"github.com/mvaldes14/nerv/internal/api"
 	"github.com/mvaldes14/nerv/internal/config"
-	"github.com/mvaldes14/nerv/internal/decision"
 	"github.com/mvaldes14/nerv/internal/detection"
 	"github.com/mvaldes14/nerv/internal/githubapp"
 	"github.com/mvaldes14/nerv/internal/investigation"
@@ -112,16 +111,6 @@ func buildService(ctx context.Context, cfg config.Config, logger *slog.Logger) (
 		toolExecutor = kubeClient
 	}
 
-	var remoteDecisionEngine investigation.DecisionEngine
-	if cfg.DecisionGatewayURL != "" {
-		remoteDecisionEngine = decision.NewClient(cfg.DecisionGatewayURL, cfg.DecisionGatewayToken, cfg.DecisionName, cfg.DecisionVersion, cfg.HTTPTimeout)
-	}
-	decisionEngine := decision.NewRouter(remoteDecisionEngine)
-	var qualityReviewer investigation.QualityReviewer
-	if cfg.QualityDecisionName != "" {
-		qualityReviewer = decision.NewQualityClient(cfg.DecisionGatewayURL, cfg.DecisionGatewayToken, cfg.QualityDecisionName, cfg.QualityDecisionVersion, cfg.HTTPTimeout)
-	}
-
 	var notifier investigation.Notifier
 	if cfg.GotifyURL != "" || cfg.GotifyToken != "" {
 		notifier = notify.NewGotify(cfg.GotifyURL, cfg.GotifyToken, cfg.UIURL, cfg.HTTPTimeout, cfg.NotificationDebounce, postgres)
@@ -145,8 +134,6 @@ func buildService(ctx context.Context, cfg config.Config, logger *slog.Logger) (
 			InputPricePerM:          cfg.AgentInputPricePerMTokens,
 			OutputPricePerM:         cfg.AgentOutputPricePerMTokens,
 		},
-		Decision:         decisionEngine,
-		QualityReviewer:  qualityReviewer,
 		Store:            postgres,
 		Notifier:         notifier,
 		AgentProvider:    cfg.LLMProvider,

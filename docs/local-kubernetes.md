@@ -40,7 +40,6 @@ The local overlay uses:
 
 - `emptyDir` PostgreSQL storage
 - `echo` as the LLM provider
-- Decision Gateway disabled
 - Gotify disabled
 - OTLP export disabled
 - `imagePullPolicy: Never` for `nerv:dev`

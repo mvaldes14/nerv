@@ -14,12 +14,6 @@ NERV reads configuration from YAML plus environment variables. Set `NERV_CONFIG_
 | `NERV_LLM_FALLBACK_MODEL` | empty | Optional fallback model; disabled by default and used only after retryable primary provider/transport failures |
 | `NERV_AGENTGATEWAY_URL` | empty | OpenAI-compatible Agentgateway base URL |
 | `NERV_AGENTGATEWAY_TOKEN` | empty | Optional Agentgateway caller token |
-| `NERV_DECISION_GATEWAY_URL` | empty | Decision Gateway base URL; empty uses local investigate policy |
-| `NERV_DECISION_GATEWAY_TOKEN` | empty | Optional Decision Gateway caller token |
-| `NERV_DECISION_NAME` | `alert-disposition` | Decision contract name |
-| `NERV_DECISION_VERSION` | `v1` | Alert-disposition decision contract version |
-| `NERV_QUALITY_DECISION_NAME` | empty | Optional investigation quality contract; set to `investigation-quality` to enable Decision Gateway review of each locally valid candidate |
-| `NERV_QUALITY_DECISION_VERSION` | `v1` | Investigation quality contract version; v2/v3 include available-tool context for review |
 | `NERV_GOTIFY_URL` | empty | Gotify base URL; empty disables delivery |
 | `NERV_GOTIFY_TOKEN` | empty | Gotify application token |
 | `NERV_UI_URL` | empty | Public operator-console URL added as a Markdown link and Gotify notification click target |
@@ -34,7 +28,7 @@ NERV reads configuration from YAML plus environment variables. Set `NERV_CONFIG_
 | `NERV_GITHUB_APP_PRIVATE_KEY` | empty | RSA private key PEM; secret value supplied through Vault/ESO |
 | `NERV_GITHUB_BASE_BRANCH` | `main` | Base branch used for remediation pull requests |
 | `NERV_GITHUB_API_URL` | `https://api.github.com` | GitHub REST API endpoint |
-| `NERV_AGENT_MAX_ROUNDS` | `4` | Maximum model rounds per investigation, including retries after local or Decision Gateway quality rejection |
+| `NERV_AGENT_MAX_ROUNDS` | `4` | Maximum model rounds per investigation, including final-answer validation repairs |
 | `NERV_AGENT_MAX_TOOL_CALLS` | `6` | Maximum requested tool calls; rejected calls consume budget |
 | `NERV_AGENT_TIMEOUT` | `75s` | Total agent-loop wall-clock budget |
 | `NERV_AGENT_MAX_TOKENS` | `12000` | Aggregate known input and output token budget across rounds/fallback |
@@ -195,7 +189,7 @@ DATABASE_URL
 NERV_GOTIFY_TOKEN
 ```
 
-Agentgateway and Decision Gateway tokens are optional when those internal routes do not authenticate callers.
+Agentgateway token is optional when its internal route does not authenticate callers.
 
 ## Current homelab service addresses
 
@@ -203,7 +197,6 @@ The base ConfigMap uses these internal services:
 
 ```text
 http://agentgateway-proxy.agentgateway.svc.cluster.local
-http://decision-gateway.decision-gateway.svc.cluster.local:8080
 http://gotify-svc.gotify.svc.cluster.local
 postgres.chi.svc.cluster.local:5432
 signoz-signoz-helm-otel-collector.signoz.svc.cluster.local:4317
@@ -217,6 +210,8 @@ NERV pins emitted telemetry to OpenTelemetry semantic conventions `1.37.0`. It e
 
 NERV emits GenAI operation metadata such as model names, token counts, finish reasons, and errors. Content capture is disabled in code: it does not export prompts, Kubernetes evidence, model responses, system instructions, or tool arguments/results. Any future content capture requires an explicit security review, opt-in configuration, redaction, and size limits before export.
 
-### Removed configuration
+## Upgrade notes
 
-`NERV_TOOL_ROUTE_DECISION_NAME` and `NERV_TOOL_ROUTE_DECISION_VERSION` are no longer read. Remove these legacy environment variables from deployment overlays. Initial tool choice is automatic. Drain in-flight investigations before upgrading from a release that enabled first-tool routing.
+Decision Gateway and quality-review integration are removed. Delete these obsolete environment variables from manifests, Secret/ConfigMap resources, Helm values, and external secret definitions: `NERV_DECISION_GATEWAY_URL`, `NERV_DECISION_GATEWAY_TOKEN`, `NERV_DECISION_NAME`, `NERV_DECISION_VERSION`, `NERV_QUALITY_DECISION_NAME`, and `NERV_QUALITY_DECISION_VERSION`. NERV ignores these variables if they remain set, but they have no effect and should be removed. All accepted requests now use local `investigate` policy; remove Decision Gateway service addresses and contracts from deployment automation. Agent Gateway remains the LLM provider interface.
+
+No database schema or configuration-file migration is required. Existing investigation findings, including historical decision and quality-review metadata, remain readable. DBOS continues to use the existing `decision-gateway` checkpoint name, so recovered workflows reuse recorded decision outputs rather than calling a removed service. Drain in-flight workflows before upgrading when outstanding quality-review steps may still be running; those optional external reviews are no longer performed.

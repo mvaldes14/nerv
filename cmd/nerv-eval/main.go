@@ -16,7 +16,6 @@ import (
 	"github.com/dbos-inc/dbos-transact-golang/dbos"
 	"github.com/mvaldes14/nerv/evals"
 	"github.com/mvaldes14/nerv/internal/config"
-	"github.com/mvaldes14/nerv/internal/decision"
 	"github.com/mvaldes14/nerv/internal/investigation"
 	"github.com/mvaldes14/nerv/internal/llm"
 	"github.com/mvaldes14/nerv/internal/store"
@@ -123,7 +122,7 @@ func run() error {
 	}
 	fixture := &recordingFixture{tools: evals.NewFixture()}
 	service, err := investigation.NewService(investigation.Dependencies{
-		DBOS: dbosCtx, LLM: client, Tools: fixture, Store: postgres, Decision: decision.NewRouter(nil),
+		DBOS: dbosCtx, LLM: client, Tools: fixture, Store: postgres,
 		AgentProvider: cfg.LLMProvider, AgentModel: cfg.LLMModel,
 		AgentBudget: investigation.AgentBudget{
 			MaxRounds: cfg.AgentMaxRounds, MaxToolCalls: cfg.AgentMaxToolCalls, MaxTokens: cfg.AgentMaxTokens,
