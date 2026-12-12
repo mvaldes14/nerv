@@ -22,7 +22,7 @@ func TestOperationalSettingsRedactSecretsAndURLs(t *testing.T) {
 			t.Fatalf("exposed sensitive configuration: %s", secret)
 		}
 	}
-	for _, expected := range []string{"test-model", "NERV_ADMISSION_DAILY_MAX_TOKENS", "1000000"} {
+	for _, expected := range []string{"test-model", "admission.daily_max_tokens", "1000000", "server.addr", "llm.model", "telemetry.otlp_insecure"} {
 		if !strings.Contains(string(data), expected) {
 			t.Fatalf("missing setting: %s", expected)
 		}

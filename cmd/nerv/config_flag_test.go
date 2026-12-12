@@ -15,6 +15,7 @@ func TestExtractConfigFlag(t *testing.T) {
 		{name: "before command", args: []string{"--config", "/etc/nerv.yaml", "serve"}, path: "/etc/nerv.yaml", want: []string{"serve"}},
 		{name: "after command", args: []string{"serve", "--config=/etc/nerv.yaml"}, path: "/etc/nerv.yaml", want: []string{"serve"}},
 		{name: "no config", args: []string{"serve", "--addr", ":8080"}, want: []string{"serve", "--addr", ":8080"}},
+		{name: "option terminator", args: []string{"ask", "--", "--config", "literal text"}, want: []string{"ask", "--", "--config", "literal text"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -29,8 +30,14 @@ func TestExtractConfigFlag(t *testing.T) {
 	}
 }
 
+func TestRunAllowsConfigFlagBeforeHelpCommand(t *testing.T) {
+	if err := run([]string{"nerv", "--config", "/nonexistent/config.yaml", "help"}); err != nil {
+		t.Fatalf("help attempted to load config: %v", err)
+	}
+}
+
 func TestExtractConfigFlagRequiresPath(t *testing.T) {
-	for _, args := range [][]string{{"serve", "--config"}, {"serve", "--config="}} {
+	for _, args := range [][]string{{"serve", "--config"}, {"serve", "--config="}, {"serve", "--config", "a.yaml", "--config=b.yaml"}} {
 		if _, _, err := extractConfigFlag(args); err == nil {
 			t.Errorf("extractConfigFlag(%q) accepted missing path", args)
 		}

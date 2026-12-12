@@ -78,13 +78,10 @@ func LoadFile(path string) (Config, error) {
 	if strings.TrimSpace(path) == "" {
 		path = strings.TrimSpace(os.Getenv(configFileEnv))
 	}
-	configLoadMu.Lock()
-	defer configLoadMu.Unlock()
-	mcpServers, restore, err := loadYAMLDefaults(path)
+	file, mcpServers, err := readConfigFile(path)
 	if err != nil {
 		return Config{}, err
 	}
-	defer restore()
 
 	httpTimeout, err := durationOr("NERV_HTTP_TIMEOUT", 30*time.Second)
 	if err != nil {
@@ -123,7 +120,7 @@ func LoadFile(path string) (Config, error) {
 	if cfg.AgentMaxTokens, err = intOr("NERV_AGENT_MAX_TOKENS", 12000); err != nil {
 		return Config{}, err
 	}
-	if cfg.AgentFinalAnswerReserveTokens, err = intOr("NERV_AGENT_FINAL_ANSWER_RESERVE_TOKENS", 2048); err != nil {
+	if cfg.AgentFinalAnswerReserveTokens, err = nonNegativeIntOr("NERV_AGENT_FINAL_ANSWER_RESERVE_TOKENS", 2048); err != nil {
 		return Config{}, err
 	}
 	if cfg.AgentToolConcurrency, err = intOr("NERV_AGENT_TOOL_CONCURRENCY", 2); err != nil {
@@ -201,11 +198,7 @@ func LoadFile(path string) (Config, error) {
 	if cfg.OTLPInsecure, err = boolOr("OTEL_EXPORTER_OTLP_INSECURE", true); err != nil {
 		return Config{}, err
 	}
-	remediationTargets := os.Getenv("NERV_REMEDIATION_TARGETS_JSON")
-	if strings.TrimSpace(remediationTargets) == "" {
-		remediationTargets = os.Getenv("NERV_GITOPS_TARGETS_JSON")
-	}
-	if cfg.Remediation, err = remediation.ParseConfig(os.Getenv("NERV_REMEDIATION_EXECUTOR"), os.Getenv("NERV_GITOPS_REPOSITORY"), remediationTargets); err != nil {
+	if cfg.Remediation, err = loadRemediationConfig(file); err != nil {
 		return Config{}, err
 	}
 	cfg.GitHubApp = githubapp.Config{
@@ -216,7 +209,9 @@ func LoadFile(path string) (Config, error) {
 		APIURL:         envOr("NERV_GITHUB_API_URL", "https://api.github.com"),
 		Timeout:        httpTimeout,
 	}
-	cfg.MCPServers = mcpServers
+	if err := applyConfigFile(&cfg, file, mcpServers); err != nil {
+		return Config{}, err
+	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -275,6 +270,11 @@ func (c Config) Validate() error {
 	if c.AgentMaxEvidenceBytes < 256 || c.AgentMaxEvidenceBytes > 1<<20 || c.AgentMaxToolOutputBytes < 256 || c.AgentMaxToolOutputBytes > 1<<20 {
 		return fmt.Errorf("agent evidence and tool-output byte limits must be between 256 and 1048576")
 	}
+	for _, value := range []float64{c.AgentMaxCostUSD, c.AgentInputPricePerMTokens, c.AgentOutputPricePerMTokens, c.AdmissionDailyMaxCostUSD} {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return fmt.Errorf("agent and admission cost values must be finite numbers")
+		}
+	}
 	if c.AgentMaxCostUSD < 0 || c.AgentInputPricePerMTokens < 0 || c.AgentOutputPricePerMTokens < 0 {
 		return fmt.Errorf("agent cost and price values cannot be negative")
 	}
@@ -289,20 +289,26 @@ func (c Config) Validate() error {
 	if c.AgentMaxCostUSD > 0 && !pricingSet {
 		return fmt.Errorf("agent cost ceiling requires input and output price configuration")
 	}
-	if c.AdmissionMaxConcurrent > 64 {
-		return fmt.Errorf("NERV_ADMISSION_MAX_CONCURRENT must be at most 64")
+	if c.AdmissionMaxConcurrent < 1 || c.AdmissionMaxConcurrent > 64 {
+		return fmt.Errorf("NERV_ADMISSION_MAX_CONCURRENT must be between 1 and 64")
 	}
 	if c.AdmissionLeaseTTL < c.AgentTimeout || c.AdmissionLeaseTTL > time.Hour {
 		return fmt.Errorf("NERV_ADMISSION_LEASE_TTL must be at least the agent timeout and at most 1h")
 	}
-	if c.AdmissionAskPerMinute > 1000 || c.AdmissionAlertPerMinute > 10000 || c.AdmissionDetectorPerMinute > 10000 {
+	if c.AdmissionAskPerMinute < 1 || c.AdmissionAlertPerMinute < 1 || c.AdmissionDetectorPerMinute < 1 || c.AdmissionAskPerMinute > 1000 || c.AdmissionAlertPerMinute > 10000 || c.AdmissionDetectorPerMinute > 10000 {
 		return fmt.Errorf("admission per-minute limits exceed safety caps")
 	}
-	if c.AdmissionDailyMaxTokens > 100_000_000 {
+	if c.AdmissionDailyMaxTokens < 1 || c.AdmissionDailyMaxTokens > 100_000_000 {
 		return fmt.Errorf("NERV_ADMISSION_DAILY_MAX_TOKENS exceeds safety cap")
 	}
-	if c.AdmissionDailyMaxCostUSD > 10_000 {
+	if c.AdmissionDailyMaxCostUSD < 0 || c.AdmissionDailyMaxCostUSD > 10_000 {
 		return fmt.Errorf("NERV_ADMISSION_DAILY_MAX_COST_USD exceeds safety cap")
+	}
+	if c.DetectionWorkers < 1 || c.DetectionQueueCapacity < 1 || c.DetectionRestartThreshold < 1 {
+		return fmt.Errorf("detection workers, queue capacity, and restart threshold must be positive")
+	}
+	if c.DetectionPersistence <= 0 || c.DetectionCooldown <= 0 || c.DetectionResync <= 0 || c.DetectionRestartWindow <= 0 {
+		return fmt.Errorf("detection durations must be positive")
 	}
 	if c.AdmissionDailyMaxCostUSD > 0 && !pricingSet {
 		return fmt.Errorf("daily cost ceiling requires input and output price configuration")
@@ -337,6 +343,18 @@ func intOr(key string, fallback int) (int, error) {
 	parsed, err := strconv.Atoi(value)
 	if err != nil || parsed < 1 {
 		return 0, fmt.Errorf("%s must be a positive integer", key)
+	}
+	return parsed, nil
+}
+
+func nonNegativeIntOr(key string, fallback int) (int, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil || parsed < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer", key)
 	}
 	return parsed, nil
 }
