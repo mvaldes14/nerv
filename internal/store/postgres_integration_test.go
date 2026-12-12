@@ -46,6 +46,57 @@ func createCompletedIncident(t *testing.T, postgres *Postgres, incidentID string
 	}
 }
 
+func TestInvestigationListCategoriesFilterBeforePagination(t *testing.T) {
+	p := openIntegrationPostgres(t)
+	ctx := context.Background()
+	createCompletedIncident(t, p, "manual-http")
+	_, err := p.pool.Exec(ctx, `
+UPDATE nerv.incidents SET created_at = now() - interval '5 minutes', target = '{"namespace":"apps","name":"checkout"}' WHERE id = 'manual-http';
+UPDATE nerv.findings SET confidence = 'high' WHERE incident_id = 'manual-http';
+INSERT INTO nerv.incidents (id, workflow_id, source, question, status, created_at) VALUES
+	('manual-cli', 'cli-workflow', 'cli', 'CLI question', 'running', now() - interval '2 minutes'),
+	('alert', 'alert-workflow', 'http.alert', 'Alert question', 'completed', now() - interval '3 minutes'),
+	('detector', 'detector-workflow', 'kubernetes.detector', 'Detected failure', 'running', now() - interval '1 minute'),
+	('other', 'other-workflow', 'event.other', 'Event question', 'failed', now())`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	detail, err := p.GetInvestigation(ctx, "manual-cli")
+	if err != nil || detail.Incident.Target != nil {
+		t.Fatalf("untargeted CLI detail = %+v, err = %v", detail, err)
+	}
+
+	for _, tt := range []struct {
+		name       string
+		filter     investigation.IncidentFilter
+		ids        []string
+		hasMore    bool
+		confidence string
+	}{
+		{"manual first page", investigation.IncidentFilter{Category: investigation.IncidentCategoryManual, Limit: 1}, []string{"manual-cli"}, true, ""},
+		{"manual second page", investigation.IncidentFilter{Category: investigation.IncidentCategoryManual, Limit: 1, Offset: 1}, []string{"manual-http"}, false, "high"},
+		{"manual workload and status", investigation.IncidentFilter{Category: investigation.IncidentCategoryManual, Limit: 10, Status: "completed", Namespace: "apps", Workload: "checkout"}, []string{"manual-http"}, false, "high"},
+		{"operational", investigation.IncidentFilter{Category: investigation.IncidentCategoryOperational, Limit: 10}, []string{"other", "detector", "alert"}, false, ""},
+		{"operational exact source", investigation.IncidentFilter{Category: investigation.IncidentCategoryOperational, Limit: 10, Source: "http.alert"}, []string{"alert"}, false, ""},
+		{"uncategorized client", investigation.IncidentFilter{Limit: 10}, []string{"other", "detector", "manual-cli", "alert", "manual-http"}, false, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			page, err := p.ListIncidents(ctx, tt.filter)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ids []string
+			for _, item := range page.Items {
+				ids = append(ids, item.ID)
+			}
+			if !reflect.DeepEqual(ids, tt.ids) || page.HasMore != tt.hasMore || page.Items[0].Confidence != tt.confidence {
+				t.Fatalf("unexpected page: %+v", page)
+			}
+		})
+	}
+}
+
 func containsString(values []string, wanted string) bool {
 	for _, value := range values {
 		if value == wanted {

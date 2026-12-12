@@ -30,36 +30,64 @@
     </section>
 
     <div id="operator-shell" hidden>
-      <nav class="tabs card" aria-label="Operator sections" role="tablist">
-        <button type="button" class="tab active" data-tab="ask" role="tab" aria-selected="true">Ask</button>
-        <button type="button" class="tab" data-tab="incidents" role="tab" aria-selected="false">Incidents</button>
-        <button type="button" class="tab" data-tab="remediation" role="tab" aria-selected="false">Remediation</button>
-        <button type="button" class="tab" data-tab="dashboard" role="tab" aria-selected="false">Dashboard</button>
+      <nav class="tabs card" aria-label="Operator sections">
+        <a class="tab" data-tab="dashboard" href="#dashboard">Dashboard</a>
+        <a class="tab active" data-tab="investigate" href="#investigate" aria-current="page">Investigate</a>
+        <a class="tab" data-tab="history" href="#history">History</a>
+        <a class="tab" data-tab="incidents" href="#incidents">Incidents</a>
+        <a class="tab" data-tab="remediation" href="#remediation">Remediation</a>
       </nav>
 
-      <section id="tab-ask" class="tab-panel card" role="tabpanel">
-        <div class="section-heading"><div><p class="eyebrow">Operator conversation</p><h1>Ask NERV</h1></div><button id="new-conversation" type="button" class="secondary" hidden>New conversation</button></div>
-        <div id="conversation" class="conversation" aria-live="polite">
-          <div class="message assistant"><strong>NERV</strong><p>Ask a freeform question. Each question runs as a separate investigation; responses stay visible in this browser session and can be opened from Incidents.</p></div>
+      <section id="tab-investigate" class="tab-panel launcher" aria-label="Investigate">
+        <div id="launcher-input">
+          <h1 id="launcher-title">What would you like to investigate?</h1>
+          <p class="launcher-intro">Launch an independent investigation of your Kubernetes cluster.</p>
+          <form id="investigation-form" aria-describedby="launch-status">
+            <label for="question">Investigation question</label>
+            <textarea id="question" name="question" rows="5" required placeholder="Describe what you want NERV to look into…"></textarea>
+            <details id="target-options" class="target-options">
+              <summary>Target a Kubernetes resource <span class="meta">(optional)</span></summary>
+              <div class="target-grid">
+                <label>Namespace<input name="namespace" maxlength="253"></label>
+                <label>Resource kind<input name="kind" maxlength="253" placeholder="e.g. Deployment"></label>
+                <label>Resource name<input name="name" maxlength="253"></label>
+                <label>Container<input name="container" maxlength="253"></label>
+              </div>
+            </details>
+            <div class="form-actions"><button id="run-investigation" type="submit">Run Investigation</button></div>
+          </form>
         </div>
-        <form id="ask-form" class="conversation-form">
-          <label for="question">Question</label>
-          <textarea id="question" name="question" rows="6" required placeholder="Ask about cluster health, an incident, previous findings, or what NERV recommends next."></textarea>
-          <div class="form-actions"><button type="submit">Investigate</button><span id="ask-status" role="status"></span></div>
-        </form>
-        <section class="ask-history">
-          <div class="section-heading"><div><p class="eyebrow">Persisted investigations</p><h2>Ask history</h2></div><button id="refresh-ask-history" type="button" class="secondary">Refresh</button></div>
-          <div id="ask-history-status" class="status-line" role="status"></div>
-          <div id="ask-history-list" class="ask-history-list"></div>
+        <section id="launch-running" class="launch-running" aria-labelledby="running-title" hidden>
+          <h1 id="running-title" tabindex="-1">Investigation submitted</h1>
+          <p id="running-question" class="running-question"></p>
+          <div class="detail-meta"><span class="pill warn">Awaiting result</span><span id="launch-elapsed"></span></div>
+          <p role="status">NERV is collecting and analyzing evidence. This page is waiting for the investigation API to respond.</p>
+        </section>
+        <p id="launch-status" class="status-line error" role="status"></p>
+        <section id="suggestions" class="launcher-section">
+          <h2>Suggested investigations</h2>
+          <div class="suggestions">
+            <button type="button" class="secondary">What is the current health of the cluster?</button>
+            <button type="button" class="secondary">Which pods are consuming the most CPU?</button>
+            <button type="button" class="secondary">Which pods are consuming the most memory?</button>
+            <button type="button" class="secondary">Are there any Kubernetes warning events?</button>
+            <button type="button" class="secondary">Which containers are repeatedly restarting?</button>
+            <button type="button" class="secondary">Are there any failing workloads?</button>
+          </div>
+        </section>
+        <section class="launcher-section">
+          <div class="section-heading"><h2>Recent investigations</h2><a href="#history">View History</a></div>
+          <div id="recent-status" class="status-line" role="status"></div>
+          <div id="recent-list" class="recent-list"></div>
         </section>
       </section>
 
-      <section id="tab-incidents" class="tab-panel" role="tabpanel" hidden>
+      <section id="tab-investigations" class="tab-panel" aria-label="Investigations" hidden>
         <div class="workspace">
-          <aside class="card history">
-            <div class="section-heading"><div><p class="eyebrow">Unified intake</p><h2>Incident history</h2></div><button id="refresh" type="button" class="secondary">Refresh</button></div>
+          <aside id="investigation-browser" class="card history">
+            <div class="section-heading"><h1 id="investigation-list-title">Incidents</h1><button id="refresh" type="button" class="secondary">Refresh</button></div>
             <form id="filters" class="filters">
-              <label>Source<select name="source"><option value="">All sources</option></select></label>
+              <label id="source-filter">Source<select name="source"><option value="">All sources</option></select></label>
               <label>Status<select name="status"><option value="">All statuses</option></select></label>
               <label>Namespace<select name="namespace"><option value="">All namespaces</option></select></label>
               <label>Workload<select name="workload"><option value="">All workloads</option></select></label>
@@ -70,20 +98,20 @@
             <div id="incident-list" class="incident-list"></div>
             <div class="pager"><button id="previous" type="button" class="secondary">Previous</button><span id="page-label"></span><button id="next" type="button" class="secondary">Next</button></div>
           </aside>
-          <article id="detail" class="card detail">
+          <article id="detail" class="card detail" tabindex="-1" hidden>
             <div class="empty-state"><p class="eyebrow">Investigation detail</p><h2>Select an incident</h2><p>Evidence, findings, policy decisions, and notification state appear here.</p></div>
           </article>
         </div>
       </section>
 
-      <section id="tab-dashboard" class="tab-panel card" role="tabpanel" hidden>
+      <section id="tab-dashboard" class="tab-panel card" hidden>
         <div class="section-heading"><div><p class="eyebrow">Read-only overview</p><h1>Operations dashboard</h1></div><button id="refresh-dashboard" type="button" class="secondary">Refresh</button></div>
         <p class="dashboard-note">A snapshot of recorded operational data and effective configuration. Configuration remains managed through deployment YAML; this view makes no changes.</p>
         <div id="dashboard-status" class="status-line" role="status"></div>
         <div id="dashboard-content"></div>
       </section>
 
-      <section id="tab-remediation" class="tab-panel" role="tabpanel" hidden>
+      <section id="tab-remediation" class="tab-panel" hidden>
         <div class="workspace remediation-workspace">
           <aside class="card history">
             <div class="section-heading"><div><p class="eyebrow">Human approval</p><h2>Remediation queue</h2></div><button id="refresh-remediation" type="button" class="secondary">Refresh</button></div>

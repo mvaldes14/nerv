@@ -9,7 +9,13 @@
   let hasMore = false;
   let selectedIncidentID = '';
   let selectedProposalID = '';
-  let activeTab = 'ask';
+  let activeTab = 'investigate';
+  let listTab = '';
+  let listVersion = 0;
+  let recentVersion = 0;
+  let launch = null;
+  let detailClock;
+  const launchTimeout = 5 * 60 * 1000;
   let filterOptionsLoaded = false;
   let prRefreshFailures = 0;
   let dashboardLoad = null;
@@ -17,7 +23,7 @@
   const $ = (selector) => document.querySelector(selector);
   const incidentList = $('#incident-list');
   const incidentDetail = $('#detail');
-  const askHistoryList = $('#ask-history-list');
+  const recentList = $('#recent-list');
   const remediationList = $('#remediation-list');
   const remediationDetail = $('#remediation-detail');
 
@@ -48,15 +54,33 @@
     if (authenticated) $('#connection').textContent = 'Token active for 30 minutes';
   }
 
-  function resetConversation() {
-    const greeting = document.createElement('div');
-    greeting.className = 'message assistant';
-    greeting.append(text('strong', 'NERV'), text('p', 'Ask a freeform question. Each question runs as a separate investigation; responses stay visible in this browser session and can be opened from Incidents.'));
-    $('#conversation').replaceChildren(greeting);
-    $('#ask-form').reset();
-    $('#ask-status').textContent = '';
-    $('#ask-status').className = '';
-    $('#new-conversation').hidden = true;
+  function resetLauncher() {
+    $('#investigation-form').reset();
+    $('#target-options').open = false;
+    $('#question').setCustomValidity('');
+    $('#launch-status').textContent = '';
+  }
+
+  function showLaunch(pending) {
+    for (const id of ['launcher-input', 'suggestions']) $(`#${id}`).hidden = !!pending;
+    $('#run-investigation').disabled = !!pending;
+    $('#launch-running').hidden = !pending;
+    $('#running-question').textContent = pending?.question || '';
+    if (pending) updateElapsed($('#launch-elapsed'), pending.started);
+  }
+
+  function updateElapsed(node, started) {
+    const elapsed = Math.max(0, Math.floor((Date.now() - started) / 1000));
+    if (!Number.isFinite(elapsed)) return;
+    const minutes = Math.floor(elapsed / 60);
+    node.textContent = (minutes ? `${minutes}m ` : '') + `${elapsed % 60}s elapsed`;
+  }
+
+  function finishLaunch(pending) {
+    clearTimeout(pending.timeout);
+    clearInterval(pending.clock);
+    launch = null;
+    showLaunch(null);
   }
 
   function cancelDashboardLoad() {
@@ -70,16 +94,24 @@
     cancelDashboardLoad();
     $('#dashboard-content').replaceChildren();
     $('#dashboard-status').textContent = '';
-    activeTab = 'ask';
+    if (launch) {
+      launch.controller.abort();
+      finishLaunch(launch);
+    }
+    clearInterval(detailClock);
+    ++listVersion;
+    ++recentVersion;
+    activeTab = 'investigate';
+    listTab = '';
     offset = 0;
     hasMore = false;
     selectedIncidentID = '';
     selectedProposalID = '';
     filterOptionsLoaded = false;
     incidentList.replaceChildren();
-    askHistoryList.replaceChildren();
+    recentList.replaceChildren();
     remediationList.replaceChildren();
-    resetConversation();
+    resetLauncher();
     incidentDetail.replaceChildren(text('p', 'Select an incident after reconnecting.', 'status-line'));
     remediationDetail.replaceChildren(text('p', 'Select a proposal after reconnecting.', 'status-line'));
   }
@@ -99,13 +131,17 @@
     let body = {};
     const contentType = response.headers.get('content-type') || '';
     if (contentType.includes('application/json')) {
-      try { body = await response.json(); } catch (_) { body = {}; }
+      try { body = await response.json(); } catch (error) { if (options.signal?.aborted) throw error; }
     } else {
       const responseText = await response.text();
       body = {error: responseText || `Unexpected response type: ${contentType || 'unknown'}`};
     }
     if (response.status === 401 && !options.signal?.aborted && token() === bearer) lockOperator();
-    if (!response.ok) throw new Error(body.error || `Request failed (${response.status})`);
+    if (!response.ok) {
+      const error = new Error(body?.error || `HTTP ${response.status}`);
+      error.status = response.status;
+      throw error;
+    }
     return body;
   }
 
@@ -225,11 +261,7 @@
   function findingStatus(finding, incidentStatus) {
     if (finding?.decision?.action === 'suppress') return 'Suppressed';
     if (finding?.budget?.stop_reason === 'no_evidence') return 'No live evidence';
-    if (incidentStatus) return formatKey(incidentStatus);
-    const budget = finding?.budget || {};
-    if (budget.stop_reason || (budget.outcome && budget.outcome !== 'answered')) return 'Inconclusive';
-    if (budget.outcome === 'answered') return 'Completed';
-    return 'Response received';
+    return formatKey(incidentStatus);
   }
 
   function executionDetails(incident, finding) {
@@ -437,50 +469,88 @@
     }
   }
 
+  function isManual(source) {
+    return source === 'http.ask' || source === 'cli';
+  }
+
+  function isInvestigationTab(tab) {
+    return tab === 'history' || tab === 'incidents';
+  }
+
+  function routeFor(tab, id = '') {
+    return isInvestigationTab(tab) && id ? `#${tab}/${encodeURIComponent(id)}` : `#${tab}`;
+  }
+
   function routeFromHash() {
     const parts = location.hash.slice(1).split('/');
-    const tab = ['ask', 'incidents', 'remediation', 'dashboard'].includes(parts[0]) ? parts[0] : 'ask';
+    const tab = ['investigate', 'history', 'incidents', 'remediation', 'dashboard'].includes(parts[0]) ? parts[0] : 'investigate';
     let incidentID = '';
-    if (tab === 'incidents' && parts[1]) {
+    if (isInvestigationTab(tab) && parts[1]) {
       try { incidentID = decodeURIComponent(parts.slice(1).join('/')); } catch (_) { incidentID = ''; }
     }
     return {tab, incidentID};
   }
 
+  function navigate(tab, id = '') {
+    const route = routeFor(tab, id);
+    if (location.hash !== route) history.pushState(null, '', route);
+    activateTab(tab, id);
+  }
+
+  function setActivePanel(name, id) {
+    activeTab = name;
+    selectedIncidentID = id;
+    for (const link of document.querySelectorAll('.tab')) {
+      const selected = link.dataset.tab === name;
+      link.classList.toggle('active', selected);
+      if (selected) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    }
+    const workspace = isInvestigationTab(name);
+    for (const panel of document.querySelectorAll('.tab-panel')) panel.hidden = panel.id !== `tab-${workspace ? 'investigations' : name}`;
+    if (workspace) {
+      const listVisible = name === 'incidents' || !id;
+      $('#investigation-browser').hidden = !listVisible;
+      incidentDetail.hidden = name === 'history' && !id;
+      $('#tab-investigations').classList.toggle('standalone', name === 'history');
+      $('#tab-investigations').classList.toggle('has-investigation-detail', !!id);
+      $('#investigation-list-title').textContent = name === 'history' ? 'Investigation history' : 'Incidents';
+      $('#source-filter').hidden = name === 'history';
+      if (listVisible && listTab !== name) {
+        listTab = name;
+        offset = 0;
+        $('#filters').reset();
+        filterOptionsLoaded = false;
+      }
+    }
+  }
+
   function activateTab(name, incidentID = '') {
     if (name !== 'dashboard') cancelDashboardLoad();
-    activeTab = name;
-    for (const button of document.querySelectorAll('.tab')) {
-      const selected = button.dataset.tab === name;
-      button.classList.toggle('active', selected);
-      button.setAttribute('aria-selected', String(selected));
-    }
-    for (const panel of document.querySelectorAll('.tab-panel')) panel.hidden = panel.id !== `tab-${name}`;
-    const route = name === 'incidents' && incidentID ? `#incidents/${encodeURIComponent(incidentID)}` : `#${name}`;
-    history.replaceState(null, '', route);
-    if (name === 'ask') loadAskHistory();
-    if (name === 'incidents') {
-      loadFilterOptions().then(loadIncidents);
-      if (incidentID) loadIncidentDetail(incidentID, false);
+    clearInterval(detailClock);
+    ++listVersion;
+    ++recentVersion;
+    setActivePanel(name, incidentID);
+    history.replaceState(null, '', routeFor(name, incidentID));
+    if (name === 'investigate') loadRecent();
+    if (isInvestigationTab(name)) {
+      if (name === 'incidents' || !incidentID) loadInvestigationList();
+      if (incidentID) loadIncidentDetail(incidentID);
+      else incidentDetail.replaceChildren(text('p', 'Select an incident to review evidence, findings and notifications.', 'status-line'));
     }
     if (name === 'remediation') loadRemediationQueue();
     if (name === 'dashboard') loadDashboard();
   }
 
-  async function loadFilterOptions() {
-    if (!token() || filterOptionsLoaded) return;
-    try {
-      const options = await api('/investigations/filter-options');
-      populateSelect('#filters select[name="source"]', options.sources || [], 'All sources');
-      populateSelect('#filters select[name="status"]', options.statuses || [], 'All statuses');
-      populateSelect('#filters select[name="namespace"]', options.namespaces || [], 'All namespaces');
-      populateSelect('#filters select[name="workload"]', options.workloads || [], 'All workloads');
-      filterOptionsLoaded = true;
-    } catch (error) {
-      const status = $('#list-status');
-      status.textContent = error.message;
-      status.className = 'status-line error';
-    }
+  async function loadFilterOptions(current) {
+    if (filterOptionsLoaded) return;
+    const options = await api('/investigations/filter-options');
+    if (!current()) return;
+    populateSelect('#filters select[name="source"]', (options.sources || []).filter(source => !isManual(source)), 'All sources');
+    populateSelect('#filters select[name="status"]', options.statuses || [], 'All statuses');
+    populateSelect('#filters select[name="namespace"]', options.namespaces || [], 'All namespaces');
+    populateSelect('#filters select[name="workload"]', options.workloads || [], 'All workloads');
+    filterOptionsLoaded = true;
   }
 
   function populateSelect(selector, values, emptyLabel) {
@@ -500,90 +570,118 @@
     if (values.includes(current)) select.value = current;
   }
 
-  function currentFilters() {
+  function currentFilters(tab) {
     const data = new FormData($('#filters'));
-    const params = new URLSearchParams({limit: String(pageSize), offset: String(offset)});
-    for (const name of ['source', 'status', 'namespace', 'workload']) {
+    const params = new URLSearchParams({limit: String(pageSize), offset: String(offset), category: tab === 'history' ? 'manual' : 'operational'});
+    const names = ['status', 'namespace', 'workload'];
+    if (tab === 'incidents') names.push('source');
+    for (const name of names) {
       const value = String(data.get(name) || '').trim();
       if (value) params.set(name, value);
     }
     return params;
   }
 
-  async function loadIncidents() {
-    if (!token()) return;
+  async function loadInvestigationList() {
+    if (!token() || !isInvestigationTab(activeTab) || $('#investigation-browser').hidden) return;
+    const tab = activeTab;
+    const version = ++listVersion;
+    const current = () => version === listVersion && activeTab === tab && !!token();
+    const label = tab === 'history' ? 'investigations' : 'incidents';
     const status = $('#list-status');
-    status.textContent = 'Loading incidents…';
+    status.textContent = `Loading ${label}…`;
     status.className = 'status-line';
     incidentList.replaceChildren();
+    $('#page-label').textContent = '';
+    $('#next').disabled = $('#previous').disabled = true;
+    hasMore = false;
     try {
-      const page = await api(`/investigations?${currentFilters()}`);
+      let filterError;
+      try { await loadFilterOptions(current); } catch (error) { filterError = error; }
+      if (!current()) return;
+      const page = await api(`/investigations?${currentFilters(tab)}`);
+      if (!current()) return;
+      const items = page.items || [];
       hasMore = page.has_more;
-      if (!page.items.length) incidentList.append(text('p', 'No incidents match these filters.', 'status-line'));
-      for (const incident of page.items) incidentList.append(incidentButton(incident));
-      status.textContent = `${page.items.length} incident${page.items.length === 1 ? '' : 's'} loaded`;
-      $('#page-label').textContent = page.items.length ? `Showing ${offset + 1}–${offset + page.items.length}` : '';
+      if (!items.length) incidentList.append(text('p', `No ${label} match these filters.`, 'status-line'));
+      for (const incident of items) incidentList.append(investigationLink(incident, tab));
+      status.textContent = filterError ? `Filter options unavailable: ${filterError.message}` : '';
+      status.className = filterError ? 'status-line error' : 'status-line';
+      $('#page-label').textContent = items.length ? `Showing ${offset + 1}–${offset + items.length}` : '';
       $('#previous').disabled = offset === 0;
       $('#next').disabled = !hasMore;
     } catch (error) {
-      status.textContent = error.message;
+      if (!current()) return;
+      status.textContent = `Could not load ${label}: ${error.message}`;
       status.className = 'status-line error';
-      $('#page-label').textContent = '';
-      $('#previous').disabled = true;
-      $('#next').disabled = true;
     }
   }
 
-  function incidentButton(incident) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.dataset.incidentId = incident.id;
-    button.className = `incident${incident.id === selectedIncidentID ? ' active' : ''}`;
-    const top = document.createElement('div');
-    top.className = 'incident-top';
-    top.append(badge(incident.status, incident.status !== 'completed'), text('span', incident.source, 'meta'));
-    button.append(top, text('strong', incident.question || incident.id));
-    const meta = document.createElement('div');
-    meta.className = 'meta';
-    meta.append(text('span', formatTime(incident.updated_at)));
-    button.append(meta);
-    button.addEventListener('click', () => loadIncidentDetail(incident.id));
-    return button;
+  function investigationLink(incident, tab, recent = false) {
+    const selected = incident.id === selectedIncidentID && !recent;
+    const link = text('a', '', `incident${selected ? ' active' : ''}`);
+    link.href = routeFor(tab, incident.id);
+    link.dataset.incidentId = incident.id;
+    if (selected) link.setAttribute('aria-current', 'page');
+    const meta = text('div', '', 'meta');
+    meta.append(badge(formatKey(incident.status), incident.status !== 'completed'),
+      text('span', formatTime(tab === 'history' ? incident.created_at : incident.updated_at)));
+    if (tab === 'incidents') meta.append(text('span', incident.source));
+    if (tab === 'history' && !recent) {
+      if (incident.target) meta.append(text('span', targetName(incident.target)));
+      if (incident.confidence) meta.append(text('span', `${formatKey(incident.confidence)} confidence`));
+    }
+    link.append(text('strong', incident.question || incident.id), meta);
+    return link;
   }
 
-  async function loadAskHistory() {
+  async function loadRecent() {
     if (!token()) return;
-    const status = $('#ask-history-status');
-    status.textContent = 'Loading persisted questions…';
+    const version = ++recentVersion;
+    const current = () => version === recentVersion && activeTab === 'investigate' && !!token();
+    const status = $('#recent-status');
+    status.textContent = 'Loading recent investigations…';
     status.className = 'status-line';
-    askHistoryList.replaceChildren();
+    recentList.replaceChildren();
     try {
-      const page = await api(`/investigations?limit=${pageSize}&offset=0&source=${encodeURIComponent('http.ask')}`);
-      if (!page.items.length) askHistoryList.append(text('p', 'No persisted Ask investigations yet.', 'status-line'));
-      for (const incident of page.items) askHistoryList.append(askHistoryButton(incident));
-      status.textContent = `${page.items.length} persisted question${page.items.length === 1 ? '' : 's'} loaded`;
+      const page = await api('/investigations?category=manual&limit=5');
+      if (!current()) return;
+      const items = page.items || [];
+      status.textContent = items.length ? '' : 'No manual investigations yet.';
+      for (const incident of items) recentList.append(investigationLink(incident, 'history', true));
     } catch (error) {
-      status.textContent = error.message;
+      if (!current()) return;
+      status.textContent = `Could not load recent investigations: ${error.message}`;
       status.className = 'status-line error';
     }
   }
 
-  function askHistoryButton(incident) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'incident';
-    const top = document.createElement('div');
-    top.className = 'incident-top';
-    top.append(badge(incident.status, incident.status !== 'completed'), text('span', formatTime(incident.updated_at), 'meta'));
-    button.append(top, text('strong', incident.question || incident.id), text('div', `ID ${incident.id}`, 'meta'));
-    button.addEventListener('click', () => activateTab('incidents', incident.id));
-    return button;
+  function manualDetailActions() {
+    const actions = text('div', '', 'detail-actions');
+    const back = text('a', 'Back to History');
+    back.href = '#history';
+    const start = text('button', 'New Investigation');
+    start.type = 'button';
+    start.addEventListener('click', () => {
+      resetLauncher();
+      navigate('investigate');
+      $(launch ? '#running-title' : '#question').focus();
+    });
+    actions.append(back, start);
+    return actions;
   }
 
-  function renderIncidentDetail(data) {
+  function renderIncidentDetail(data, notice = '') {
     const incident = data.incident;
     const finding = data.finding ?? {};
+    clearInterval(detailClock);
     incidentDetail.replaceChildren();
+    if (isManual(incident.source)) incidentDetail.append(manualDetailActions());
+    if (notice) {
+      const status = text('p', notice, 'status-line');
+      status.setAttribute('role', 'status');
+      incidentDetail.append(status);
+    }
     const heading = document.createElement('div');
     heading.className = 'section-heading';
     const title = document.createElement('div');
@@ -604,36 +702,54 @@
     incidentDetail.append(meta);
 
     if (incident.status === 'running') {
-      const controls = section('Operational controls');
-      controls.append(text('p', 'Cancel DBOS execution, mark this investigation failed, release its admission lease, and apply detector cooldown.', 'status-line'));
+      const started = Date.parse(incident.created_at);
+      if (Number.isFinite(started)) {
+        const elapsed = text('span', '');
+        meta.append(elapsed);
+        updateElapsed(elapsed, started);
+        detailClock = setInterval(() => updateElapsed(elapsed, started), 1000);
+      }
+      const controls = section('Investigation running');
+      controls.append(text('p', 'NERV is collecting and analyzing evidence. Refresh to check for findings.', 'status-line'));
       const actions = document.createElement('div');
       actions.className = 'form-actions';
+      const refresh = text('button', 'Refresh status', 'secondary');
+      refresh.type = 'button';
+      refresh.addEventListener('click', () => loadIncidentDetail(incident.id));
       const cancel = text('button', 'Cancel investigation', 'danger');
       cancel.type = 'button';
       const result = text('span', '', 'status-line');
+      result.setAttribute('role', 'status');
       cancel.addEventListener('click', async () => {
         if (!window.confirm(`Cancel investigation ${incident.id}? This marks it failed and cannot be resumed from the operator UI.`)) return;
-        cancel.disabled = true;
+        cancel.disabled = refresh.disabled = true;
         result.textContent = 'Cancelling investigation…';
         result.className = 'status-line';
         try {
           const updated = await api(`/investigations/${encodeURIComponent(incident.id)}/cancel`, {method: 'POST'});
-          renderIncidentDetail(updated);
-          await loadIncidents();
+          if (!incidentDetail.contains(heading) || !ensureIncidentSession(incident.id)) return;
+          renderIncidentDetail(updated, 'Cancellation requested successfully. NERV records cancelled investigations as failed.');
+          incidentDetail.focus();
+          await loadInvestigationList();
         } catch (error) {
           result.textContent = error.message;
           result.className = 'status-line error';
-          cancel.disabled = false;
+          cancel.disabled = refresh.disabled = false;
         }
       });
-      actions.append(cancel, result);
+      actions.append(refresh, cancel, result);
       controls.append(actions);
       incidentDetail.append(controls);
     }
 
     const suppressed = finding?.decision?.action === 'suppress';
     const outcome = section(suppressed ? 'Policy outcome' : 'Conclusion');
-    const unavailable = incident.status === 'running' ? 'Investigation in progress…' : 'No finding recorded for this investigation.';
+    const unavailable = {
+      running: 'Investigation in progress…',
+      failed: 'The investigation failed or was cancelled. No finding was recorded.',
+      cancelled: 'The investigation was cancelled.',
+      inconclusive: 'The investigation did not reach a conclusion.'
+    }[incident.status] || 'No finding recorded for this investigation.';
     outcome.append(text('div', finding.answer || unavailable, 'output'));
     incidentDetail.append(outcome);
 
@@ -680,7 +796,7 @@
   }
 
   function ensureIncidentSession(id) {
-    if (selectedIncidentID !== id) return false;
+    if (!isInvestigationTab(activeTab) || selectedIncidentID !== id) return false;
     if (token()) return true;
     lockOperator();
     const status = $('#auth-status');
@@ -717,18 +833,30 @@
     }
   }
 
-  async function loadIncidentDetail(id, updateRoute = true) {
-    selectedIncidentID = id;
-    if (updateRoute && activeTab === 'incidents') history.replaceState(null, '', `#incidents/${encodeURIComponent(id)}`);
+  async function loadIncidentDetail(id) {
+    clearInterval(detailClock);
     const loading = text('p', 'Loading investigation…', 'status-line');
+    loading.setAttribute('role', 'status');
     incidentDetail.replaceChildren(loading);
     try {
       const data = await api(`/investigations/${encodeURIComponent(id)}`);
       if (!incidentDetail.contains(loading) || !ensureIncidentSession(id)) return;
+      const tab = isManual(data.incident.source) ? 'history' : 'incidents';
+      if (tab !== activeTab) {
+        ++listVersion;
+        setActivePanel(tab, id);
+        history.replaceState(null, '', routeFor(tab, id));
+        if (tab === 'incidents') loadInvestigationList();
+      }
       renderIncidentDetail(data);
-      for (const button of incidentList.querySelectorAll('.incident')) button.classList.toggle('active', button.dataset.incidentId === id);
+      incidentDetail.focus();
     } catch (error) {
-      if (incidentDetail.contains(loading) && ensureIncidentSession(id)) incidentDetail.replaceChildren(text('p', error.message, 'error'));
+      if (!incidentDetail.contains(loading) || !ensureIncidentSession(id)) return;
+      const retry = text('button', 'Retry loading', 'secondary');
+      retry.type = 'button';
+      retry.addEventListener('click', () => loadIncidentDetail(id));
+      incidentDetail.replaceChildren(text('p', `Could not load investigation: ${error.message}`, 'error'), retry);
+      incidentDetail.focus();
     }
   }
 
@@ -956,72 +1084,81 @@
 
   $('#forget-token').addEventListener('click', lockOperator);
 
-  function appendConversationMessage(role, content, incidentID = '') {
-    $('#new-conversation').hidden = false;
-    const message = document.createElement('div');
-    message.className = `message ${role}`;
-    message.append(text('strong', role === 'assistant' ? 'NERV' : 'You'), text('p', content));
-    if (incidentID) {
-      const open = text('button', 'Open investigation', 'secondary');
-      open.type = 'button';
-      open.addEventListener('click', () => {
-        selectedIncidentID = incidentID;
-        activateTab('incidents', incidentID);
-      });
-      message.append(open);
-    }
-    $('#conversation').append(message);
-    message.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+  $('#question').addEventListener('input', () => $('#question').setCustomValidity(''));
+  for (const suggestion of document.querySelectorAll('#suggestions button')) {
+    suggestion.addEventListener('click', () => {
+      const question = $('#question');
+      question.value = suggestion.textContent.trim();
+      question.setCustomValidity('');
+      question.focus();
+    });
   }
 
-  $('#ask-form').addEventListener('submit', async (event) => {
+  $('#investigation-form').addEventListener('submit', async (event) => {
     event.preventDefault();
-    const form = event.currentTarget;
-    const data = new FormData(form);
-    const status = $('#ask-status');
-    const submit = form.querySelector('button[type="submit"]');
-    const body = {question: String(data.get('question') || '').trim()};
-    appendConversationMessage('user', body.question);
-    submit.disabled = true;
-    $('#new-conversation').disabled = true;
-    status.textContent = 'Investigation running…';
-    status.className = '';
+    if (launch || !token()) return;
+    const data = new FormData(event.currentTarget);
+    const read = name => String(data.get(name) || '').trim();
+    const body = {question: read('question')};
+    if (!body.question || [...body.question].length > 4000) {
+      const question = $('#question');
+      question.setCustomValidity(body.question ? 'Use 4,000 characters or less.' : 'Enter an investigation question.');
+      question.reportValidity();
+      return;
+    }
+    const target = {};
+    for (const name of ['namespace', 'kind', 'name', 'container']) {
+      const value = read(name);
+      if (value) target[name] = value;
+    }
+    if (Object.keys(target).length) body.target = target;
+
+    const status = $('#launch-status');
+    status.textContent = '';
+    const pending = {question: body.question, started: Date.now(), controller: new AbortController()};
+    launch = pending;
+    showLaunch(pending);
+    $('#running-title').focus();
+    pending.clock = setInterval(() => updateElapsed($('#launch-elapsed'), pending.started), 1000);
+    pending.timeout = setTimeout(() => pending.controller.abort(), launchTimeout);
     try {
-      const finding = await api('/ask', {method: 'POST', body: JSON.stringify(body)});
-      status.textContent = findingStatus(finding);
-      status.className = 'status-line';
-      appendConversationMessage('assistant', finding.answer || 'Investigation completed without a textual answer.', finding.id);
-      form.reset();
-      selectedIncidentID = finding.id;
-      offset = 0;
-      await loadAskHistory();
+      const finding = await api('/ask', {method: 'POST', body: JSON.stringify(body), signal: pending.controller.signal});
+      if (launch !== pending) return;
+      if (!finding?.id) throw new Error('The API response did not include an investigation ID.');
+      resetLauncher();
+      if (activeTab === 'investigate') navigate('history', finding.id);
+      else if (activeTab === 'history') loadInvestigationList();
     } catch (error) {
-      status.textContent = error.message;
-      status.className = 'error';
-      appendConversationMessage('assistant', `Request failed: ${error.message}`);
+      if (launch !== pending) return;
+      const timedOut = pending.controller.signal.aborted || [408, 504].includes(error.status)
+        || /timed out awaiting workflow result|context deadline exceeded/i.test(error.message);
+      const message = timedOut ? 'The request timed out while waiting for a result.'
+        : error.status ? `Request failed (HTTP ${error.status}): ${error.message}`
+          : error instanceof TypeError ? 'Could not reach the investigation API or read its response.'
+            : error.message;
+      status.textContent = `${message} This does not confirm the investigation stopped. Check History before retrying.`;
+      if (activeTab === 'investigate') loadRecent();
+      else if (activeTab === 'history') loadInvestigationList();
     } finally {
-      submit.disabled = false;
-      $('#new-conversation').disabled = false;
+      if (launch === pending) {
+        finishLaunch(pending);
+        if (activeTab === 'investigate') $('#question').focus();
+      }
     }
   });
 
-  $('#new-conversation').addEventListener('click', resetConversation);
-
-  for (const button of document.querySelectorAll('.tab')) button.addEventListener('click', () => activateTab(button.dataset.tab));
-  $('#filters').addEventListener('submit', (event) => { event.preventDefault(); offset = 0; loadIncidents(); });
+  $('#filters').addEventListener('submit', (event) => { event.preventDefault(); offset = 0; loadInvestigationList(); });
   $('#clear-filters').addEventListener('click', () => {
     $('#filters').reset();
     offset = 0;
-    loadIncidents();
+    loadInvestigationList();
   });
-  $('#refresh-ask-history').addEventListener('click', loadAskHistory);
-  $('#refresh').addEventListener('click', async () => {
+  $('#refresh').addEventListener('click', () => {
     filterOptionsLoaded = false;
-    await loadFilterOptions();
-    loadIncidents();
+    loadInvestigationList();
   });
-  $('#previous').addEventListener('click', () => { offset = Math.max(0, offset - pageSize); loadIncidents(); });
-  $('#next').addEventListener('click', () => { if (hasMore) { offset += pageSize; loadIncidents(); } });
+  $('#previous').addEventListener('click', () => { offset = Math.max(0, offset - pageSize); loadInvestigationList(); });
+  $('#next').addEventListener('click', () => { if (hasMore) { offset += pageSize; loadInvestigationList(); } });
   $('#refresh-dashboard').addEventListener('click', loadDashboard);
   $('#refresh-remediation').addEventListener('click', loadRemediationQueue);
   $('#remediation-status').addEventListener('change', () => { selectedProposalID = ''; loadRemediationQueue(); });

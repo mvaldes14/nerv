@@ -817,7 +817,7 @@ func (p *Postgres) ListIncidents(ctx context.Context, filter investigation.Incid
 		var targetJSON, labelsJSON, annotationsJSON []byte
 		if err := rows.Scan(
 			&item.ID, &item.WorkflowID, &item.Source, &item.Question, &item.Status,
-			&targetJSON, &labelsJSON, &annotationsJSON, &item.CreatedAt, &item.UpdatedAt,
+			&targetJSON, &labelsJSON, &annotationsJSON, &item.CreatedAt, &item.UpdatedAt, &item.Confidence,
 		); err != nil {
 			return investigation.IncidentPage{}, fmt.Errorf("scan incident: %w", err)
 		}
@@ -888,15 +888,25 @@ func incidentListQuery(filter investigation.IncidentFilter) (string, []any) {
 	var query strings.Builder
 	query.WriteString(`
 SELECT i.id, i.workflow_id, i.source, i.question, i.status, i.target, i.labels, i.annotations,
-       i.created_at, i.updated_at
+       i.created_at, i.updated_at, COALESCE(f.confidence, '')
 FROM nerv.incidents i
+LEFT JOIN nerv.findings f ON f.incident_id = i.id
 WHERE true`)
-	args := make([]any, 0, 6)
+	args := make([]any, 0, 7)
 	add := func(clause string, value any) {
 		args = append(args, value)
 		query.WriteString(clause)
 		query.WriteByte('$')
 		query.WriteString(strconv.Itoa(len(args)))
+	}
+	switch filter.Category {
+	case investigation.IncidentCategoryManual, investigation.IncidentCategoryOperational:
+		clause := " AND i.source = ANY("
+		if filter.Category == investigation.IncidentCategoryOperational {
+			clause = " AND i.source <> ALL("
+		}
+		add(clause, []string{investigation.SourceHTTPAsk, investigation.SourceCLI})
+		query.WriteByte(')')
 	}
 	if filter.Source != "" {
 		add(" AND i.source = ", filter.Source)
@@ -920,8 +930,11 @@ WHERE true`)
 }
 
 func decodeIncidentContext(item *investigation.IncidentSummary, targetJSON, labelsJSON, annotationsJSON []byte) error {
-	if err := json.Unmarshal(targetJSON, &item.Target); err != nil {
-		return fmt.Errorf("decode target: %w", err)
+	// Older records can store an absent target as SQL NULL instead of JSON null.
+	if targetJSON != nil {
+		if err := json.Unmarshal(targetJSON, &item.Target); err != nil {
+			return fmt.Errorf("decode target: %w", err)
+		}
 	}
 	if err := json.Unmarshal(labelsJSON, &item.Labels); err != nil {
 		return fmt.Errorf("decode labels: %w", err)

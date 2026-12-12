@@ -10,16 +10,36 @@ class Element {
   get textContent() { return [this.value, ...this.children.map(child => child.textContent)].join(' '); }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; this.value = ''; }
-  reset() {}
+  dataset = {};
+  fields = {};
+  listeners = {};
+  classes = new Set();
+  classList = {toggle: (name, active) => active ? this.classes.add(name) : this.classes.delete(name)};
+  reset() { this.fields = {}; this.resetCalled = true; }
   setAttribute(key, value) { this[key] = value; }
+  removeAttribute(key) { delete this[key]; }
+  contains(node) { return this === node || this.children.some(child => child.contains(node)); }
+  focus() {}
+  setCustomValidity(value) { this.validation = value; }
+  reportValidity() {}
+  addEventListener(type, listener) { this.listeners[type] = listener; }
+  fire(type) { return this.listeners[type]?.({currentTarget: this, preventDefault() {}}); }
 }
 
 function harness() {
   const nodes = new Map();
   const storage = new Map();
+  const html = fs.readFileSync(path.join(__dirname, 'ui/index.html'), 'utf8');
+  const tabs = Array.from(html.matchAll(/data-tab="([^"]+)"/g), ([, name]) => {
+    const link = new Element('a');
+    link.dataset.tab = name;
+    return link;
+  });
+  const panels = Array.from(html.matchAll(/id="([^"]+)" class="tab-panel/g), ([, id]) => Object.assign(new Element('section'), {id}));
+  const suggestion = Object.assign(new Element('button'), {textContent: 'What is the current health of the cluster?'});
   const document = {
     createElement: tag => new Element(tag),
-    querySelectorAll: () => [],
+    querySelectorAll: selector => ({'.tab': tabs, '.tab-panel': panels, '#suggestions button': [suggestion]})[selector] || [],
     querySelector: selector => {
       if (!nodes.has(selector)) nodes.set(selector, new Element(selector));
       return nodes.get(selector);
@@ -30,15 +50,52 @@ function harness() {
     setItem: (key, value) => storage.set(key, value),
     removeItem: key => storage.delete(key)
   };
-  const context = vm.createContext({document, sessionStorage, TextEncoder, AbortController, Headers, history: {replaceState() {}}});
+  const location = {hash: ''};
+  const window = new Element('window');
+  window.confirm = () => true;
+  const setHash = (_, __, hash) => { location.hash = hash; };
+  let expire;
+  const context = vm.createContext({
+    document, sessionStorage, TextEncoder, AbortController, Headers, TypeError, window, location, URLSearchParams,
+    FormData: class { constructor(form) { this.fields = form.fields; } get(name) { return this.fields[name]; } },
+    history: {replaceState: setHash, pushState: setHash},
+    setTimeout: fn => { expire = fn; return fn; }, clearTimeout: () => {},
+    setInterval: () => 1, clearInterval: () => {}
+  });
   const source = fs.readFileSync(path.join(__dirname, 'ui/app.js'), 'utf8');
-  const setup = source.slice(0, source.indexOf("  $('#auth-form').addEventListener"));
-  vm.runInContext(setup + `
-    globalThis.dashboardTest = {renderDashboard, loadDashboard,
+  vm.runInContext(source.replace('  initialize();', `
+    globalThis.uiTest = {renderDashboard, loadDashboard, initialize,
       resetOperatorState, saveToken, token, activateTab, lockOperator,
-      setAskLoader: fn => { loadAskHistory = fn; }, setApi: fn => { api = fn; }};
-  })();`, context);
-  return {...context.dashboardTest, document, setFetch: fn => {context.fetch = fn;}};
+      setRecentLoader: fn => { loadRecent = fn; }, setApi: fn => { api = fn; }};
+  `), context);
+  return {...context.uiTest, document, tabs, panels, suggestion, location,
+    expireRequest: () => expire(),
+    hashChange: hash => { location.hash = hash; window.fire('hashchange'); },
+    setFetch: fn => {context.fetch = fn;}};
+}
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const byID = (h, id) => h.document.querySelector('#' + id);
+const find = (node, content) => node.textContent.trim() === content ? node : node.children.map(child => find(child, content)).find(Boolean);
+
+const seed = {
+  id: 'first', source: 'http.ask', question: 'Why did checkout restart?', status: 'inconclusive',
+  created_at: '2026-12-01T10:00:00Z', target: {namespace: 'apps', name: 'checkout'}, confidence: 'low'
+};
+
+function stubInvestigations(h, read) {
+  h.saveToken('test-token');
+  const calls = [];
+  h.setApi(async (url, options = {}) => {
+    calls.push({url, ...options});
+    if (url === '/auth/check') return {authenticated: true};
+    if (url === '/investigations/filter-options') return {
+      sources: ['http.ask', 'cli', 'http.alert', 'kubernetes.detector', 'event.other'], statuses: ['completed', 'running']
+    };
+    if (url.endsWith('/remediation-proposals')) return {items: []};
+    return read(url, options);
+  });
+  return calls;
 }
 
 const snapshot = {
@@ -115,13 +172,13 @@ test('disconnect and newer refresh invalidate outstanding responses', async () =
 test('leaving dashboard aborts its request, resets refresh, and ignores stale completion', async () => {
   const h = harness();
   h.saveToken('test-token');
-  h.setAskLoader(() => {});
+  h.setRecentLoader(() => {});
   let finish, signal;
   h.setApi((url, options) => new Promise(resolve => {finish = resolve; signal = options.signal;}));
   const pending = h.loadDashboard();
   const refresh = h.document.querySelector('#refresh-dashboard');
   assert.equal(refresh.disabled, true);
-  h.activateTab('ask');
+  h.activateTab('investigate');
   assert.equal(signal.aborted, true);
   assert.equal(refresh.disabled, false);
 
@@ -159,4 +216,147 @@ test('a current unauthorized response still disconnects the operator', async () 
   await h.loadDashboard();
   assert.equal(h.token(), '');
   assert.equal(h.document.querySelector('#operator-shell').hidden, true);
+});
+
+test('launches independent requests, guards duplicate submissions and opens standalone detail', async () => {
+  const h = harness();
+  let reply;
+  const calls = stubInvestigations(h, url => {
+    if (url === '/ask') return new Promise(resolve => { reply = resolve; });
+    if (url === '/investigations/first') return {incident: seed, finding: {answer: 'Some evidence was unavailable.'}};
+    if (url === '/investigations?category=manual&limit=5') return {items: [seed]};
+    throw Error('Unexpected URL ' + url);
+  });
+  await h.initialize();
+  await settle();
+  assert.equal(h.location.hash, '#investigate');
+  assert.equal(byID(h, 'recent-list').children[0].href, '#history/first');
+  h.suggestion.fire('click');
+  assert.match(byID(h, 'question').value, /current health/);
+  assert.equal(calls.filter(x => x.url === '/ask').length, 0);
+
+  const form = byID(h, 'investigation-form');
+  form.fields = {question: '  ', namespace: 'apps'};
+  await form.fire('submit');
+  assert.match(byID(h, 'question').validation, /Enter an investigation/);
+  form.fields = {question: '  ' + seed.question, namespace: ' apps ', kind: 'Deployment', name: 'checkout', container: 'web'};
+  const running = form.fire('submit');
+  await form.fire('submit');
+  assert.equal(byID(h, 'launch-running').hidden, false);
+  assert.equal(byID(h, 'run-investigation').disabled, true);
+  assert.match(byID(h, 'launch-elapsed').textContent, /elapsed/);
+  assert.match(byID(h, 'running-question').textContent, /checkout/);
+  const posts = () => calls.filter(x => x.url === '/ask').map(x => JSON.parse(x.body));
+  assert.deepEqual(posts(), [{question: seed.question, target: {namespace: 'apps', kind: 'Deployment', name: 'checkout', container: 'web'}}]);
+
+  reply({id: 'first', answer: 'Must be rendered from detail, not POST'});
+  await running;
+  await settle();
+  assert.equal(h.location.hash, '#history/first');
+  const detail = byID(h, 'detail');
+  assert.match(detail.textContent, /Inconclusive.*Some evidence was unavailable/s);
+  assert.doesNotMatch(detail.textContent, /Must be rendered/);
+  find(detail, 'New Investigation').fire('click');
+  assert.equal(h.location.hash, '#investigate');
+  assert.equal(byID(h, 'target-options').open, false);
+  assert.deepEqual(form.fields, {});
+  form.fields = {question: 'Another question'};
+  const second = form.fire('submit');
+  assert.deepEqual(posts()[1], {question: 'Another question'});
+  reply({id: 'first'});
+  await second;
+});
+
+test('History and Incidents share filters and pagination, with legacy deep links classified by source', async () => {
+  const h = harness();
+  const alert = {...seed, id: 'alert/1', source: 'http.alert', status: 'completed', question: 'Alert question'};
+  const calls = stubInvestigations(h, url => {
+    if (url === '/investigations/alert%2F1') return {incident: alert, notifications: [{sink: 'gotify', status: 'sent'}]};
+    if (url === '/investigations/first') return {incident: seed};
+    if (url.startsWith('/investigations?')) return {
+      items: url.includes('category=manual') ? [seed] : [alert], has_more: !url.includes('offset=25')
+    };
+    throw Error('Unexpected URL ' + url);
+  });
+  h.location.hash = '#incidents/alert%2F1';
+  await h.initialize();
+  await settle();
+  assert.equal(h.location.hash, '#incidents/alert%2F1');
+  assert.equal(h.tabs.find(x => x.dataset.tab === 'incidents')['aria-current'], 'page');
+  assert.match(byID(h, 'detail').textContent, /Notification state.*gotify/s);
+  assert.doesNotMatch(byID(h, 'detail').textContent, /New Investigation/);
+  assert.match(h.document.querySelector('#filters select[name="source"]').textContent, /event\.other/);
+  assert.doesNotMatch(h.document.querySelector('#filters select[name="source"]').textContent, /http\.ask|cli/);
+
+  h.hashChange('#incidents/first');
+  await settle();
+  assert.equal(h.location.hash, '#history/first');
+  assert.equal(byID(h, 'investigation-browser').hidden, true);
+  assert.equal(find(byID(h, 'detail'), 'Back to History').href, '#history');
+
+  h.hashChange('#history');
+  await settle();
+  assert.equal(h.tabs.find(x => x.dataset.tab === 'history')['aria-current'], 'page');
+  assert.equal(byID(h, 'source-filter').hidden, true);
+  assert.match(byID(h, 'incident-list').textContent, /apps \/ checkout.*Low confidence/s);
+  byID(h, 'filters').fields = {status: 'inconclusive', namespace: 'apps', workload: 'checkout'};
+  byID(h, 'filters').fire('submit');
+  await settle();
+  byID(h, 'next').fire('click');
+  await settle();
+  const query = new URL(calls.at(-1).url, 'http://example.test').searchParams;
+  assert.deepEqual(Object.fromEntries(query), {limit: '25', offset: '25', category: 'manual', status: 'inconclusive', namespace: 'apps', workload: 'checkout'});
+  assert.equal(byID(h, 'next').disabled, true);
+});
+
+test('running details recovered through History retain refresh and cancellation', async () => {
+  const h = harness();
+  const running = {...seed, status: 'running'};
+  const calls = stubInvestigations(h, (url, options) => {
+    if (url === '/investigations/first/cancel') {
+      assert.equal(options.method, 'POST');
+      return {incident: {...running, status: 'failed'}};
+    }
+    if (url === '/investigations/first') return {incident: running};
+    throw Error('Unexpected URL ' + url);
+  });
+  h.location.hash = '#history/first';
+  await h.initialize();
+  await settle();
+  const detail = byID(h, 'detail');
+  assert.match(detail.textContent, /checkout restart.*Running.*elapsed.*collecting and analyzing evidence/s);
+  await find(detail, 'Refresh status').fire('click');
+  await settle();
+  assert.equal(calls.filter(call => call.url === '/investigations/first').length, 2);
+  await find(detail, 'Cancel investigation').fire('click');
+  await settle();
+  assert.match(detail.textContent, /Cancellation requested successfully.*Failed/s);
+  assert.equal(find(detail, 'Cancel investigation'), undefined);
+});
+
+test('HTTP failures and browser timeouts point to durable History without claiming the run failed', async () => {
+  const h = harness();
+  let failure = 'http';
+  stubInvestigations(h, async (url, options) => {
+    if (url === '/investigations?category=manual&limit=5') return {items: null};
+    if (url === '/ask' && failure === 'http') throw Object.assign(new Error('upstream unavailable'), {status: 503});
+    if (url === '/ask' && failure === 'offline') throw new TypeError('Failed to fetch');
+    if (url === '/ask') return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)));
+    throw Error('Unexpected URL ' + url);
+  });
+  await h.initialize();
+  const form = byID(h, 'investigation-form');
+  form.fields = {question: 'Check cluster health'};
+  await form.fire('submit');
+  assert.match(byID(h, 'launch-status').textContent, /Request failed \(HTTP 503\).*Check History/);
+  failure = 'offline';
+  await form.fire('submit');
+  assert.match(byID(h, 'launch-status').textContent, /Could not reach the investigation API/);
+  failure = 'timeout';
+  const pending = form.fire('submit');
+  h.expireRequest();
+  await pending;
+  assert.match(byID(h, 'launch-status').textContent, /request timed out.*does not confirm the investigation stopped.*Check History/);
+  assert.equal(byID(h, 'run-investigation').disabled, false);
+  assert.equal(h.location.hash, '#investigate');
 });

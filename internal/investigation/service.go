@@ -99,7 +99,15 @@ type Accepted struct {
 	Status     string `json:"status"`
 }
 
+type IncidentCategory string
+
+const (
+	IncidentCategoryManual      IncidentCategory = "manual"
+	IncidentCategoryOperational IncidentCategory = "operational"
+)
+
 type IncidentFilter struct {
+	Category  IncidentCategory
 	Limit     int
 	Offset    int
 	Source    string
@@ -109,6 +117,7 @@ type IncidentFilter struct {
 }
 
 type IncidentSummary struct {
+	Confidence  string            `json:"confidence,omitempty"`
 	ID          string            `json:"id"`
 	WorkflowID  string            `json:"workflow_id"`
 	Source      string            `json:"source"`
