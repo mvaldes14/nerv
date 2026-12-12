@@ -279,11 +279,8 @@
     if (incident.updated_at) add('Updated', formatTime(incident.updated_at));
     if (incident.target) add('Workload target', targetName(incident.target));
     add('Model provider', finding?.provider);
-    add('Decision action', decision.action);
-    add('Decision provider', decision.provider);
-    add('Decision reason', decision.reason);
-    add('Decision request ID', decision.request_id);
-    if (decision.review_required) add('Review required', 'Yes');
+    // Current runs always use local investigate policy. Keep non-default historical outcomes visible.
+    if (decision.action !== 'investigate') add('Decision action', decision.action);
     add('Execution mode', budget.execution_mode);
     add('Outcome', budget.outcome);
     if (Number.isFinite(budget.rounds_used)) add('Rounds', `${budget.rounds_used}${budget.max_rounds ? ' / ' + budget.max_rounds : ''}`);
@@ -300,11 +297,6 @@
     if (budget.synthesis_compactions) add('Evidence compactions', budget.synthesis_compactions);
     const omitted = (budget.synthesis_transitions || []).reduce((total, transition) => total + (transition.omitted_records || 0), 0);
     if (omitted) add('Evidence records omitted across transitions', omitted);
-    if (budget.quality_reviews) add('Quality reviews', budget.quality_reviews);
-    if (budget.quality_review_failures) add('Quality review failures', budget.quality_review_failures);
-    if (budget.quality_rejections) add('Quality rejections', budget.quality_rejections);
-    add('Quality provider', budget.quality_provider);
-    add('Quality request ID', budget.quality_request_id);
     add('Execution stop reason', budget.stop_reason);
     details.append(grid);
     return details;

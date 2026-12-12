@@ -475,7 +475,7 @@ func TestOperatorUIRendersSuppressionAsPolicyOutcome(t *testing.T) {
 		t.Fatalf("status = %d, want %d", response.Code, http.StatusOK)
 	}
 	script := response.Body.String()
-	for _, text := range []string{"Policy outcome", "Decision reason", "Decision provider", "Decision request ID"} {
+	for _, text := range []string{"Policy outcome", "Decision action"} {
 		if !strings.Contains(script, text) {
 			t.Errorf("app.js does not contain %q", text)
 		}
