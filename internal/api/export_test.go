@@ -60,8 +60,9 @@ func exportFixture() investigation.Investigation {
 			{Source: "http.ask", Summary: "Why did checkout restart?"},
 			{Ordinal: 1, Source: "tool.get_pods", Summary: `{"status":"OOMKilled"}`, ToolArguments: json.RawMessage(`{"namespace":"apps"}`)},
 		},
-		Notes:         []investigation.Note{{ID: "note-1", Markdown: "Operator confirmed the restart.", CreatedAt: finish, EditedAt: &finish}},
-		Notifications: []investigation.NotificationAttempt{{Error: "private-notification"}},
+		PersistedBudget: json.RawMessage(`{"total_tokens":100}`),
+		Notes:           []investigation.Note{{ID: "note-1", Markdown: "Operator confirmed the restart.", CreatedAt: finish, EditedAt: &finish}},
+		Notifications:   []investigation.NotificationAttempt{{Error: "private-notification"}},
 	}
 }
 
@@ -144,7 +145,8 @@ func TestInvestigationExportPartial(t *testing.T) {
 			var report investigationExport
 			w := exportRequest(h, "json", "")
 			if err := json.Unmarshal(w.Body.Bytes(), &report); err != nil || !report.Partial || report.Status != status ||
-				report.AIFinding != nil || len(report.Evidence) != 2 || (report.CompletedAt == nil) != (status == "running") {
+				report.AIFinding != nil || report.Execution.ToolsUsed != nil || len(report.Execution.Budget) != 0 ||
+				len(report.Evidence) != 2 || (report.CompletedAt == nil) != (status == "running") {
 				t.Fatalf("unexpected partial JSON: %v %s", err, w.Body)
 			}
 			if w := exportRequest(h, "markdown", ""); !strings.Contains(w.Body.String(), "Partial results") || !strings.Contains(w.Body.String(), "OOMKilled") {
@@ -157,11 +159,153 @@ func TestInvestigationExportPartial(t *testing.T) {
 func TestInvestigationExportInconclusiveRetainsFinding(t *testing.T) {
 	s := &exportReadService{detail: exportFixture()}
 	s.detail.Incident.Status = "inconclusive"
-	s.detail.Finding.Budget.StopReason = "insufficient_evidence"
+	s.detail.PersistedBudget = json.RawMessage(`{"stop_reason":"insufficient_evidence"}`)
 	w := exportRequest(NewHandler(Dependencies{Service: s}), "markdown", "")
 	for _, want := range []string{"Partial results", "Checkout hit its memory limit", "insufficient_evidence"} {
 		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), want) {
 			t.Fatalf("partial export missing %q: %d %s", want, w.Code, w.Body)
+		}
+	}
+}
+
+func TestInvestigationExportOmitsUnpersistedExecutionMetadata(t *testing.T) {
+	s := &exportReadService{detail: exportFixture()}
+	s.detail.Finding.AttemptedTools = []string{"nonpersisted-attempt"}
+	s.detail.Finding.Budget.OutputTokens = 17 // Not present in the historical budget JSON.
+	s.detail.PersistedBudget = json.RawMessage(`{"total_tokens":100,"rounds_used":0}`)
+	s.detail.Evidence[1].Scope = "nonpersisted-scope"
+	s.detail.Evidence[1].HTTPStatus = 502
+	h := NewHandler(Dependencies{Service: s})
+	for _, format := range []string{"json", "markdown"} {
+		w := exportRequest(h, format, "")
+		body := w.Body.String()
+		if w.Code != http.StatusOK || !strings.Contains(body, `"total_tokens": 100`) || !strings.Contains(body, `"rounds_used": 0`) || !strings.Contains(strings.ReplaceAll(body, `\_`, "_"), "get_pods") {
+			t.Fatalf("%s missing persisted execution metadata: %d %s", format, w.Code, body)
+		}
+		for _, unwanted := range []string{"attempted", "nonpersisted-", "output_tokens", "502"} {
+			if strings.Contains(body, unwanted) {
+				t.Errorf("%s exported unpersisted %q: %s", format, unwanted, body)
+			}
+		}
+	}
+	for _, absent := range []string{"", "{}", " null "} {
+		s.detail.PersistedBudget = json.RawMessage(absent)
+		w := exportRequest(h, "json", "")
+		var report investigationExport
+		if err := json.Unmarshal(w.Body.Bytes(), &report); err != nil || len(report.Execution.Budget) != 0 {
+			t.Fatalf("absent stored budget %q should be omitted: %v %s", absent, err, w.Body)
+		}
+	}
+}
+
+func TestInvestigationExportRejectsInvalidPersistedBudget(t *testing.T) {
+	s := &exportReadService{detail: exportFixture()}
+	h := NewHandler(Dependencies{Service: s})
+	for _, format := range []string{"json", "markdown"} {
+		for _, bad := range []string{`{"secret":"private-budget-content"`, `["private-budget-content"]`} {
+			s.detail.PersistedBudget = json.RawMessage(bad)
+			w := exportRequest(h, format, "")
+			if w.Code != http.StatusInternalServerError || w.Header().Get("Content-Disposition") != "" ||
+				strings.Contains(w.Body.String(), "private-budget-content") {
+				t.Errorf("invalid budget in %s: %d %v %s", format, w.Code, w.Header(), w.Body)
+			}
+		}
+	}
+}
+
+func TestExportYAMLWithoutSensitiveValuesIsUnchanged(t *testing.T) {
+	raw := "- name: 'DB_PASSWORD'   # No value provided\n- name: LOG_LEVEL\n  value: info"
+	redact := newExportRedactor(nil)
+	if got := redact.text(raw); got != raw {
+		t.Fatalf("YAML without a sensitive value was rewritten: %q", got)
+	}
+}
+
+func TestInvestigationExportRedactsNumericSecretsAndYAMLEnvValues(t *testing.T) {
+	s := &exportReadService{detail: exportFixture()}
+	s.detail.Evidence[0].Summary = `{"measurements":[58403726,42,584037260]}`
+	s.detail.Evidence[0].ToolArguments = json.RawMessage(`{"limit":58403726}`)
+	s.detail.Evidence[1].Summary = `- name: 'DB_PASSWORD'
+  value: |-
+    yaml-secret-part-one
+    yaml-secret-part-two
+- value: yaml-secret-reordered
+  name: CLIENT_SECRET
+- {name: API_KEY, value: yaml-secret-inline}
+- name: AUTH_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: yaml-secret-reference
+      key: token
+- name: LOG_LEVEL
+  value: info`
+	s.detail.Notes[0].Markdown = "Observed environment snippet\n\n```yaml\n- name: API_TOKEN\n  value: yaml-secret-fenced\n```"
+	h := NewHandler(Dependencies{Service: s, AuthToken: "58403726"})
+	for _, format := range []string{"json", "markdown"} {
+		t.Run(format, func(t *testing.T) {
+			w := exportRequest(h, format, "58403726")
+			if w.Code != http.StatusOK {
+				t.Fatalf("export: %d %s", w.Code, w.Body)
+			}
+			body := w.Body.String()
+			if strings.Contains(strings.ReplaceAll(body, "584037260", ""), "58403726") || strings.Contains(body, "yaml-secret-") {
+				t.Fatalf("credential leaked: %s", body)
+			}
+			for _, wanted := range []string{"REDACTED", "42", "584037260", "LOG_LEVEL", "info", "Observed environment snippet"} {
+				if !strings.Contains(body, wanted) {
+					t.Errorf("missing %q: %s", wanted, body)
+				}
+			}
+		})
+	}
+}
+
+func TestInvestigationExportScrubsMalformedAndEmbeddedYAML(t *testing.T) {
+	cases := []struct {
+		name, input string
+		keep        []string
+		asNote      bool
+	}{
+		{name: "truncated scalar", input: "- name: DB_PASSWORD\n  value: \"leaked-yaml-first\n    leaked-yaml-continuation"},
+		{name: "bad indentation", input: "- name: DB_PASSWORD\n value: leaked-yaml-bad-indent"},
+		{name: "truncated flow mapping", input: "- {name: DB_PASSWORD, value: leaked-yaml-flow"},
+		{name: "truncated multiline flow mapping", input: "- {value: leaked-yaml-flow-first,\n   name: DB_PASSWORD"},
+		{name: "unfenced snippet in prose", input: "Before the workload snippet.\n\n- value: leaked-yaml-reordered\n  name: CLIENT_SECRET\n- name: LOG_LEVEL\n  value: info\n\nAfter the workload snippet.", keep: []string{"Before the workload snippet", "LOG_LEVEL", "info", "After the workload snippet"}},
+		{name: "malformed fenced snippet", input: "Before the fence.\n\n```yaml\n- name: API_TOKEN\n  value: \"leaked-yaml-fenced\n```\n\nAfter the fence.", keep: []string{"Before the fence", "After the fence"}, asNote: true},
+		{name: "truncated fence", input: "Before the fence.\n\n~~~yaml\n- name: API_TOKEN\n  value: \"leaked-yaml-unclosed", keep: []string{"Before the fence"}, asNote: true},
+	}
+	for _, tc := range cases {
+		for _, format := range []string{"markdown", "json"} {
+			t.Run(tc.name+"/"+format, func(t *testing.T) {
+				s := &exportReadService{detail: exportFixture()}
+				if tc.asNote {
+					s.detail.Notes[0].Markdown = tc.input
+				} else {
+					s.detail.Evidence[1].Summary = tc.input
+				}
+				w := exportRequest(NewHandler(Dependencies{Service: s}), format, "")
+				body := w.Body.String()
+				if w.Code != http.StatusOK || strings.Contains(body, "leaked-yaml-") || !strings.Contains(body, "REDACTED") {
+					t.Fatalf("export failed to scrub sensitive YAML: %d %s", w.Code, body)
+				}
+				for _, safe := range tc.keep {
+					if !strings.Contains(body, safe) {
+						t.Errorf("ordinary content %q was lost: %s", safe, body)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestExportNonSensitiveMalformedYAMLIsUnchanged(t *testing.T) {
+	redact := newExportRedactor(nil)
+	for _, raw := range []string{
+		"Check the application configuration.\n\n- name: LOG_LEVEL\n  value: \"info\n\nContinue the investigation.",
+		"```yaml\n- name: LOG_LEVEL\n  value: \"info\n```",
+	} {
+		if got := redact.text(raw); got != raw {
+			t.Errorf("non-sensitive text was rewritten: %q", got)
 		}
 	}
 }
@@ -172,7 +316,7 @@ func TestInvestigationExportRedactsSecretsAndKeepsMarkupInert(t *testing.T) {
 	s.detail.Incident.Question += " shared-auth-secret"
 	s.detail.Incident.Target.Container = "private-config-value"
 	s.detail.Finding.Answer += "\n<img src=https://remote.example/leak>\n![bad](https://remote.example/leak)\nhttps://remote.example/leak"
-	s.detail.Finding.Budget.LastValidationError = "failed: Bearer leaked-bearer-value"
+	s.detail.PersistedBudget = json.RawMessage(`{"last_validation_error":"failed: Bearer leaked-bearer-value"}`)
 	s.detail.Finding.Uncertainty = []string{"postgres://dbuser:leaked-dsn-password@pg/db?secret=leaked-query"}
 	s.detail.Finding.RecommendedAction = "password: leaked-finding-password"
 	s.detail.Evidence[0].Summary = "Authorization: Basic leaked-basic-value=\nretained result\n-----BEGIN PRIVATE KEY-----\nleaked-pem-key\n-----END PRIVATE KEY-----"

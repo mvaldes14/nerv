@@ -10,9 +10,18 @@
 <body>
   <header>
     <div class="brand"><img src="nerv-mark.svg" alt=""><div><strong>NERV</strong><span>Private operator console</span></div></div>
-    <div id="session-controls" class="session-controls" hidden>
-      <span id="connection" class="pill">Authenticated</span>
-      <button id="forget-token" type="button" class="secondary">Disconnect</button>
+    <div class="header-controls">
+      <label class="theme-control" for="theme">Theme
+        <select id="theme">
+          <option value="system">System</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
+      </label>
+      <div id="session-controls" class="session-controls" hidden>
+        <span id="connection" class="pill">Authenticated</span>
+        <button id="forget-token" type="button" class="secondary">Disconnect</button>
+      </div>
     </div>
   </header>
 

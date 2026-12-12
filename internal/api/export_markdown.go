@@ -51,18 +51,7 @@ func (r investigationExport) markdown() string {
 		b.WriteString("No evidence recorded.\n\n")
 	}
 	for _, item := range r.Evidence {
-		fmt.Fprintf(&b, "### Evidence %d\n\n- Source: %s\n", item.Ordinal, markdownInline(item.Source))
-		for _, field := range []struct{ label, value string }{
-			{"Outcome", string(item.Outcome)}, {"Scope", item.Scope}, {"Failure stage", item.FailureStage}, {"Error class", item.ErrorClass},
-		} {
-			if field.value != "" {
-				fmt.Fprintf(&b, "- %s: %s\n", field.label, markdownInline(field.value))
-			}
-		}
-		if item.HTTPStatus != 0 {
-			fmt.Fprintf(&b, "- HTTP status: %d\n", item.HTTPStatus)
-		}
-		b.WriteString("\n")
+		fmt.Fprintf(&b, "### Evidence %d\n\n- Source: %s\n\n", item.Ordinal, markdownInline(item.Source))
 		markdownFence(&b, item.Summary, "text")
 		if len(item.ToolArguments) > 0 {
 			b.WriteString("Tool arguments:\n\n")
@@ -70,12 +59,13 @@ func (r investigationExport) markdown() string {
 		}
 	}
 	b.WriteString("## Model and execution metadata\n\n")
+	tools := markdownInline(strings.Join(r.Execution.ToolsUsed, ", "))
+	if r.Execution.ToolsUsed != nil && len(r.Execution.ToolsUsed) == 0 {
+		tools = "None"
+	}
 	fmt.Fprintf(&b, "- Workflow ID: %s\n- Finding created (UTC): %s\n- Provider: %s\n- Model: %s\n- Tools used: %s\n",
 		markdownInline(r.Execution.WorkflowID), markdownTime(r.Execution.FindingAt), markdownInline(r.Execution.Provider),
-		markdownInline(r.Execution.Model), markdownInline(strings.Join(r.Execution.ToolsUsed, ", ")))
-	if len(r.Execution.AttemptedTools) > 0 {
-		fmt.Fprintf(&b, "- Tools attempted: %s\n", markdownInline(strings.Join(r.Execution.AttemptedTools, ", ")))
-	}
+		markdownInline(r.Execution.Model), tools)
 	b.WriteString("\n")
 	if len(r.Execution.Budget) != 0 {
 		// Indent the persisted counters and limitations for inspection in editors.

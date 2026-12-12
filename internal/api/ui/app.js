@@ -27,6 +27,32 @@
   const remediationList = $('#remediation-list');
   const remediationDetail = $('#remediation-detail');
 
+  function initializeTheme() {
+    const themeKey = 'nerv.operator.theme';
+    const select = $('#theme');
+    const system = window.matchMedia('(prefers-color-scheme: light)');
+    let preference = 'system';
+    try {
+      const saved = localStorage.getItem(themeKey);
+      if (saved === 'light' || saved === 'dark') preference = saved;
+    } catch (_) {
+      // Storage may be blocked; the current page can still change its theme.
+    }
+    select.value = preference;
+    const apply = () => {
+      document.documentElement.dataset.theme = preference === 'system'
+        ? (system.matches ? 'light' : 'dark')
+        : preference;
+    };
+    apply();
+    system.addEventListener('change', apply);
+    select.addEventListener('change', () => {
+      preference = select.value;
+      apply();
+      try { localStorage.setItem(themeKey, preference); } catch (_) { /* Storage is optional. */ }
+    });
+  }
+
   function clearToken() {
     sessionStorage.removeItem(tokenKey);
     sessionStorage.removeItem(tokenExpiryKey);
@@ -690,7 +716,7 @@
   function investigationNotes(id, initialNotes) {
     const panel = section('Notes');
     panel.className += ' operator-notes';
-    panel.append(text('p', 'Operator-authored · Separate from AI-generated findings', 'status-line'));
+    panel.append(text('p', 'Operator-authored · Separate from AI-generated findings. Notes follow this investigation’s retention policy.', 'status-line'));
     const path = `/investigations/${encodeURIComponent(id)}/notes`;
     const controls = document.createElement('fieldset');
     controls.className = 'note-controls';
@@ -1412,5 +1438,6 @@
     if (route.tab !== activeTab || route.incidentID !== selectedIncidentID) activateTab(route.tab, route.incidentID);
   });
 
+  initializeTheme();
   initialize();
 })();

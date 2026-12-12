@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,22 +44,16 @@ type exportEvidence struct {
 	Ordinal       int             `json:"ordinal"`
 	Source        string          `json:"source"`
 	Summary       string          `json:"summary"`
-	Outcome       string          `json:"outcome,omitempty"`
 	ToolArguments json.RawMessage `json:"tool_arguments,omitempty"`
-	Scope         string          `json:"scope,omitempty"`
-	FailureStage  string          `json:"failure_stage,omitempty"`
-	ErrorClass    string          `json:"error_class,omitempty"`
-	HTTPStatus    int             `json:"http_status,omitempty"`
 }
 
 type exportExecution struct {
-	WorkflowID     string          `json:"workflow_id"`
-	FindingAt      *time.Time      `json:"finding_created_at,omitempty"`
-	Provider       string          `json:"provider,omitempty"`
-	Model          string          `json:"model,omitempty"`
-	ToolsUsed      []string        `json:"tools_used"`
-	AttemptedTools []string        `json:"attempted_tools,omitempty"`
-	Budget         json.RawMessage `json:"budget,omitempty"`
+	WorkflowID string          `json:"workflow_id"`
+	FindingAt  *time.Time      `json:"finding_created_at,omitempty"`
+	Provider   string          `json:"provider,omitempty"`
+	Model      string          `json:"model,omitempty"`
+	ToolsUsed  []string        `json:"tools_used"`
+	Budget     json.RawMessage `json:"budget,omitempty"`
 }
 
 func (h *Handler) exportInvestigation(w http.ResponseWriter, r *http.Request) {
@@ -85,14 +80,16 @@ func (h *Handler) exportInvestigation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	report, err := makeInvestigationExport(detail, h.exportRedactor)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not format investigation")
+		return
+	}
 	var body []byte
-	if err == nil {
-		if format == "markdown" {
-			body = []byte(report.markdown())
-		} else {
-			body, err = json.MarshalIndent(report, "", "  ")
-			body = append(body, '\n')
-		}
+	if format == "markdown" {
+		body = []byte(report.markdown())
+	} else {
+		body, err = json.MarshalIndent(report, "", "  ")
+		body = append(body, '\n')
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not format investigation")
@@ -111,7 +108,7 @@ func makeInvestigationExport(detail investigation.Investigation, redact exportRe
 		Partial:       i.Status != "completed" || detail.Finding == nil,
 		Evidence:      make([]exportEvidence, 0, len(detail.Evidence)),
 		OperatorNotes: make([]investigation.Note, 0, len(detail.Notes)),
-		Execution:     exportExecution{WorkflowID: redact.text(i.WorkflowID), ToolsUsed: []string{}},
+		Execution:     exportExecution{WorkflowID: redact.text(i.WorkflowID)},
 	}
 	switch i.Status {
 	case "completed", "inconclusive", "failed", "cancelled":
@@ -133,16 +130,21 @@ func makeInvestigationExport(detail investigation.Investigation, redact exportRe
 		}
 		out.Execution.FindingAt = exportTime(f.CreatedAt)
 		out.Execution.Provider, out.Execution.Model = redact.text(f.Provider), redact.text(f.Model)
-		out.Execution.ToolsUsed = redact.list(f.ToolsUsed)
-		out.Execution.AttemptedTools = redact.list(f.AttemptedTools)
-		budget, err := json.Marshal(f.Budget)
-		if err != nil {
-			return investigationExport{}, err
+		// The findings row records successful tools, not a list of attempts.
+		if f.ToolsUsed != nil {
+			out.Execution.ToolsUsed = redact.list(f.ToolsUsed)
 		}
-		if safe, _ := redact.structured(budget); safe != nil {
-			budget = safe
+		// Read budget JSON as stored so older, sparse records do not gain zero-valued counters.
+		budget := bytes.TrimSpace(detail.PersistedBudget)
+		if len(budget) > 0 && !bytes.Equal(budget, []byte("null")) {
+			safe, ok := redact.structured(budget)
+			if budget[0] != '{' || !ok || len(safe) == 0 {
+				return investigationExport{}, errors.New("invalid persisted investigation budget")
+			}
+			if string(safe) != "{}" {
+				out.Execution.Budget = safe
+			}
 		}
-		out.Execution.Budget = budget
 	}
 	for _, item := range detail.Evidence {
 		args := investigation.SanitizeGeneratedToolArguments(string(item.ToolArguments))
@@ -150,9 +152,7 @@ func makeInvestigationExport(detail investigation.Investigation, redact exportRe
 			args = safe
 		}
 		out.Evidence = append(out.Evidence, exportEvidence{
-			Ordinal: item.Ordinal, Source: redact.text(item.Source), Summary: redact.text(item.Summary),
-			Outcome: redact.text(string(item.Outcome)), ToolArguments: args, Scope: redact.text(item.Scope),
-			FailureStage: redact.text(item.FailureStage), ErrorClass: redact.text(item.ErrorClass), HTTPStatus: item.HTTPStatus,
+			Ordinal: item.Ordinal, Source: redact.text(item.Source), Summary: redact.text(item.Summary), ToolArguments: args,
 		})
 	}
 	for _, note := range detail.Notes {

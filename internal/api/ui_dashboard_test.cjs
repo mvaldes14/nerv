@@ -26,7 +26,7 @@ class Element {
   fire(type) { return this.listeners[type]?.({currentTarget: this, preventDefault() {}}); }
 }
 
-function harness() {
+function harness({preferences = new Map(), systemLight = false} = {}) {
   const nodes = new Map();
   const storage = new Map();
   const html = fs.readFileSync(path.join(__dirname, 'ui/index.html'), 'utf8');
@@ -38,6 +38,7 @@ function harness() {
   const panels = Array.from(html.matchAll(/id="([^"]+)" class="tab-panel/g), ([, id]) => Object.assign(new Element('section'), {id}));
   const suggestion = Object.assign(new Element('button'), {textContent: 'What is the current health of the cluster?'});
   const document = {
+    documentElement: new Element('html'),
     createElement: tag => new Element(tag),
     createTextNode: value => Object.assign(new Element('#text'), {textContent: value}),
     querySelectorAll: selector => ({'.tab': tabs, '.tab-panel': panels, '#suggestions button': [suggestion]})[selector] || [],
@@ -54,10 +55,19 @@ function harness() {
   const location = {hash: ''};
   const window = new Element('window');
   window.confirm = () => true;
+  const media = Object.assign(new Element('MediaQueryList'), {matches: systemLight});
+  window.matchMedia = query => {
+    assert.equal(query, '(prefers-color-scheme: light)');
+    return media;
+  };
+  const localStorage = {
+    getItem: key => preferences.get(key),
+    setItem: (key, value) => preferences.set(key, value)
+  };
   const setHash = (_, __, hash) => { location.hash = hash; };
   let expire;
   const context = vm.createContext({
-    document, sessionStorage, TextEncoder, AbortController, Headers, TypeError, window, location, URLSearchParams, Blob,
+    document, localStorage, sessionStorage, TextEncoder, AbortController, Headers, TypeError, window, location, URLSearchParams, Blob,
     navigator: {}, URL: {},
     FormData: class { constructor(form) { this.fields = form.fields; } get(name) { return this.fields[name]; } },
     history: {replaceState: setHash, pushState: setHash},
@@ -71,6 +81,7 @@ function harness() {
       setRecentLoader: fn => { loadRecent = fn; }, setApi: fn => { api = fn; }};
   `), context);
   return {...context.uiTest, document, tabs, panels, suggestion, location,
+    setSystemLight: matches => { media.matches = matches; media.fire('change'); },
     expireRequest: () => expire(),
     hashChange: hash => { location.hash = hash; window.fire('hashchange'); },
     setFetch: fn => {context.fetch = fn;},
@@ -86,6 +97,46 @@ function harness() {
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const byID = (h, id) => h.document.querySelector('#' + id);
 const find = (node, content) => node.textContent.trim() === content ? node : node.children.map(child => find(child, content)).find(Boolean);
+
+test('theme defaults to System, follows OS changes, and persists explicit choices', () => {
+  const preferences = new Map([['nerv.operator.theme', 'unsupported']]);
+  const h = harness({preferences, systemLight: true});
+  const select = byID(h, 'theme');
+  const current = () => h.document.documentElement.dataset.theme;
+  assert.equal(select.value, 'system');
+  assert.equal(current(), 'light');
+  select.value = 'dark';
+  select.fire('change');
+  assert.equal(current(), 'dark');
+  h.setSystemLight(false);
+  h.setSystemLight(true);
+  assert.equal(current(), 'dark');
+  h.lockOperator();
+  assert.equal(current(), 'dark');
+
+  const reload = harness({preferences, systemLight: true});
+  const restored = byID(reload, 'theme');
+  assert.equal(restored.value, 'dark');
+  assert.equal(reload.document.documentElement.dataset.theme, 'dark');
+  restored.value = 'system';
+  restored.fire('change');
+  assert.equal(reload.document.documentElement.dataset.theme, 'light');
+  reload.setSystemLight(false);
+  assert.equal(reload.document.documentElement.dataset.theme, 'dark');
+});
+
+test('theme changes still apply when browser storage is unavailable', () => {
+  const unavailable = {
+    get() { throw new Error('storage blocked'); },
+    set() { throw new Error('storage blocked'); }
+  };
+  const h = harness({preferences: unavailable});
+  const select = byID(h, 'theme');
+  assert.equal(select.value, 'system');
+  select.value = 'light';
+  select.fire('change');
+  assert.equal(h.document.documentElement.dataset.theme, 'light');
+});
 
 const seed = {
   id: 'first', source: 'http.ask', question: 'Why did checkout restart?', status: 'inconclusive',
@@ -460,6 +511,7 @@ test('operators can edit and confirm deletion of notes without changing the find
   const withTag = (node, tag) => node.tag === tag ? node : node.children.map(child => withTag(child, tag)).find(Boolean);
   const form = withTag(detail, 'form');
   const input = withTag(form, 'textarea');
+  assert.match(detail.textContent, /Notes follow this investigation’s retention policy/);
   assert.match(detail.textContent, /No operator notes yet/);
   input.value = note.markdown;
   await form.fire('submit');
