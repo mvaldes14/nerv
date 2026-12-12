@@ -69,9 +69,18 @@ type Config struct {
 }
 
 func Load() (Config, error) {
+	return LoadFile(strings.TrimSpace(os.Getenv(configFileEnv)))
+}
+
+// LoadFile loads configuration from path, falling back to the legacy environment
+// configuration when path is empty.
+func LoadFile(path string) (Config, error) {
+	if strings.TrimSpace(path) == "" {
+		path = strings.TrimSpace(os.Getenv(configFileEnv))
+	}
 	configLoadMu.Lock()
 	defer configLoadMu.Unlock()
-	mcpServers, restore, err := loadYAMLDefaults()
+	mcpServers, restore, err := loadYAMLDefaults(path)
 	if err != nil {
 		return Config{}, err
 	}

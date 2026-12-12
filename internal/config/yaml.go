@@ -75,8 +75,8 @@ type configFile struct {
 
 // loadYAMLDefaults loads non-secret YAML values as defaults for the existing
 // environment-backed config. Explicit environment variables always win.
-func loadYAMLDefaults() (map[string]MCPServer, func(), error) {
-	path := strings.TrimSpace(os.Getenv(configFileEnv))
+func loadYAMLDefaults(path string) (map[string]MCPServer, func(), error) {
+	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, func() {}, nil
 	}

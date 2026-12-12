@@ -49,7 +49,12 @@ func run(args []string) error {
 		return nil
 	}
 
-	cfg, err := config.Load()
+	configPath, commandArgs, err := extractConfigFlag(args[1:])
+	if err != nil {
+		return err
+	}
+	args = append(args[:1], commandArgs...)
+	cfg, err := config.LoadFile(configPath)
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
@@ -78,6 +83,30 @@ func run(args []string) error {
 		usage()
 		return fmt.Errorf("unknown command %q", args[1])
 	}
+}
+
+func extractConfigFlag(args []string) (string, []string, error) {
+	var path string
+	remaining := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--config":
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				return "", nil, errors.New("--config requires a file path")
+			}
+			i++
+			path = args[i]
+		case strings.HasPrefix(arg, "--config="):
+			path = strings.TrimPrefix(arg, "--config=")
+			if path == "" {
+				return "", nil, errors.New("--config requires a file path")
+			}
+		default:
+			remaining = append(remaining, arg)
+		}
+	}
+	return path, remaining, nil
 }
 
 func buildService(ctx context.Context, cfg config.Config, logger *slog.Logger) (*investigation.Service, *remediation.Service, *k8stools.Client, func(), error) {
