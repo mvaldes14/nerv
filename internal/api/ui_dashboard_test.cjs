@@ -309,6 +309,50 @@ test('History and Incidents share filters and pagination, with legacy deep links
   assert.equal(byID(h, 'next').disabled, true);
 });
 
+test('detail hides retired gateway fields and shows only non-default policy actions', async () => {
+  const h = harness();
+  const legacy = {...seed, id: 'legacy', source: 'http.alert', status: 'completed'};
+  const gateway = {
+    provider: 'nerv.local',
+    reason: 'Decision Gateway not configured; default NERV policy',
+    request_id: 'old-decision-id',
+    review_required: true
+  };
+  const budget = {
+    quality_reviews: 3,
+    quality_review_failures: 1,
+    quality_rejections: 1,
+    quality_provider: 'old-quality-provider',
+    quality_request_id: 'old-quality-id',
+    total_tokens: 321
+  };
+  stubInvestigations(h, url => {
+    if (url === '/investigations/first') return {incident: seed, finding: {
+      decision: {...gateway, action: 'investigate'}, budget, provider: 'model-gateway'
+    }};
+    if (url === '/investigations/legacy') return {incident: legacy, finding: {
+      decision: {...gateway, action: 'suppress'}, answer: 'Investigation suppressed by policy.', budget
+    }};
+    if (url.startsWith('/investigations?')) return {items: [legacy]};
+    throw Error('Unexpected URL ' + url);
+  });
+  h.location.hash = '#history/first';
+  await h.initialize();
+  await settle();
+  const detail = byID(h, 'detail');
+  assert.doesNotMatch(detail.textContent, /Decision action/);
+  assert.match(detail.textContent, /Model provider\s+model-gateway/);
+  assert.match(detail.textContent, /Tokens\s+321/);
+
+  const removed = /Decision provider|Decision reason|Decision request ID|Review required|Quality review|Quality rejection|Quality provider|Quality request ID|nerv\.local|Decision Gateway not configured|old-(?:decision|quality)/;
+  assert.doesNotMatch(detail.textContent, removed);
+  h.hashChange('#incidents/legacy');
+  await settle();
+  assert.match(detail.textContent, /Policy outcome\s+Investigation suppressed by policy\./);
+  assert.match(detail.textContent, /Decision action\s+suppress/);
+  assert.doesNotMatch(detail.textContent, removed);
+});
+
 test('running details recovered through History retain refresh and cancellation', async () => {
   const h = harness();
   const running = {...seed, status: 'running'};
