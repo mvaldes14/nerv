@@ -60,8 +60,9 @@ func exportFixture() investigation.Investigation {
 			{Source: "http.ask", Summary: "Why did checkout restart?"},
 			{Ordinal: 1, Source: "tool.get_pods", Summary: `{"status":"OOMKilled"}`, ToolArguments: json.RawMessage(`{"namespace":"apps"}`)},
 		},
-		Notes:         []investigation.Note{{ID: "note-1", Markdown: "Operator confirmed the restart.", CreatedAt: finish, EditedAt: &finish}},
-		Notifications: []investigation.NotificationAttempt{{Error: "private-notification"}},
+		PersistedBudget: json.RawMessage(`{"total_tokens":100}`),
+		Notes:           []investigation.Note{{ID: "note-1", Markdown: "Operator confirmed the restart.", CreatedAt: finish, EditedAt: &finish}},
+		Notifications:   []investigation.NotificationAttempt{{Error: "private-notification"}},
 	}
 }
 
@@ -157,12 +158,74 @@ func TestInvestigationExportPartial(t *testing.T) {
 func TestInvestigationExportInconclusiveRetainsFinding(t *testing.T) {
 	s := &exportReadService{detail: exportFixture()}
 	s.detail.Incident.Status = "inconclusive"
-	s.detail.Finding.Budget.StopReason = "insufficient_evidence"
+	s.detail.PersistedBudget = json.RawMessage(`{"stop_reason":"insufficient_evidence"}`)
 	w := exportRequest(NewHandler(Dependencies{Service: s}), "markdown", "")
 	for _, want := range []string{"Partial results", "Checkout hit its memory limit", "insufficient_evidence"} {
 		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), want) {
 			t.Fatalf("partial export missing %q: %d %s", want, w.Code, w.Body)
 		}
+	}
+}
+
+func TestInvestigationExportOmitsUnpersistedExecutionMetadata(t *testing.T) {
+	s := &exportReadService{detail: exportFixture()}
+	s.detail.Finding.AttemptedTools = []string{"nonpersisted-attempt"}
+	s.detail.Finding.Budget.OutputTokens = 17 // Not present in the historical budget JSON.
+	s.detail.PersistedBudget = json.RawMessage(`{"total_tokens":100,"rounds_used":0}`)
+	s.detail.Evidence[1].Scope = "nonpersisted-scope"
+	s.detail.Evidence[1].HTTPStatus = 502
+	h := NewHandler(Dependencies{Service: s})
+	for _, format := range []string{"json", "markdown"} {
+		w := exportRequest(h, format, "")
+		body := w.Body.String()
+		if w.Code != http.StatusOK || !strings.Contains(body, `"total_tokens": 100`) || !strings.Contains(body, `"rounds_used": 0`) || !strings.Contains(strings.ReplaceAll(body, `\_`, "_"), "get_pods") {
+			t.Fatalf("%s missing persisted execution metadata: %d %s", format, w.Code, body)
+		}
+		for _, unwanted := range []string{"attempted", "nonpersisted-", "output_tokens", "502"} {
+			if strings.Contains(body, unwanted) {
+				t.Errorf("%s exported unpersisted %q: %s", format, unwanted, body)
+			}
+		}
+	}
+	s.detail.PersistedBudget = json.RawMessage(`{}`)
+	w := exportRequest(h, "json", "")
+	var report investigationExport
+	if err := json.Unmarshal(w.Body.Bytes(), &report); err != nil || len(report.Execution.Budget) != 0 {
+		t.Fatalf("empty stored budget should be omitted: %v %s", err, w.Body)
+	}
+}
+
+func TestInvestigationExportRedactsNumericSecretsAndYAMLEnvValues(t *testing.T) {
+	s := &exportReadService{detail: exportFixture()}
+	s.detail.Evidence[0].Summary = `{"measurements":[58403726,42,584037260]}`
+	s.detail.Evidence[0].ToolArguments = json.RawMessage(`{"limit":58403726}`)
+	s.detail.Evidence[1].Summary = `- name: 'DB_PASSWORD'
+  value: |-
+    yaml-secret-part-one
+    yaml-secret-part-two
+- value: yaml-secret-reordered
+  name: CLIENT_SECRET
+- {name: API_KEY, value: yaml-secret-inline}
+- name: LOG_LEVEL
+  value: info`
+	s.detail.Notes[0].Markdown = "Observed environment snippet\n\n```yaml\n- name: API_TOKEN\n  value: yaml-secret-fenced\n```"
+	h := NewHandler(Dependencies{Service: s, AuthToken: "58403726"})
+	for _, format := range []string{"json", "markdown"} {
+		t.Run(format, func(t *testing.T) {
+			w := exportRequest(h, format, "58403726")
+			if w.Code != http.StatusOK {
+				t.Fatalf("export: %d %s", w.Code, w.Body)
+			}
+			body := w.Body.String()
+			if strings.Contains(strings.ReplaceAll(body, "584037260", ""), "58403726") || strings.Contains(body, "yaml-secret-") {
+				t.Fatalf("credential leaked: %s", body)
+			}
+			for _, wanted := range []string{"REDACTED", "42", "584037260", "LOG_LEVEL", "info", "Observed environment snippet"} {
+				if !strings.Contains(body, wanted) {
+					t.Errorf("missing %q: %s", wanted, body)
+				}
+			}
+		})
 	}
 }
 
@@ -172,7 +235,7 @@ func TestInvestigationExportRedactsSecretsAndKeepsMarkupInert(t *testing.T) {
 	s.detail.Incident.Question += " shared-auth-secret"
 	s.detail.Incident.Target.Container = "private-config-value"
 	s.detail.Finding.Answer += "\n<img src=https://remote.example/leak>\n![bad](https://remote.example/leak)\nhttps://remote.example/leak"
-	s.detail.Finding.Budget.LastValidationError = "failed: Bearer leaked-bearer-value"
+	s.detail.PersistedBudget = json.RawMessage(`{"last_validation_error":"failed: Bearer leaked-bearer-value"}`)
 	s.detail.Finding.Uncertainty = []string{"postgres://dbuser:leaked-dsn-password@pg/db?secret=leaked-query"}
 	s.detail.Finding.RecommendedAction = "password: leaked-finding-password"
 	s.detail.Evidence[0].Summary = "Authorization: Basic leaked-basic-value=\nretained result\n-----BEGIN PRIVATE KEY-----\nleaked-pem-key\n-----END PRIVATE KEY-----"

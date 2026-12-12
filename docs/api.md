@@ -212,7 +212,9 @@ Historical findings with `decision.action` values such as `suppress`, `escalate`
 
 Downloads a read-only snapshot of the persisted investigation. Both formats include the original question, target, status and UTC timestamps, findings, evidence and sources, execution metadata, and separate operator notes. `completed_at` is `null` while running; for terminal records it is the persisted status transition time. Running, inconclusive, and failed investigations, or records with no finding, are flagged as partial. The filename uses the investigation's UTC creation date and ID.
 
-The existing bearer auth applies. Export content excludes raw configuration, request metadata, and notifications, and redacts recognized credentials in persisted text. Review before sharing externally. Markdown is also available through **Copy as Markdown** on the investigation detail page.
+Execution metadata includes the successful tool list and budget fields when recorded. It does not infer attempted tools, per-evidence diagnostics, or counters missing from older records. JSON uses `null` for an unrecorded successful tool list.
+
+The existing bearer auth applies. Export content excludes raw configuration, request metadata, and notifications, and redacts recognized credentials in persisted content. Review before sharing externally. Markdown is also available through **Copy as Markdown** on the investigation detail page.
 
 ```bash
 curl -fsS -OJ 'http://127.0.0.1:8080/investigations/<incident-id>/export?format=markdown' \

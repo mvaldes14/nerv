@@ -801,6 +801,7 @@ WHERE i.id = $1`, incidentID).Scan(
 			return investigation.Investigation{}, fmt.Errorf("decode budget: %w", err)
 		}
 		detail.Finding = &finding
+		detail.PersistedBudget = budgetJSON
 	}
 
 	notifications, err := tx.Query(ctx, `

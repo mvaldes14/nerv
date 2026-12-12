@@ -143,7 +143,7 @@ func TestEvidenceArgumentsAndSynthesisMetadataPersistWithLegacyRows(t *testing.T
 	arguments := json.RawMessage(`{"namespace":"apps","pod_status":"restarting","min_restarts":2,"restart_window_seconds":600}`)
 	if err := postgres.SaveEvidence(ctx, incidentID, []investigation.Evidence{
 		{Source: investigation.SourceHTTPAsk, Summary: "Inspect recent restarts"},
-		{Ordinal: 1, Source: "tool.list_workloads", Summary: `{"ok":true,"result":{"matched_count":0}}`, ToolArguments: arguments},
+		{Ordinal: 1, Source: "tool.list_workloads", Summary: `{"ok":true,"result":{"matched_count":0}}`, ToolArguments: arguments, Scope: "apps", HTTPStatus: 200},
 		{Ordinal: 2, Source: "tool.get_cluster_health", Summary: `{"ok":true,"result":{"pods":2}}`},
 	}); err != nil {
 		t.Fatal(err)
@@ -151,6 +151,7 @@ func TestEvidenceArgumentsAndSynthesisMetadataPersistWithLegacyRows(t *testing.T
 	finding := investigation.Finding{
 		ID: incidentID, WorkflowID: workflowID, Answer: "No Pods matched the requested filter.",
 		Decision: investigation.Decision{Action: "investigate"}, Confidence: "unknown", CreatedAt: time.Now().UTC(),
+		ToolsUsed: []string{"list_workloads"}, AttemptedTools: []string{"list_workloads", "get_pods"},
 		Budget: investigation.BudgetMetadata{SynthesisTransitions: []investigation.SynthesisTransition{{Reason: "token_reserve", EvidenceOrdinals: []int{1}, OmittedRecords: 1}}},
 	}
 	if err := postgres.SaveFinding(ctx, finding); err != nil {
@@ -174,6 +175,22 @@ func TestEvidenceArgumentsAndSynthesisMetadataPersistWithLegacyRows(t *testing.T
 	transition := got.Finding.Budget.SynthesisTransitions[0]
 	if transition.Reason != "token_reserve" || transition.OmittedRecords != 1 || len(transition.EvidenceOrdinals) != 1 || transition.EvidenceOrdinals[0] != 1 {
 		t.Fatalf("synthesis metadata changed in PostgreSQL: %+v", transition)
+	}
+	if !reflect.DeepEqual(got.Finding.ToolsUsed, finding.ToolsUsed) || len(got.Finding.AttemptedTools) != 0 || got.Evidence[1].HTTPStatus != 0 || got.Evidence[1].Scope != "" {
+		t.Fatalf("unexpected PostgreSQL execution fields: finding=%+v, evidence=%+v", got.Finding, got.Evidence[1])
+	}
+
+	// Historical rows can have sparse budgets; the snapshot must not fill in absent fields.
+	if _, err := postgres.pool.Exec(ctx, `UPDATE nerv.findings SET budget = '{"total_tokens":9}' WHERE incident_id = $1`, incidentID); err != nil {
+		t.Fatal(err)
+	}
+	got, err = postgres.GetInvestigation(ctx, incidentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var budget map[string]int
+	if err := json.Unmarshal(got.PersistedBudget, &budget); err != nil || !reflect.DeepEqual(budget, map[string]int{"total_tokens": 9}) {
+		t.Fatalf("sparse budget snapshot changed: %s, %v", got.PersistedBudget, err)
 	}
 }
 

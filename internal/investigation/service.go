@@ -176,6 +176,9 @@ type Investigation struct {
 	Evidence      []Evidence            `json:"evidence"`
 	Notifications []NotificationAttempt `json:"notifications"`
 	Notes         []Note                `json:"notes"`
+	// PersistedBudget preserves which execution fields were actually recorded.
+	// The detail API still uses Finding.Budget's typed view.
+	PersistedBudget json.RawMessage `json:"-"`
 }
 
 const (
