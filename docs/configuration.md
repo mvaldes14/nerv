@@ -99,6 +99,8 @@ Retention is YAML-only and disabled by default, including on upgrades. The inter
 
 Age is measured from the incident's last status update, not its creation. Only completed, inconclusive, or failed investigations with a settled DBOS workflow (`SUCCESS` or `ERROR`) can expire. Missing workflow state, resumable workflows (including cancelled or recovery-exhausted workflows), unreleased admission leases, active correlations or cooldowns, pending notification delivery and **all** remediation proposals protect investigations. Current UTC day findings are retained until admission budget accounting no longer needs them. When an investigation expires, its findings, evidence, delivery attempts, expired correlations, and released leases are deleted. Pending batches protect their leader and items. A terminal batch leader stays until all other items have expired and been removed; the leader may become eligible on a later pass. Expired items can be removed without deleting delivery state belonging to retained investigations.
 
+Operator notes are deleted with their investigation and counted in retention reports. Adding or editing a note does not reset the investigation’s retention age.
+
 Links to deleted investigations will no longer resolve. DBOS v1.8.0 has a supported `DeleteWorkflows` API, but it removes checkpoints and workflow IDs, which would remove existing deduplication guarantees. NERV does not prune DBOS data; DBOS storage and retained remediation audit data can still grow.
 
 ### Retention CLI

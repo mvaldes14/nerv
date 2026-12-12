@@ -1,0 +1,220 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"mime"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mvaldes14/nerv/internal/investigation"
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/extension"
+	"github.com/yuin/goldmark/renderer/html"
+)
+
+type exportReadService struct {
+	// Only Get is supported: calls to any mutation or generation would fail.
+	investigationService
+	detail investigation.Investigation
+	err    error
+	reads  int
+}
+
+func (s *exportReadService) Get(context.Context, string) (investigation.Investigation, error) {
+	s.reads++
+	return s.detail, s.err
+}
+
+func exportRequest(h http.Handler, format, auth string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodGet, "/investigations/inc-123/export?format="+format, nil)
+	if auth != "" {
+		r.Header.Set("Authorization", "Bearer "+auth)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func exportFixture() investigation.Investigation {
+	start := time.Date(2026, 12, 12, 23, 0, 0, 0, time.FixedZone("UTC-4", -4*3600))
+	finish := start.Add(time.Minute)
+	return investigation.Investigation{
+		Incident: investigation.IncidentSummary{
+			ID: "inc-123", WorkflowID: "workflow-123", Source: "http.ask", Question: "Why did checkout restart?",
+			Status: "completed", CreatedAt: start, UpdatedAt: finish,
+			Target: &investigation.Target{Namespace: "apps", Kind: "deployment", Name: "checkout", Container: "api"},
+			Labels: map[string]string{"arbitrary": "private-label"}, Annotations: map[string]string{"arbitrary": "private-annotation"},
+		},
+		Finding: &investigation.Finding{
+			Answer: "Checkout hit its memory limit.", Confidence: "high", Uncertainty: []string{"Historical metrics unavailable."},
+			RecommendedAction: "Review memory limits.", Provider: "gateway", Model: "example-model", CreatedAt: finish,
+			ToolsUsed: []string{"get_pods"}, Budget: investigation.BudgetMetadata{TotalTokens: 100},
+		},
+		Evidence: []investigation.Evidence{
+			{Source: "http.ask", Summary: "Why did checkout restart?"},
+			{Ordinal: 1, Source: "tool.get_pods", Summary: `{"status":"OOMKilled"}`, ToolArguments: json.RawMessage(`{"namespace":"apps"}`)},
+		},
+		Notes:         []investigation.Note{{ID: "note-1", Markdown: "Operator confirmed the restart.", CreatedAt: finish, EditedAt: &finish}},
+		Notifications: []investigation.NotificationAttempt{{Error: "private-notification"}},
+	}
+}
+
+func TestInvestigationExportAuthAndErrors(t *testing.T) {
+	s := &exportReadService{detail: exportFixture()}
+	h := NewHandler(Dependencies{Service: s, AuthToken: "shared-auth-secret"})
+	for _, format := range []string{"markdown", "json"} {
+		for _, auth := range []string{"", "wrong"} {
+			w := exportRequest(h, format, auth)
+			if w.Code != http.StatusUnauthorized || s.reads != 0 || w.Header().Get("Content-Disposition") != "" {
+				t.Fatalf("unauthenticated %s: %d, reads=%d", format, w.Code, s.reads)
+			}
+		}
+	}
+	if w := exportRequest(h, "html", "shared-auth-secret"); w.Code != http.StatusBadRequest || s.reads != 0 {
+		t.Fatalf("invalid format: %d, reads=%d", w.Code, s.reads)
+	}
+	s.err = investigation.ErrInvestigationNotFound
+	if w := exportRequest(h, "json", "shared-auth-secret"); w.Code != http.StatusNotFound {
+		t.Fatalf("missing record: %d", w.Code)
+	}
+	s.err = errors.New("private database diagnostics")
+	if w := exportRequest(h, "json", "shared-auth-secret"); w.Code != http.StatusInternalServerError || strings.Contains(w.Body.String(), "private") {
+		t.Fatalf("unexpected error response: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestInvestigationExportFormatsAreDeterministicAndReadOnly(t *testing.T) {
+	s := &exportReadService{detail: exportFixture()}
+	before, _ := json.Marshal(s.detail)
+	h := NewHandler(Dependencies{Service: s})
+	for format, ext := range map[string]string{"markdown": "md", "json": "json"} {
+		w := exportRequest(h, format, "")
+		again := exportRequest(h, format, "")
+		if w.Code != http.StatusOK || w.Body.String() != again.Body.String() || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("unexpected %s response: %d %v %s", format, w.Code, w.Header(), w.Body)
+		}
+		media, params, err := mime.ParseMediaType(w.Header().Get("Content-Disposition"))
+		if err != nil || media != "attachment" || params["filename"] != "investigation-2026-12-13-inc-123."+ext {
+			t.Fatalf("unexpected attachment: %v %v %v", media, params, err)
+		}
+		if format == "json" {
+			var report investigationExport
+			if err := json.Unmarshal(w.Body.Bytes(), &report); err != nil {
+				t.Fatal(err)
+			}
+			if report.ID != "inc-123" || report.Question != s.detail.Incident.Question || report.Status != "completed" || report.Partial ||
+				report.Target == nil || *report.Target != *s.detail.Incident.Target || report.CompletedAt == nil || report.CompletedAt.Format(time.RFC3339) != "2026-12-13T03:01:00Z" ||
+				report.AIFinding == nil || report.AIFinding.Conclusion != s.detail.Finding.Answer || report.AIFinding.Confidence != "high" ||
+				len(report.AIFinding.Uncertainty) != 1 || report.AIFinding.RecommendedAction != s.detail.Finding.RecommendedAction ||
+				len(report.Evidence) != 2 || report.Evidence[0].Ordinal != 0 || report.Evidence[1].Ordinal != 1 || report.Evidence[1].Source != "tool.get_pods" || report.Evidence[1].Summary != s.detail.Evidence[1].Summary ||
+				report.Execution.Model != "example-model" || report.Execution.Provider != "gateway" || len(report.Execution.ToolsUsed) != 1 ||
+				len(report.OperatorNotes) != 1 || report.OperatorNotes[0].Markdown != s.detail.Notes[0].Markdown || report.OperatorNotes[0].EditedAt == nil {
+				t.Fatalf("unexpected report: %s", w.Body)
+			}
+		} else {
+			var rendered bytes.Buffer
+			if err := goldmark.Convert(w.Body.Bytes(), &rendered); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"Original question", "Why did checkout restart?", "AI findings", "Checkout hit its memory limit.", "high", "Uncertainties and limitations", "Historical metrics unavailable.", "Recommended action", "Review memory limits.", "Evidence and sources", "tool.get_pods", "OOMKilled", "Model and execution metadata", "get_pods", "example-model", "Operator-authored notes", "Operator confirmed the restart."} {
+				if !strings.Contains(rendered.String(), want) {
+					t.Errorf("rendered Markdown missing %q: %s", want, rendered.String())
+				}
+			}
+		}
+	}
+	after, _ := json.Marshal(s.detail)
+	if !bytes.Equal(before, after) || s.reads != 4 {
+		t.Fatalf("export changed state or read unexpectedly (%d reads)", s.reads)
+	}
+}
+
+func TestInvestigationExportPartial(t *testing.T) {
+	for _, status := range []string{"running", "failed", "inconclusive", "completed"} {
+		t.Run(status+" without finding", func(t *testing.T) {
+			s := &exportReadService{detail: exportFixture()}
+			s.detail.Incident.Status, s.detail.Finding = status, nil
+			h := NewHandler(Dependencies{Service: s})
+			var report investigationExport
+			w := exportRequest(h, "json", "")
+			if err := json.Unmarshal(w.Body.Bytes(), &report); err != nil || !report.Partial || report.Status != status ||
+				report.AIFinding != nil || len(report.Evidence) != 2 || (report.CompletedAt == nil) != (status == "running") {
+				t.Fatalf("unexpected partial JSON: %v %s", err, w.Body)
+			}
+			if w := exportRequest(h, "markdown", ""); !strings.Contains(w.Body.String(), "Partial results") || !strings.Contains(w.Body.String(), "OOMKilled") {
+				t.Fatalf("unexpected partial Markdown: %s", w.Body)
+			}
+		})
+	}
+}
+
+func TestInvestigationExportInconclusiveRetainsFinding(t *testing.T) {
+	s := &exportReadService{detail: exportFixture()}
+	s.detail.Incident.Status = "inconclusive"
+	s.detail.Finding.Budget.StopReason = "insufficient_evidence"
+	w := exportRequest(NewHandler(Dependencies{Service: s}), "markdown", "")
+	for _, want := range []string{"Partial results", "Checkout hit its memory limit", "insufficient_evidence"} {
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), want) {
+			t.Fatalf("partial export missing %q: %d %s", want, w.Code, w.Body)
+		}
+	}
+}
+
+func TestInvestigationExportRedactsSecretsAndKeepsMarkupInert(t *testing.T) {
+	s := &exportReadService{detail: exportFixture()}
+	s.detail.Incident.ID = "../../inc-123\r\nX-Injected: bad"
+	s.detail.Incident.Question += " shared-auth-secret"
+	s.detail.Incident.Target.Container = "private-config-value"
+	s.detail.Finding.Answer += "\n<img src=https://remote.example/leak>\n![bad](https://remote.example/leak)\nhttps://remote.example/leak"
+	s.detail.Finding.Budget.LastValidationError = "failed: Bearer leaked-bearer-value"
+	s.detail.Finding.Uncertainty = []string{"postgres://dbuser:leaked-dsn-password@pg/db?secret=leaked-query"}
+	s.detail.Finding.RecommendedAction = "password: leaked-finding-password"
+	s.detail.Evidence[0].Summary = "Authorization: Basic leaked-basic-value=\nretained result\n-----BEGIN PRIVATE KEY-----\nleaked-pem-key\n-----END PRIVATE KEY-----"
+	s.detail.Evidence[0].ToolArguments = json.RawMessage(`{"nested":[{"access_token":"leaked-tool-token"}]}`)
+	s.detail.Evidence[1].Summary = `{"status":"OOMKilled","headers":{"Opaque":"leaked-header"},"nested":{"apiKey":"leaked-api-key"},"config":"leaked-config","decoded":"provider-raw-secret"}`
+	s.detail.Evidence = append(s.detail.Evidence,
+		investigation.Evidence{Ordinal: 2, Source: "tool.logs", Summary: "```\r\n<img src=https://remote.example/leak>\r\n````"},
+		investigation.Evidence{Ordinal: 3, Source: "tool.logs", Summary: `{"status":"leaked-duplicate-value","status":"ready"}`},
+		investigation.Evidence{Ordinal: 4, Source: "tool.logs", Summary: "kind: ConfigMap\ndata:\n  address: leaked-private-config"},
+		investigation.Evidence{Ordinal: 5, Source: "tool.logs", Summary: `[{"name":"DB_PASSWORD","value":"leaked-kube-password"}]`},
+	)
+	s.detail.Notes[0].Markdown = "Operator confirmed the restart.\n![[external-embed]]\nSet-Cookie: leaked-cookie-value"
+	h := NewHandler(Dependencies{Service: s, AuthToken: "shared-auth-secret", ExportPrivateValues: []string{"private-config-value", "provider-raw-secret"}})
+	for _, format := range []string{"markdown", "json"} {
+		w := exportRequest(h, format, "shared-auth-secret")
+		if w.Code != http.StatusOK {
+			t.Fatalf("export failed: %d %s", w.Code, w.Body)
+		}
+		for _, unwanted := range []string{"shared-auth-secret", "private-config-value", "provider-raw-secret", "private-label", "private-annotation", "private-notification", "leaked-", "dbuser"} {
+			if strings.Contains(w.Body.String(), unwanted) {
+				t.Errorf("%s leaked %q: %s", format, unwanted, w.Body)
+			}
+		}
+		for _, wanted := range []string{"retained result", "OOMKilled", "Operator confirmed", "REDACTED"} {
+			if !strings.Contains(w.Body.String(), wanted) {
+				t.Errorf("%s lost %q: %s", format, wanted, w.Body)
+			}
+		}
+		_, params, err := mime.ParseMediaType(w.Header().Get("Content-Disposition"))
+		if err != nil || !strings.HasPrefix(params["filename"], "investigation-2026-12-13-inc-123") || strings.ContainsAny(params["filename"], "/\\\r\n:") || w.Header().Get("X-Injected") != "" {
+			t.Fatalf("unsafe filename: %v %v", params, err)
+		}
+		if format == "markdown" {
+			// Even a renderer configured to allow raw HTML must not interpret persisted content as markup.
+			var rendered bytes.Buffer
+			md := goldmark.New(goldmark.WithExtensions(extension.GFM), goldmark.WithRendererOptions(html.WithUnsafe()))
+			if err := md.Convert(w.Body.Bytes(), &rendered); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(rendered.String(), "<img") || strings.Contains(rendered.String(), "<a href=") || !strings.Contains(rendered.String(), "&lt;img") {
+				t.Fatalf("untrusted Markdown was rendered as active markup: %s", rendered.String())
+			}
+		}
+	}
+}

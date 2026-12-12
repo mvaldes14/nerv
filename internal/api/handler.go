@@ -44,24 +44,28 @@ type remediationService interface {
 }
 
 type Dependencies struct {
-	Dashboard          func(context.Context) (investigation.DashboardUsage, error)
-	DashboardSettings []config.OperationalSetting
-	Service            investigationService
-	Remediation        remediationService
-	AuthToken          string
-	AskTimeout         time.Duration
-	Logger             *slog.Logger
+	Dashboard           func(context.Context) (investigation.DashboardUsage, error)
+	DashboardSettings   []config.OperationalSetting
+	Service             investigationService
+	Remediation         remediationService
+	Notes               noteStore
+	AuthToken           string
+	ExportPrivateValues []string
+	AskTimeout          time.Duration
+	Logger              *slog.Logger
 }
 
 type Handler struct {
-	dashboard          func(context.Context) (investigation.DashboardUsage, error)
+	dashboard         func(context.Context) (investigation.DashboardUsage, error)
 	dashboardSettings []config.OperationalSetting
-	mux                *http.ServeMux
-	service            investigationService
-	remediation        remediationService
-	authToken          string
-	logger             *slog.Logger
-	askTimeout         time.Duration
+	mux               *http.ServeMux
+	service           investigationService
+	remediation       remediationService
+	notes             noteStore
+	authToken         string
+	exportRedactor    exportRedactor
+	logger            *slog.Logger
+	askTimeout        time.Duration
 }
 
 func NewHandler(deps Dependencies) http.Handler {
@@ -73,7 +77,8 @@ func NewHandler(deps Dependencies) http.Handler {
 	if askTimeout <= 0 {
 		askTimeout = 90 * time.Second
 	}
-	h := &Handler{mux: http.NewServeMux(), service: deps.Service, remediation: deps.Remediation, authToken: deps.AuthToken, logger: logger, askTimeout: askTimeout, dashboard: deps.Dashboard, dashboardSettings: deps.DashboardSettings}
+	h := &Handler{mux: http.NewServeMux(), service: deps.Service, remediation: deps.Remediation, notes: deps.Notes, authToken: deps.AuthToken, logger: logger, askTimeout: askTimeout, dashboard: deps.Dashboard, dashboardSettings: deps.DashboardSettings}
+	h.exportRedactor = newExportRedactor(append([]string{deps.AuthToken}, deps.ExportPrivateValues...))
 	h.routes()
 	return otelhttp.NewHandler(h, "nerv.http")
 }
@@ -91,6 +96,10 @@ func (h *Handler) routes() {
 	h.mux.Handle("GET /investigations", h.requireAuth(http.HandlerFunc(h.listInvestigations)))
 	h.mux.Handle("GET /investigations/filter-options", h.requireAuth(http.HandlerFunc(h.investigationFilterOptions)))
 	h.mux.Handle("GET /investigations/{id}", h.requireAuth(http.HandlerFunc(h.getInvestigation)))
+	h.mux.Handle("POST /investigations/{id}/notes", h.requireAuth(http.HandlerFunc(h.saveNote)))
+	h.mux.Handle("PUT /investigations/{id}/notes/{noteID}", h.requireAuth(http.HandlerFunc(h.saveNote)))
+	h.mux.Handle("DELETE /investigations/{id}/notes/{noteID}", h.requireAuth(http.HandlerFunc(h.deleteNote)))
+	h.mux.Handle("GET /investigations/{id}/export", h.requireAuth(http.HandlerFunc(h.exportInvestigation)))
 	h.mux.Handle("POST /investigations/{id}/cancel", h.requireAuth(http.HandlerFunc(h.cancelInvestigation)))
 	h.mux.Handle("POST /investigations/{id}/remediation-proposals", h.requireAuth(http.HandlerFunc(h.createRemediationProposal)))
 	h.mux.Handle("GET /investigations/{id}/remediation-proposals", h.requireAuth(http.HandlerFunc(h.listRemediationProposals)))
@@ -254,12 +263,19 @@ func (h *Handler) cancelInvestigation(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeInvestigation(w http.ResponseWriter, detail investigation.Investigation) {
+	notes := make([]renderedNote, 0, len(detail.Notes))
+	for _, note := range detail.Notes {
+		notes = append(notes, renderNote(note))
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"incident":      detail.Incident,
 		"status":        detail.Incident.Status,
 		"finding":       detail.Finding,
 		"evidence":      detail.Evidence,
 		"notifications": detail.Notifications,
+		"notes":         notes,
 	})
 }
 

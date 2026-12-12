@@ -74,6 +74,8 @@ task run:serve
 
 Open `http://127.0.0.1:8080/` and enter `NERV_AUTH_TOKEN`. Operator panels remain hidden until token validation succeeds. The console provides **Dashboard**, **Investigate**, **History**, **Incidents**, and **Remediation**. Enter a question or choose a suggested prompt in Investigate, optionally target a Kubernetes resource, then select **Run Investigation**. Each submission is independent and opens the persisted investigation detail when the synchronous request returns. History contains manual investigations (including CLI), while Incidents contains alerts and detector investigations. If a request times out or loses connectivity, check History before retrying: the durable investigation may still be running. The UI keeps the token in browser `sessionStorage` for at most 30 minutes and calls only NERV HTTP APIs.
 
+Use **Notes** on any investigation detail to record observations and follow-ups in Markdown. Notes are separate from AI findings, included in exports, and deleted with the investigation.
+
 Ask about a pod from the CLI:
 
 ```bash
@@ -100,7 +102,9 @@ PostgreSQL housekeeping is opt-in. Use `nerv retention status` to inspect the po
 | `POST /alert` | Durably accept alerts and return workflow IDs |
 | `GET /investigations/filter-options` | Return source, status, namespace, and workload dropdown values |
 | `GET /investigations` | List incident history with bounded pagination and filters |
-| `GET /investigations/{id}` | Return incident metadata, status, finding, evidence, and notifications |
+| `GET /investigations/{id}` | Return incident metadata, status, finding, evidence, notifications, and operator notes |
+| `POST /investigations/{id}/notes` | Add a Markdown operator note |
+| `PUT / DELETE /investigations/{id}/notes/{noteID}` | Edit or delete an operator note |
 | `POST/GET /investigations/{id}/remediation-proposals` | Create or list bounded remediation proposals |
 | `GET /remediation-proposals/{id}` | Return proposal, evidence snapshots, deterministic projection, and diff |
 | `POST /remediation-proposals/{id}/approve` | Record human approval only |

@@ -39,6 +39,7 @@ function harness() {
   const suggestion = Object.assign(new Element('button'), {textContent: 'What is the current health of the cluster?'});
   const document = {
     createElement: tag => new Element(tag),
+    createTextNode: value => Object.assign(new Element('#text'), {textContent: value}),
     querySelectorAll: selector => ({'.tab': tabs, '.tab-panel': panels, '#suggestions button': [suggestion]})[selector] || [],
     querySelector: selector => {
       if (!nodes.has(selector)) nodes.set(selector, new Element(selector));
@@ -56,7 +57,8 @@ function harness() {
   const setHash = (_, __, hash) => { location.hash = hash; };
   let expire;
   const context = vm.createContext({
-    document, sessionStorage, TextEncoder, AbortController, Headers, TypeError, window, location, URLSearchParams,
+    document, sessionStorage, TextEncoder, AbortController, Headers, TypeError, window, location, URLSearchParams, Blob,
+    navigator: {}, URL: {},
     FormData: class { constructor(form) { this.fields = form.fields; } get(name) { return this.fields[name]; } },
     history: {replaceState: setHash, pushState: setHash},
     setTimeout: fn => { expire = fn; return fn; }, clearTimeout: () => {},
@@ -71,7 +73,14 @@ function harness() {
   return {...context.uiTest, document, tabs, panels, suggestion, location,
     expireRequest: () => expire(),
     hashChange: hash => { location.hash = hash; window.fire('hashchange'); },
-    setFetch: fn => {context.fetch = fn;}};
+    setFetch: fn => {context.fetch = fn;},
+    setClipboard: clipboard => {context.navigator.clipboard = clipboard;},
+    setObjectURL: create => {context.URL.createObjectURL = create;},
+    setConfirm: fn => {window.confirm = fn;},
+    setParsedMarkdown: fn => {
+      context.Node = {TEXT_NODE: 3};
+      context.DOMParser = class { parseFromString(html) { return {body: {childNodes: fn(html)}}; } };
+    }};
 }
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -109,6 +118,51 @@ const snapshot = {
   },
   settings:[{group:'Admission',key:'NERV_ADMISSION_DAILY_MAX_TOKENS',value:1000},{group:'llm',key:'llm.endpoint',value:true},{group:'telemetry',key:'telemetry.otlp_endpoint',value:false}]
 };
+
+test('detail downloads and copies the authenticated server export', async () => {
+  const h = harness();
+  h.saveToken('test-token');
+  h.location.hash = '#history/first';
+  const seen = [];
+  const markdown = '# Export\n\n> Partial results\n';
+  const json = '{"partial":true}';
+  const filename = 'investigation-2026-12-01-first.json';
+  const respond = body => new Response(JSON.stringify(body), {headers: {'Content-Type': 'application/json'}});
+  h.setFetch(async (url, options) => {
+    assert.equal(options.headers.get('Authorization'), 'Bearer test-token');
+    if (url === '/auth/check') return respond({authenticated: true});
+    if (url === '/investigations/first') return respond({incident: seed});
+    if (url.includes('/export?')) {
+      seen.push(url);
+      if (url.endsWith('markdown')) return new Response(markdown, {headers: {'Content-Type': 'text/markdown'}});
+      return new Response(json, {headers: {'Content-Type': 'application/json', 'Content-Disposition': `attachment; filename=${filename}`}});
+    }
+    return respond({items: []});
+  });
+  let copied;
+  h.setClipboard({writeText: async value => {copied = value;}});
+  let downloaded, blob;
+  h.setObjectURL(value => {blob = value; return 'blob:local';});
+  const create = h.document.createElement;
+  h.document.createElement = tag => {
+    const element = create(tag);
+    element.click = () => {downloaded = {filename: element.download, href: element.href};};
+    element.remove = () => {};
+    return element;
+  };
+  await h.initialize();
+  await settle();
+  const detail = byID(h, 'detail');
+  assert.match(detail.textContent, /labeled as partial/);
+  assert.ok(find(detail, 'Download Markdown'));
+  await find(detail, 'Copy as Markdown').fire('click');
+  assert.equal(copied, markdown);
+  assert.match(detail.textContent, /Copied Markdown/);
+  await find(detail, 'Download JSON').fire('click');
+  assert.deepEqual(downloaded, {filename, href: 'blob:local'});
+  assert.equal(await blob.text(), json);
+  assert.deepEqual(seen, ['/investigations/first/export?format=markdown', '/investigations/first/export?format=json']);
+});
 
 test('shows the actual daily accounting, retained history, and safe settings', () => {
   const {renderDashboard,document} = harness();
@@ -376,6 +430,53 @@ test('running details recovered through History retain refresh and cancellation'
   await settle();
   assert.match(detail.textContent, /Cancellation requested successfully.*Failed/s);
   assert.equal(find(detail, 'Cancel investigation'), undefined);
+});
+
+test('operators can edit and confirm deletion of notes without changing the finding', async () => {
+  const h = harness();
+  const path = '/investigations/first/notes';
+  const note = {id: 'n1', markdown: '**Note**', html: 'safe rendered note', created_at: seed.created_at};
+  h.setParsedMarkdown(html => [
+    {tagName: 'STRONG', childNodes: [{nodeType: 3, textContent: html}]},
+    {tagName: 'SCRIPT', childNodes: [{nodeType: 3, textContent: 'Disallowed element'}]}
+  ]);
+  const calls = stubInvestigations(h, (url, options) => {
+    if (url === '/investigations/first') return {incident: seed, finding: {answer: 'Original AI conclusion'}};
+    if (url === path && options.method === 'POST') {
+      assert.deepEqual(JSON.parse(options.body), {markdown: note.markdown});
+      return note;
+    }
+    if (url === `${path}/n1` && options.method === 'PUT') {
+      assert.deepEqual(JSON.parse(options.body), {markdown: 'Updated note'});
+      return {...note, markdown: 'Updated note', html: 'Updated rendered note', edited_at: seed.created_at};
+    }
+    if (url === `${path}/n1` && options.method === 'DELETE') return {};
+    throw Error('Unexpected URL ' + url);
+  });
+  h.location.hash = '#history/first';
+  await h.initialize();
+  await settle();
+  const detail = byID(h, 'detail');
+  const withTag = (node, tag) => node.tag === tag ? node : node.children.map(child => withTag(child, tag)).find(Boolean);
+  const form = withTag(detail, 'form');
+  const input = withTag(form, 'textarea');
+  assert.match(detail.textContent, /No operator notes yet/);
+  input.value = note.markdown;
+  await form.fire('submit');
+  assert.match(detail.textContent, /Original AI conclusion.*Operator-authored.*Created:.*Not edited.*safe rendered note/s);
+  assert.doesNotMatch(detail.textContent, /Disallowed element/);
+  find(detail, 'Edit note').fire('click');
+  assert.equal(input.value, note.markdown);
+  input.value = 'Updated note';
+  await form.fire('submit');
+  assert.match(detail.textContent, /Last edited:.*Updated rendered note/s);
+  h.setConfirm(() => false);
+  await find(detail, 'Delete note').fire('click');
+  assert.equal(calls.filter(call => call.method === 'DELETE').length, 0);
+  h.setConfirm(() => true);
+  await find(detail, 'Delete note').fire('click');
+  assert.equal(calls.filter(call => call.method === 'DELETE').length, 1);
+  assert.match(detail.textContent, /Original AI conclusion.*No operator notes yet.*Note deleted/s);
 });
 
 test('HTTP failures and browser timeouts point to durable History without claiming the run failed', async () => {

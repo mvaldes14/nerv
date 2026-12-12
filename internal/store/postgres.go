@@ -293,6 +293,15 @@ CREATE TABLE IF NOT EXISTS nerv.incidents (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS nerv.investigation_notes (
+    incident_id text NOT NULL REFERENCES nerv.incidents(id) ON DELETE CASCADE,
+    id text NOT NULL,
+    markdown text NOT NULL CHECK (octet_length(markdown) BETWEEN 1 AND 16384),
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    edited_at timestamptz,
+    PRIMARY KEY (incident_id, id)
+);
+
 CREATE TABLE IF NOT EXISTS nerv.evidence (
     incident_id text NOT NULL REFERENCES nerv.incidents(id) ON DELETE CASCADE,
     ordinal integer NOT NULL,
@@ -707,17 +716,27 @@ WHERE incident_id = $1`, incidentID)
 }
 
 func (p *Postgres) GetInvestigation(ctx context.Context, incidentID string) (investigation.Investigation, error) {
+	// Read status, findings, notes and evidence from the same persisted snapshot.
+	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return investigation.Investigation{}, fmt.Errorf("begin investigation read: %w", err)
+	}
+	defer tx.Rollback(ctx)
 	var detail investigation.Investigation
 	var targetJSON, labelsJSON, annotationsJSON, decisionJSON, uncertaintyJSON, toolsUsedJSON, budgetJSON []byte
 	var finding investigation.Finding
 	var hasFinding bool
-	err := p.pool.QueryRow(ctx, `
+	var notesJSON []byte
+	err = tx.QueryRow(ctx, `
 SELECT i.id, i.workflow_id, i.source, i.question, i.status, i.target, i.labels, i.annotations,
        i.created_at, i.updated_at, f.incident_id IS NOT NULL,
        COALESCE(f.answer, ''), COALESCE(f.decision, '{}'::jsonb), COALESCE(f.confidence, 'unknown'),
        COALESCE(f.uncertainty, '[]'::jsonb), COALESCE(f.recommended_action, ''),
        COALESCE(f.tools_used, '[]'::jsonb), COALESCE(f.budget, '{}'::jsonb), COALESCE(f.provider, ''),
-       COALESCE(f.model, ''), COALESCE(f.created_at, i.created_at)
+       COALESCE(f.model, ''), COALESCE(f.created_at, i.created_at),
+       COALESCE((SELECT jsonb_agg(jsonb_build_object(
+           'id', n.id, 'markdown', n.markdown, 'created_at', n.created_at, 'edited_at', n.edited_at
+       ) ORDER BY n.created_at, n.id) FROM nerv.investigation_notes n WHERE n.incident_id = i.id), '[]'::jsonb)
 FROM nerv.incidents i
 LEFT JOIN nerv.findings f ON f.incident_id = i.id
 WHERE i.id = $1`, incidentID).Scan(
@@ -725,19 +744,22 @@ WHERE i.id = $1`, incidentID).Scan(
 		&detail.Incident.Question, &detail.Incident.Status, &targetJSON, &labelsJSON,
 		&annotationsJSON, &detail.Incident.CreatedAt, &detail.Incident.UpdatedAt, &hasFinding,
 		&finding.Answer, &decisionJSON, &finding.Confidence, &uncertaintyJSON, &finding.RecommendedAction,
-		&toolsUsedJSON, &budgetJSON, &finding.Provider, &finding.Model, &finding.CreatedAt,
+		&toolsUsedJSON, &budgetJSON, &finding.Provider, &finding.Model, &finding.CreatedAt, &notesJSON,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return investigation.Investigation{}, fmt.Errorf("incident %q not found", incidentID)
+		return investigation.Investigation{}, fmt.Errorf("incident %q: %w", incidentID, investigation.ErrInvestigationNotFound)
 	}
 	if err != nil {
 		return investigation.Investigation{}, fmt.Errorf("get investigation: %w", err)
+	}
+	if err := json.Unmarshal(notesJSON, &detail.Notes); err != nil {
+		return investigation.Investigation{}, fmt.Errorf("decode investigation notes: %w", err)
 	}
 	if err := decodeIncidentContext(&detail.Incident, targetJSON, labelsJSON, annotationsJSON); err != nil {
 		return investigation.Investigation{}, err
 	}
 
-	rows, err := p.pool.Query(ctx, `SELECT ordinal, source, summary, tool_arguments FROM nerv.evidence WHERE incident_id = $1 ORDER BY ordinal`, incidentID)
+	rows, err := tx.Query(ctx, `SELECT ordinal, source, summary, tool_arguments FROM nerv.evidence WHERE incident_id = $1 ORDER BY ordinal`, incidentID)
 	if err != nil {
 		return investigation.Investigation{}, fmt.Errorf("query evidence: %w", err)
 	}
@@ -781,7 +803,7 @@ WHERE i.id = $1`, incidentID).Scan(
 		detail.Finding = &finding
 	}
 
-	notifications, err := p.pool.Query(ctx, `
+	notifications, err := tx.Query(ctx, `
 SELECT sink, external_id, status, error, attempted_at
 FROM nerv.notification_attempts
 WHERE incident_id = $1
@@ -799,6 +821,9 @@ ORDER BY attempted_at DESC`, incidentID)
 	}
 	if err := notifications.Err(); err != nil {
 		return investigation.Investigation{}, fmt.Errorf("read notifications: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return investigation.Investigation{}, fmt.Errorf("finish investigation read: %w", err)
 	}
 	return detail, nil
 }

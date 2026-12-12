@@ -1,6 +1,6 @@
 # HTTP API
 
-NERV serves JSON over HTTP. All data routes require a bearer token when `NERV_AUTH_TOKEN` is set. `/healthz`, `/readyz`, and the static `/` UI shell do not require credentials; every API call made by the UI uses the bearer token.
+NERV serves JSON over HTTP and can download investigation exports as Markdown. All data routes require a bearer token when `NERV_AUTH_TOKEN` is set. `/healthz`, `/readyz`, and the static `/` UI shell do not require credentials; every API call made by the UI uses the bearer token.
 
 ```http
 Authorization: Bearer <token>
@@ -208,6 +208,17 @@ Evidence/tool output is returned separately from finding and is explicitly execu
 
 Historical findings with `decision.action` values such as `suppress`, `escalate`, or `research` remain readable with their original metadata. Current requests always use local `investigate` policy; new external classifications and quality reviews are not performed.
 
+### `GET /investigations/{id}/export?format=markdown|json`
+
+Downloads a read-only snapshot of the persisted investigation. Both formats include the original question, target, status and UTC timestamps, findings, evidence and sources, execution metadata, and separate operator notes. `completed_at` is `null` while running; for terminal records it is the persisted status transition time. Running, inconclusive, and failed investigations, or records with no finding, are flagged as partial. The filename uses the investigation's UTC creation date and ID.
+
+The existing bearer auth applies. Export content excludes raw configuration, request metadata, and notifications, and redacts recognized credentials in persisted text. Review before sharing externally. Markdown is also available through **Copy as Markdown** on the investigation detail page.
+
+```bash
+curl -fsS -OJ 'http://127.0.0.1:8080/investigations/<incident-id>/export?format=markdown' \
+  -H 'Authorization: Bearer dev-token'
+```
+
 ### `POST /investigations/{id}/cancel`
 
 Cancels a running DBOS workflow, marks the incident `failed`, releases its admission lease, and applies the configured detector cooldown. If DBOS already records the workflow as `ERROR`, `CANCELLED`, or recovery-exhausted, the endpoint repairs stale NERV state without attempting another cancellation. Completed or already-failed incidents return `409 Conflict`.
@@ -218,6 +229,20 @@ curl -sS -X POST http://127.0.0.1:8080/investigations/<incident-id>/cancel \
 ```
 
 This operator action is bearer-protected and available through the incident detail view only while persisted incident status is `running`.
+
+## Investigation operator notes
+
+`GET /investigations/{id}` includes a `notes` array ordered by creation time. Notes are separate from `finding`. Each note has `id`, original `markdown`, safely rendered `html`, `created_at`, and `edited_at` (`null` until first edited). Raw HTML and images are not rendered, and links are limited to HTTP(S) and mailto. Investigation exports include the operator notes separately from the AI finding.
+
+All note routes use the existing bearer authentication:
+
+| Route | Request | Success |
+| --- | --- | --- |
+| `POST /investigations/{id}/notes` | `{"markdown":"**Observation**"}` | `201` and the note |
+| `PUT /investigations/{id}/notes/{noteID}` | `{"markdown":"Updated observation"}` | `200` and the updated note |
+| `DELETE /investigations/{id}/notes/{noteID}` | No body | `204`; the UI asks for confirmation first |
+
+Markdown must be non-blank and at most 16 KiB (UTF-8). Invalid input returns `400`; a missing investigation or note returns `404`. Deleting the investigation also removes its notes. Creating and editing notes never resets the investigation’s retention age or changes its finding, and note content is not sent to the model.
 
 ## Human-approved remediation proposals
 

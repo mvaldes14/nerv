@@ -78,6 +78,7 @@ const retentionCountsSQL = `
 SELECT
   (SELECT count(*) FROM nerv.findings f JOIN picked p ON p.id = f.incident_id),
   (SELECT count(*) FROM nerv.evidence e JOIN picked p ON p.id = e.incident_id),
+  (SELECT count(*) FROM nerv.investigation_notes n JOIN picked p ON p.id = n.incident_id),
   (SELECT count(*) FROM nerv.notification_attempts n JOIN picked p ON p.id = n.incident_id),
   (SELECT count(*) FROM nerv.notification_batches b JOIN picked p ON p.id = b.leader_incident_id),
   (SELECT count(*) FROM nerv.notification_batch_items bi JOIN picked p ON p.id = bi.incident_id),
@@ -85,12 +86,12 @@ SELECT
   (SELECT count(*) FROM nerv.investigation_admission_leases l JOIN picked p ON p.workflow_id = l.workflow_id)`
 
 func readRetentionCounts(row pgx.Row) (map[string]int64, error) {
-	var findings, evidence, attempts, batches, items, correlations, leases int64
-	if err := row.Scan(&findings, &evidence, &attempts, &batches, &items, &correlations, &leases); err != nil {
+	var findings, evidence, notes, attempts, batches, items, correlations, leases int64
+	if err := row.Scan(&findings, &evidence, &notes, &attempts, &batches, &items, &correlations, &leases); err != nil {
 		return nil, fmt.Errorf("count retention associations: %w", err)
 	}
 	return map[string]int64{
-		"findings": findings, "evidence": evidence, "notification_attempts": attempts,
+		"findings": findings, "evidence": evidence, "investigation_notes": notes, "notification_attempts": attempts,
 		"notification_batches": batches, "notification_batch_items": items,
 		"incident_correlations": correlations, "admission_leases": leases,
 	}, nil
@@ -311,8 +312,7 @@ SELECT id, workflow_id FROM nerv.incidents WHERE id = ANY($1)
 	if err != nil {
 		return 0, nil, err
 	}
-	// The non-FK rows are deleted explicitly; all other checked associations
-	// cascade from the incident. Recheck correlation state in the DELETE
+	// The non-FK rows are deleted explicitly. Recheck correlation state in the DELETE
 	// because a correlation key can be reassigned to a new incident.
 	result, err := tx.Exec(ctx, `DELETE FROM nerv.incident_correlations
 WHERE incident_id = ANY($1) AND NOT active AND (cooldown_until IS NULL OR cooldown_until <= now())`, ids)
@@ -326,6 +326,13 @@ WHERE i.id = ANY($1) AND l.workflow_id = i.workflow_id AND l.released_at IS NOT 
 		return 0, nil, fmt.Errorf("delete released admission leases: %w", err)
 	}
 	counts["admission_leases"] = result.RowsAffected()
+	// Operators can delete notes concurrently. Count actual deletes rather
+	// than attributing a concurrent operator deletion to retention.
+	result, err = tx.Exec(ctx, `DELETE FROM nerv.investigation_notes WHERE incident_id = ANY($1)`, ids)
+	if err != nil {
+		return 0, nil, fmt.Errorf("delete expired investigation notes: %w", err)
+	}
+	counts["investigation_notes"] = result.RowsAffected()
 	result, err = tx.Exec(ctx, `DELETE FROM nerv.incidents WHERE id = ANY($1)`, ids)
 	if err != nil {
 		return 0, nil, fmt.Errorf("delete expired investigations: %w", err)

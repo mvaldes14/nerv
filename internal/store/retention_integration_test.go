@@ -60,7 +60,12 @@ func TestRetentionEligibilityAndDryRun(t *testing.T) {
 	old := retentionIncident(t, p, "old", "SUCCESS", 90)
 	failed := retentionIncident(t, p, "failed", "ERROR", 90)
 	retentionExec(t, p, `UPDATE nerv.incidents SET status = 'failed' WHERE id = $1`, failed)
-	_ = retentionIncident(t, p, "recent-terminal", "SUCCESS", 0)
+	recent := retentionIncident(t, p, "recent-terminal", "SUCCESS", 0)
+	for _, id := range []string{old, recent} {
+		if _, err := p.CreateNote(ctx, id, "Recent operator note"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	running := retentionIncident(t, p, "running", "PENDING", 90)
 	retentionExec(t, p, `UPDATE nerv.incidents SET status = 'running' WHERE id = $1`, running)
 	for _, status := range []string{"PENDING", "ENQUEUED", "CANCELLED", "MAX_RECOVERY_ATTEMPTS_EXCEEDED", ""} {
@@ -97,13 +102,16 @@ VALUES ('expired', $1, false, now() - interval '1 day'), ('cooldown', $2, false,
 	}
 	wantProtected := map[string]int64{"non_terminal": 1, "workflow_not_settled": 5, "remediation_proposal": 1,
 		"unreleased_admission_lease": 1, "active_correlation_or_cooldown": 2, "pending_notification": 1, "current_admission_window": 1}
-	wantAssociated := map[string]int64{"findings": 2, "evidence": 4, "notification_attempts": 1, "notification_batches": 0,
+	wantAssociated := map[string]int64{"findings": 2, "evidence": 4, "investigation_notes": 1, "notification_attempts": 1, "notification_batches": 0,
 		"notification_batch_items": 0, "incident_correlations": 1, "admission_leases": 1}
 	if !reflect.DeepEqual(preview.Protected, wantProtected) || !reflect.DeepEqual(preview.Associated, wantAssociated) {
 		t.Fatalf("unexpected preview: %+v", preview)
 	}
 	if got := retentionCount(t, p, `SELECT count(*) FROM nerv.incidents`); got != n {
 		t.Fatalf("dry run changed investigation count: %d -> %d", n, got)
+	}
+	if got := retentionCount(t, p, `SELECT count(*) FROM nerv.investigation_notes WHERE incident_id = $1`, old); got != 1 {
+		t.Fatalf("dry run left %d notes, want 1", got)
 	}
 	// Administrative connections must be able to preview without any writes,
 	// even against a database in default read-only mode.
@@ -124,18 +132,22 @@ VALUES ('expired', $1, false, now() - interval '1 day'), ('cooldown', $2, false,
 		t.Fatal(err)
 	}
 	run, err := p.RunRetention(ctx, testRetentionAge, 2, false)
-	if err != nil || run.LastSuccessAt == nil || run.EligibleInvestigations == nil || *run.EligibleInvestigations != 2 || !reflect.DeepEqual(run.Associated, wantAssociated) {
+	if err != nil || run.LastSuccessAt == nil || run.EligibleInvestigations == nil || *run.EligibleInvestigations != 2 || !reflect.DeepEqual(run.Associated, wantAssociated) || run.Deleted["investigation_notes"] != 1 {
 		t.Fatalf("run %+v, err=%v", run, err)
 	}
 	for _, query := range []string{
 		`SELECT count(*) FROM nerv.incidents WHERE id = $1`, `SELECT count(*) FROM nerv.evidence WHERE incident_id = $1`,
 		`SELECT count(*) FROM nerv.findings WHERE incident_id = $1`, `SELECT count(*) FROM nerv.notification_attempts WHERE incident_id = $1`,
 		`SELECT count(*) FROM nerv.incident_correlations WHERE incident_id = $1`,
+		`SELECT count(*) FROM nerv.investigation_notes WHERE incident_id = $1`,
 		`SELECT count(*) FROM nerv.investigation_admission_leases WHERE workflow_id = 'workflow-' || $1`,
 	} {
 		if got := retentionCount(t, p, query, old); got != 0 {
 			t.Fatalf("left %d rows: %s", got, query)
 		}
+	}
+	if got := retentionCount(t, p, `SELECT count(*) FROM nerv.investigation_notes WHERE incident_id = $1`, recent); got != 1 {
+		t.Fatalf("retention left %d notes on a recent investigation, want 1", got)
 	}
 	if got := retentionCount(t, p, `SELECT count(*) FROM dbos.workflow_status WHERE workflow_uuid = 'workflow-' || $1`, old); got != 1 {
 		t.Fatal("DBOS workflow state was removed")
