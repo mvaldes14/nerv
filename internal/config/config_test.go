@@ -328,6 +328,39 @@ telemetry:
 	}
 }
 
+func TestLoadGitHubAppIDsFromYAMLAndPrivateKeyFromEnvironment(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nerv.yaml")
+	body := `version: 1
+remediation:
+  executor: gitops
+  repository: example/apps
+  targets:
+    - id: app
+      path: apps/app.yaml
+      resource:
+        api_version: apps/v1
+        kind: Deployment
+        namespace: apps
+        name: app
+  github_app:
+    app_id: "12345"
+    installation_id: "67890"
+`
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NERV_GITHUB_APP_ID", "")
+	t.Setenv("NERV_GITHUB_APP_INSTALLATION_ID", "")
+	t.Setenv("NERV_GITHUB_APP_PRIVATE_KEY", "private-key-secret")
+	cfg, err := LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GitHubApp.AppID != "12345" || cfg.GitHubApp.InstallationID != "67890" || cfg.GitHubApp.PrivateKey != "private-key-secret" {
+		t.Fatalf("GitHub App configuration = %#v", cfg.GitHubApp)
+	}
+}
+
 func TestLoadMergesLegacyRemediationEnvironmentWithYAML(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nerv.yaml")
 	body := `version: 1

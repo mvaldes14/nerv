@@ -380,7 +380,7 @@
     const config = section('Effective configuration');
     config.append(text('p', 'Read-only startup configuration. Change the versioned config file or legacy environment overrides, then restart NERV. Endpoint URLs and credentials are not exposed.', 'dashboard-note'));
     const groups = new Map();
-    const configStatusKeys = new Set(['database.url_env', 'database.kubeconfig', 'llm.endpoint', 'llm.auth.token_env', 'notifications.gotify_url', 'notifications.gotify_token_env', 'notifications.ui_url', 'remediation.repository', 'remediation.github_api_url', 'remediation.github_app.configured', 'telemetry.otlp_endpoint']);
+    const configStatusKeys = new Set(['database.url_env', 'database.kubeconfig', 'llm.endpoint', 'llm.auth.token_env', 'notifications.gotify_url', 'notifications.gotify_token_env', 'notifications.ui_url', 'remediation.repository', 'remediation.github_api_url', 'remediation.github_app.app_id', 'remediation.github_app.installation_id', 'remediation.github_app.private_key_env', 'telemetry.otlp_endpoint']);
     for (const setting of snapshot.settings || []) {
       if (!groups.has(setting.group)) groups.set(setting.group, []);
       const value = setting.value;

@@ -68,6 +68,9 @@ remediation:
   targets: []
   github_base_branch: main
   github_api_url: https://api.github.com
+  github_app:
+    app_id: ""
+    installation_id: ""
 
 telemetry:
   otlp_endpoint: ""

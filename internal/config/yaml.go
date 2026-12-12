@@ -117,6 +117,10 @@ type configFile struct {
 		Targets          *[]yamlTarget `yaml:"targets"`
 		GitHubBaseBranch *string       `yaml:"github_base_branch"`
 		GitHubAPIURL     *string       `yaml:"github_api_url"`
+		GitHubApp        struct {
+			AppID          *string `yaml:"app_id"`
+			InstallationID *string `yaml:"installation_id"`
+		} `yaml:"github_app"`
 	} `yaml:"remediation"`
 	Telemetry struct {
 		OTLPEndpoint *string `yaml:"otlp_endpoint"`
@@ -323,6 +327,8 @@ func applyConfigFile(cfg *Config, file *configFile, mcp map[string]MCPServer) er
 	setBool(&cfg.OTLPInsecure, file.Telemetry.OTLPInsecure, "OTEL_EXPORTER_OTLP_INSECURE")
 	setString(&cfg.GitHubApp.BaseBranch, file.Remediation.GitHubBaseBranch, "NERV_GITHUB_BASE_BRANCH")
 	setString(&cfg.GitHubApp.APIURL, file.Remediation.GitHubAPIURL, "NERV_GITHUB_API_URL")
+	setString(&cfg.GitHubApp.AppID, file.Remediation.GitHubApp.AppID, "NERV_GITHUB_APP_ID")
+	setString(&cfg.GitHubApp.InstallationID, file.Remediation.GitHubApp.InstallationID, "NERV_GITHUB_APP_INSTALLATION_ID")
 	cfg.GitHubApp.Timeout = cfg.HTTPTimeout
 	cfg.MCPServers = mcp
 	return nil

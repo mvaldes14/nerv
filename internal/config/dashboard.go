@@ -63,7 +63,9 @@ func (c Config) OperationalSettings() []OperationalSetting {
 	add("remediation", "remediation.targets", len(c.Remediation.Targets))
 	add("remediation", "remediation.github_base_branch", c.GitHubApp.BaseBranch)
 	add("remediation", "remediation.github_api_url", c.GitHubApp.APIURL != "")
-	add("remediation", "remediation.github_app.configured", c.GitHubApp.AppID != "" && c.GitHubApp.InstallationID != "" && c.GitHubApp.PrivateKey != "")
+	add("remediation", "remediation.github_app.app_id", c.GitHubApp.AppID != "")
+	add("remediation", "remediation.github_app.installation_id", c.GitHubApp.InstallationID != "")
+	add("remediation", "remediation.github_app.private_key_env", c.GitHubApp.PrivateKey != "")
 	add("telemetry", "telemetry.otlp_endpoint", c.OTLPEndpoint != "")
 	add("telemetry", "telemetry.otlp_insecure", c.OTLPInsecure)
 	for name, server := range c.MCPServers {

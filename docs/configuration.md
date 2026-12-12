@@ -73,7 +73,7 @@ nerv --config /etc/nerv/config.yaml ask "why is deployment unhealthy?"
 
 `NERV_CONFIG_FILE` remains supported when `--config` is omitted. Command-line path takes precedence. Unknown keys, duplicate keys, multiple YAML documents, unsupported versions, invalid values, and unresolved secret references fail startup. Explicit `0`, `false`, and empty lists are retained as supplied, then validated against the same runtime constraints as legacy values.
 
-Secret values are never accepted inline. `database.url_env`, `llm.auth.token_env`, `notifications.gotify_token_env`, and each MCP server's `auth.token_env` name environment variables holding secret values. GitHub App credentials, API auth token, and other existing credentials remain environment-supplied. Loading YAML does not set, unset, or rewrite process environment variables.
+Secret values are never accepted inline. `database.url_env`, `llm.auth.token_env`, `notifications.gotify_token_env`, and each MCP server's `auth.token_env` name environment variables holding secret values. The GitHub App private key, API auth token, and other secret credentials remain environment-supplied. Non-secret GitHub App ID and installation ID can be configured under `remediation.github_app` or kept in legacy environment variables. Loading YAML does not set, unset, or rewrite process environment variables.
 
 For compatibility with the initial YAML loader, `notification.debounce` and `http.timeout` remain accepted aliases. New files should use `notifications.debounce` and `server.http_timeout`.
 
@@ -197,7 +197,7 @@ NERV emits GenAI operation metadata such as model names, token counts, finish re
 
 ## Configuration migration
 
-1. Copy [`config.example.yaml`](../config.example.yaml) and set environment references for secrets (`DATABASE_URL`, `NERV_AUTH_TOKEN`, provider/notification credentials, and GitHub App credentials where used).
+1. Copy [`config.example.yaml`](../config.example.yaml) and set environment references for secrets (`DATABASE_URL`, `NERV_AUTH_TOKEN`, provider/notification tokens, and GitHub App private key where used).
 2. Move non-secret values from legacy variables into their YAML sections. Keep secret values outside YAML; set referenced environment variables or mount them as environment variables from Kubernetes Secrets.
 3. Start NERV with `--config /etc/nerv/config.yaml`. For deployments that cannot change arguments yet, set `NERV_CONFIG_FILE`.
 4. Compare effective settings in the read-only dashboard. Keys now use YAML paths such as `agent.max_rounds` and `detection.enabled`; configured credentials and secret-bearing URLs are shown only as configured/not configured.
