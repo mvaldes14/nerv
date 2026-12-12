@@ -119,6 +119,8 @@ func (p *Postgres) RunRetention(ctx context.Context, age time.Duration, batchSiz
 	if !locked {
 		return RetentionReport{}, ErrRetentionBusy
 	}
+	// Registered before any work: unlock before returning the session to the
+	// pool, including on early errors. Discard it if unlock cannot be confirmed.
 	defer func() {
 		unlockCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -269,7 +271,7 @@ SELECT i.id, i.updated_at, `+retentionReasonSQL+` FROM page i ORDER BY i.updated
 	if _, err := tx.Exec(ctx, `SELECT id FROM nerv.notification_batches WHERE leader_incident_id = ANY($1) ORDER BY id FOR UPDATE`, candidates); err != nil {
 		return cursor, false, err
 	}
-	picked, counts, err := deleteRetentionCandidates(ctx, tx, r, candidates)
+	picked, counts, err := deleteRetentionCandidates(ctx, tx, candidates, *r.InvestigationCutoff, r.Protected)
 	if err != nil {
 		return cursor, false, err
 	}
@@ -285,9 +287,9 @@ SELECT i.id, i.updated_at, `+retentionReasonSQL+` FROM page i ORDER BY i.updated
 	return cursor, tag.RowsAffected() == int64(limit), nil
 }
 
-func deleteRetentionCandidates(ctx context.Context, tx pgx.Tx, r *RetentionReport, candidates []string) (int64, map[string]int64, error) {
+func deleteRetentionCandidates(ctx context.Context, tx pgx.Tx, candidates []string, cutoff time.Time, protected map[string]int64) (int64, map[string]int64, error) {
 	rows, err := tx.Query(ctx, `SELECT i.id, CASE WHEN i.updated_at > $2 THEN 'changed_during_run' ELSE `+retentionReasonSQL+` END
-FROM nerv.incidents i WHERE i.id = ANY($1)`, candidates, r.InvestigationCutoff)
+FROM nerv.incidents i WHERE i.id = ANY($1)`, candidates, cutoff)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -297,7 +299,7 @@ FROM nerv.incidents i WHERE i.id = ANY($1)`, candidates, r.InvestigationCutoff)
 		if reason == "" {
 			ids = append(ids, id)
 		} else {
-			r.Protected[reason]++
+			protected[reason]++
 		}
 		return nil
 	}); err != nil || len(ids) == 0 {

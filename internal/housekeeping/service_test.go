@@ -3,8 +3,6 @@ package housekeeping
 import (
 	"context"
 	"errors"
-	"io"
-	"log/slog"
 	"testing"
 	"time"
 
@@ -34,7 +32,6 @@ func TestScheduleRetriesOnNextInterval(t *testing.T) {
 	s := Service{
 		Policy: config.Retention{Enabled: true, Interval: interval, Investigations: time.Hour, BatchSize: 1},
 		Store:  retentionTestStore{calls: calls},
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

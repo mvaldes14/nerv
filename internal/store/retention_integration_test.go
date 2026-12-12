@@ -298,6 +298,28 @@ func waitForRetentionLock(t *testing.T, p *Postgres, query string, args ...any) 
 	}
 }
 
+func TestRetentionReleasesConnectionAndLockWhenStateReadFails(t *testing.T) {
+	p := retentionDB(t)
+	ctx := context.Background()
+	retentionExec(t, p, `ALTER TABLE nerv.retention_state RENAME TO retention_state_unavailable`)
+	t.Cleanup(func() {
+		retentionExec(t, p, `ALTER TABLE IF EXISTS nerv.retention_state_unavailable RENAME TO retention_state`)
+	})
+
+	_, err := p.RunRetention(ctx, testRetentionAge, 1, false)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "42P01" {
+		t.Fatalf("expected undefined-table error reading retention state, got %v", err)
+	}
+	if got := p.pool.Stat().AcquiredConns(); got != 0 {
+		t.Fatalf("retention left %d acquired connections", got)
+	}
+	if got := retentionCount(t, p, `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = 170110 AND objid = 1
+AND granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`); got != 0 {
+		t.Fatal("failed run left the retention advisory lock held")
+	}
+}
+
 func TestRetentionConcurrentExecutionAndCancellation(t *testing.T) {
 	p := retentionDB(t)
 	_ = retentionIncident(t, p, "old", "SUCCESS", 90)

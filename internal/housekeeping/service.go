@@ -84,7 +84,11 @@ func (s Service) execute(ctx context.Context, mode string, dryRun bool) (Report,
 	if errors.As(err, &pgErr) {
 		attrs = append(attrs, "sqlstate", pgErr.Code)
 	}
-	s.Logger.Log(obsCtx, level, "retention execution", attrs...)
+	logger := s.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Log(obsCtx, level, "retention execution", attrs...)
 	return s.report(r, dryRun), err
 }
 
