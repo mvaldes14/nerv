@@ -122,12 +122,13 @@
     setAuthenticated(false);
   }
 
-  async function api(path, options = {}) {
+  async function api(path, options = {}, rawResponse = false) {
     const headers = new Headers(options.headers || {});
     const bearer = token();
     if (bearer) headers.set('Authorization', `Bearer ${bearer}`);
     if (options.body) headers.set('Content-Type', 'application/json');
     const response = await fetch(path, {...options, headers});
+    if (response.ok && rawResponse) return response;
     let body = {};
     const contentType = response.headers.get('content-type') || '';
     if (contentType.includes('application/json')) {
@@ -663,6 +664,242 @@
     return actions;
   }
 
+  const noteTags = new Set(['A', 'BLOCKQUOTE', 'BR', 'CODE', 'EM', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+    'HR', 'LI', 'OL', 'P', 'PRE', 'STRONG', 'UL']);
+
+  function renderNoteMarkdown(container, safeHTML) {
+    // The server omits raw HTML and embeds. Copy only Markdown elements and
+    // explicitly permitted attributes into the live document.
+    const parsed = new DOMParser().parseFromString(safeHTML, 'text/html');
+    function copy(parent, source) {
+      if (source.nodeType === Node.TEXT_NODE) {
+        parent.append(document.createTextNode(source.textContent));
+      } else if (noteTags.has(source.tagName)) {
+        const child = document.createElement(source.tagName.toLowerCase());
+        const href = source.tagName === 'A' && source.getAttribute('href');
+        if (href && /^(https?:\/\/|mailto:)/i.test(href)) child.href = href;
+        const start = source.tagName === 'OL' && source.getAttribute('start');
+        if (start && /^\d+$/.test(start)) child.setAttribute('start', start);
+        for (const nested of source.childNodes) copy(child, nested);
+        parent.append(child);
+      }
+    }
+    for (const node of parsed.body.childNodes) copy(container, node);
+  }
+
+  function investigationNotes(id, initialNotes) {
+    const panel = section('Notes');
+    panel.className += ' operator-notes';
+    panel.append(text('p', 'Operator-authored · Separate from AI-generated findings', 'status-line'));
+    const path = `/investigations/${encodeURIComponent(id)}/notes`;
+    const controls = document.createElement('fieldset');
+    controls.className = 'note-controls';
+    const list = text('div', '', 'note-list');
+    const form = document.createElement('form');
+    const label = text('label', 'Add a note (Markdown)');
+    label.htmlFor = 'investigation-note-markdown';
+    const input = document.createElement('textarea');
+    input.id = label.htmlFor;
+    input.rows = 4;
+    input.required = true;
+    input.maxLength = 16384;
+    const actions = text('div', '', 'form-actions');
+    const save = text('button', 'Add note');
+    save.type = 'submit';
+    const cancel = text('button', 'Cancel edit', 'secondary');
+    cancel.type = 'button';
+    const status = text('span', '', 'status-line');
+    status.setAttribute('role', 'status');
+    actions.append(save, cancel, status);
+    form.append(label, input, actions);
+    controls.append(list, form);
+    panel.append(controls);
+
+    let notes = [...(initialNotes || [])];
+    let editing = '';
+    const isCurrent = () => incidentDetail.contains(panel) && ensureIncidentSession(id);
+
+    function setStatus(message = '', failed = false) {
+      status.textContent = message;
+      status.className = failed ? 'status-line error' : 'status-line';
+    }
+
+    function setEditor(note) {
+      editing = note?.id ?? '';
+      input.value = note?.markdown ?? '';
+      label.textContent = editing ? 'Edit note (Markdown)' : 'Add a note (Markdown)';
+      save.textContent = editing ? 'Save changes' : 'Add note';
+      cancel.hidden = !editing;
+    }
+
+    function noteTime(prefix, date) {
+      const item = text('span', prefix);
+      const stamp = text('time', formatTime(date));
+      stamp.dateTime = date;
+      item.append(stamp);
+      return item;
+    }
+
+    function renderNotes() {
+      list.replaceChildren();
+      if (!notes.length) list.append(text('p', 'No operator notes yet.', 'status-line'));
+      for (const note of notes) {
+        const card = text('article', '', 'operator-note');
+        const meta = text('div', '', 'detail-meta');
+        meta.append(noteTime('Created: ', note.created_at), note.edited_at
+          ? noteTime('Last edited: ', note.edited_at) : text('span', 'Not edited'));
+        const content = text('div', '', 'note-markdown');
+        renderNoteMarkdown(content, note.html);
+        const buttons = text('div', '', 'form-actions');
+        const edit = text('button', 'Edit note', 'secondary');
+        edit.type = 'button';
+        edit.addEventListener('click', () => {
+          setEditor(note);
+          setStatus();
+          input.focus();
+        });
+        const remove = text('button', 'Delete note', 'danger');
+        remove.type = 'button';
+        remove.addEventListener('click', async () => {
+          if (!window.confirm('Delete this operator note? This cannot be undone.')) return;
+          controls.disabled = true;
+          setStatus('Deleting note…');
+          try {
+            await api(`${path}/${encodeURIComponent(note.id)}`, {method: 'DELETE'});
+            if (!isCurrent()) return;
+            notes = notes.filter(item => item.id !== note.id);
+            if (editing === note.id) setEditor();
+            renderNotes();
+            setStatus('Note deleted.');
+          } catch (error) {
+            setStatus(`Could not delete note: ${error.message}`, true);
+          } finally {
+            controls.disabled = false;
+          }
+        });
+        buttons.append(edit, remove);
+        card.append(meta, content, buttons);
+        list.append(card);
+      }
+    }
+
+    cancel.addEventListener('click', () => {
+      setEditor();
+      setStatus();
+      input.focus();
+    });
+
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const markdown = input.value;
+      if (!markdown.trim() || new TextEncoder().encode(markdown).length > 16384) {
+        setStatus('Enter a non-blank note of at most 16 KiB.', true);
+        return;
+      }
+      const noteID = editing;
+      controls.disabled = true;
+      setStatus('Saving note…');
+      try {
+        const note = await api(noteID ? `${path}/${encodeURIComponent(noteID)}` : path, {
+          method: noteID ? 'PUT' : 'POST', body: JSON.stringify({markdown})
+        });
+        if (!isCurrent()) return;
+        notes = noteID ? notes.map(item => item.id === note.id ? note : item) : [...notes, note];
+        renderNotes();
+        setEditor();
+        setStatus(noteID ? 'Note updated.' : 'Note added.');
+      } catch (error) {
+        setStatus(`Could not save note: ${error.message}`, true);
+      } finally {
+        controls.disabled = false;
+      }
+    });
+
+    setEditor();
+    renderNotes();
+    return panel;
+  }
+
+  function investigationExportActions(incident, heading, hasFinding) {
+    const panel = section('Export');
+    const actions = text('div', '', 'form-actions');
+    const status = text('span', '', 'status-line');
+    status.setAttribute('role', 'status');
+    const buttons = [];
+    const current = () => incidentDetail.contains(heading) && ensureIncidentSession(incident.id);
+    const getExport = format => api(`/investigations/${encodeURIComponent(incident.id)}/export?format=${format}`, {}, true);
+
+    for (const [label, format, copy] of [['Download Markdown', 'markdown', false], ['Download JSON', 'json', false], ['Copy as Markdown', 'markdown', true]]) {
+      const button = text('button', label, 'secondary');
+      button.type = 'button';
+      buttons.push(button);
+      button.addEventListener('click', async () => {
+        buttons.forEach(item => { item.disabled = true; });
+        status.textContent = 'Preparing export…';
+        status.className = 'status-line';
+        try {
+          if (copy) {
+            const markdown = getExport(format).then(response => response.text()).then(value => {
+              if (!current()) throw new Error('Investigation is no longer selected.');
+              return value;
+            });
+            if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
+              // Start the clipboard write in the click handler (required by Safari).
+              const payload = markdown.then(value => new Blob([value], {type: 'text/plain'}));
+              await Promise.all([navigator.clipboard.write([new ClipboardItem({'text/plain': payload})]), payload]);
+            } else if (navigator.clipboard?.writeText) {
+              await navigator.clipboard.writeText(await markdown);
+            } else {
+              // Private deployments may serve the UI over HTTP, where the Clipboard API is unavailable.
+              const field = document.createElement('textarea');
+              field.value = await markdown;
+              field.readOnly = true;
+              actions.append(field);
+              try {
+                field.select();
+                if (!document.execCommand('copy')) throw new Error('Clipboard access is unavailable. Download Markdown instead.');
+              } finally {
+                field.remove();
+                button.focus();
+              }
+            }
+            if (current()) status.textContent = 'Copied Markdown.';
+          } else {
+            const response = await getExport(format);
+            const blob = await response.blob();
+            if (!current()) return;
+            const disposition = response.headers.get('Content-Disposition') || '';
+            const filename = /filename="?(investigation-\d{4}-\d{2}-\d{2}-[a-zA-Z0-9_-]{1,96}\.(?:md|json))"?$/.exec(disposition)?.[1];
+            const link = document.createElement('a');
+            const url = URL.createObjectURL(blob);
+            link.href = url;
+            link.download = filename || `investigation.${format === 'json' ? 'json' : 'md'}`;
+            actions.append(link);
+            try { link.click(); } finally {
+              link.remove();
+              setTimeout(() => URL.revokeObjectURL(url), 1000);
+            }
+            status.textContent = 'Download started.';
+          }
+        } catch (error) {
+          if (current()) {
+            status.textContent = `Export failed: ${error.message}`;
+            status.className = 'status-line error';
+          }
+        } finally {
+          buttons.forEach(item => { item.disabled = false; });
+        }
+      });
+      actions.append(button);
+    }
+    if (incident.status !== 'completed' || !hasFinding) {
+      panel.append(text('p', 'If the investigation is still incomplete, the export will be labeled as partial.', 'status-line'));
+    }
+    actions.append(status);
+    panel.append(actions);
+    return panel;
+  }
+
   function renderIncidentDetail(data, notice = '') {
     const incident = data.incident;
     const finding = data.finding ?? {};
@@ -691,7 +928,7 @@
       const elapsed = new Date(incident.updated_at) - new Date(incident.created_at);
       if (Number.isFinite(elapsed) && elapsed >= 0) meta.append(text('span', `${(elapsed / 1000).toFixed(1)}s elapsed`));
     }
-    incidentDetail.append(meta);
+    incidentDetail.append(meta, investigationExportActions(incident, heading, Boolean(data.finding)));
 
     if (incident.status === 'running') {
       const started = Date.parse(incident.created_at);
@@ -784,6 +1021,7 @@
       incidentDetail.append(notifications);
     }
 
+    incidentDetail.append(investigationNotes(incident.id, data.notes));
     if (incident.status !== 'running') loadIncidentRemediation(incident.id, heading);
   }
 

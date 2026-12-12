@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -92,7 +93,7 @@ func run(args []string) error {
 		return runAsk(args[2:], svc)
 	case "serve":
 		retention := housekeeping.Service{Policy: cfg.Retention, Store: postgres, Logger: logger}
-		return runServe(ctx, args[2:], cfg, svc, remediationSvc, kubeClient, retention, logger)
+		return runServe(ctx, args[2:], cfg, svc, remediationSvc, kubeClient, postgres, retention, logger)
 	default:
 		usage()
 		return fmt.Errorf("unknown command %q", args[1])
@@ -276,7 +277,7 @@ func runAsk(args []string, svc *investigation.Service) error {
 	return enc.Encode(finding)
 }
 
-func runServe(ctx context.Context, args []string, cfg config.Config, svc *investigation.Service, remediationSvc *remediation.Service, kubeClient *k8stools.Client, retention housekeeping.Service, logger *slog.Logger) error {
+func runServe(ctx context.Context, args []string, cfg config.Config, svc *investigation.Service, remediationSvc *remediation.Service, kubeClient *k8stools.Client, postgres *store.Postgres, retention housekeeping.Service, logger *slog.Logger) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	addr := fs.String("addr", cfg.Addr, "listen address")
@@ -335,7 +336,33 @@ func runServe(ctx context.Context, args []string, cfg config.Config, svc *invest
 		}()
 	}
 
-	handler := api.NewHandler(api.Dependencies{Service: svc, Remediation: remediationSvc, Dashboard: svc.DashboardUsage, DashboardSettings: cfg.OperationalSettings(), AuthToken: cfg.AuthToken, AskTimeout: cfg.AgentTimeout + 15*time.Second, Logger: logger})
+	privateExportValues := []string{
+		cfg.DatabaseURL, cfg.Kubeconfig, cfg.AgentgatewayURL, cfg.AgentgatewayToken,
+		cfg.GotifyURL, cfg.GotifyToken, cfg.UIURL, cfg.OTLPEndpoint,
+		cfg.GitHubApp.APIURL, cfg.GitHubApp.PrivateKey,
+	}
+	for _, server := range cfg.MCPServers {
+		privateExportValues = append(privateExportValues, server.URL)
+		if server.TokenEnv != "" {
+			privateExportValues = append(privateExportValues, os.Getenv(server.TokenEnv))
+		}
+	}
+	for _, key := range []string{"OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_METRICS_HEADERS"} {
+		for _, entry := range strings.Split(os.Getenv(key), ",") {
+			if _, value, ok := strings.Cut(entry, "="); ok {
+				privateExportValues = append(privateExportValues, value)
+				if decoded, err := url.PathUnescape(value); err == nil {
+					privateExportValues = append(privateExportValues, decoded)
+				}
+			}
+		}
+	}
+	handler := api.NewHandler(api.Dependencies{
+		Service: svc, Remediation: remediationSvc, Notes: postgres,
+		Dashboard: svc.DashboardUsage, DashboardSettings: cfg.OperationalSettings(),
+		AuthToken: cfg.AuthToken, ExportPrivateValues: privateExportValues,
+		AskTimeout: cfg.AgentTimeout + 15*time.Second, Logger: logger,
+	})
 	srv := &http.Server{Addr: *addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	errCh := make(chan error, 1)
 	go func() {

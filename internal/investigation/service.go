@@ -168,11 +168,14 @@ type NotificationBatch struct {
 	Items      []NotificationBatchItem
 }
 
+var ErrInvestigationNotFound = errors.New("investigation not found")
+
 type Investigation struct {
 	Incident      IncidentSummary       `json:"incident"`
 	Finding       *Finding              `json:"finding,omitempty"`
 	Evidence      []Evidence            `json:"evidence"`
 	Notifications []NotificationAttempt `json:"notifications"`
+	Notes         []Note                `json:"notes"`
 }
 
 const (
