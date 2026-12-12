@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -19,7 +20,13 @@ func TestOperationalMetricsRecordAdmissionAndQueuePressure(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := configureRetentionMetrics(); err != nil {
+		t.Fatal(err)
+	}
 	ctx := context.Background()
+	last := time.Now()
+	RecordRetention(ctx, "scheduled", "success", time.Second, map[string]int64{"investigations": 2}, map[string]int64{"pending_notification": 1})
+	RecordRetentionLastSuccess(ctx, &last)
 	RecordAdmission(ctx, "http.ask", "denied", "concurrency_limit", 2, 2, 12000, 240000, 0.25, 10)
 	RecordDetectorQueue(ctx, "enqueued", 5, 512, 0)
 	RecordDetectorQueue(ctx, "dequeued", 4, 512, 1.25)
@@ -43,6 +50,11 @@ func TestOperationalMetricsRecordAdmissionAndQueuePressure(t *testing.T) {
 		"nerv.detector.queue.depth",
 		"nerv.detector.queue.dropped",
 		"nerv.detector.queue.wait_time",
+		"nerv.retention.executions",
+		"nerv.retention.duration",
+		"nerv.retention.deleted",
+		"nerv.retention.protected",
+		"nerv.retention.last_success",
 	} {
 		if !names[name] {
 			t.Errorf("metric %q not recorded", name)

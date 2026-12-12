@@ -63,6 +63,7 @@ type Config struct {
 	DetectionMaintenanceAnnotation string
 	OTLPEndpoint                   string
 	OTLPInsecure                   bool
+	Retention                      Retention
 	Remediation                    remediation.Config
 	GitHubApp                      githubapp.Config
 	MCPServers                     map[string]MCPServer
@@ -198,6 +199,9 @@ func LoadFile(path string) (Config, error) {
 	if cfg.OTLPInsecure, err = boolOr("OTEL_EXPORTER_OTLP_INSECURE", true); err != nil {
 		return Config{}, err
 	}
+	if cfg.Retention, err = loadRetention(file); err != nil {
+		return Config{}, err
+	}
 	if cfg.Remediation, err = loadRemediationConfig(file); err != nil {
 		return Config{}, err
 	}
@@ -219,6 +223,9 @@ func LoadFile(path string) (Config, error) {
 }
 
 func (c Config) Validate() error {
+	if err := c.Retention.Validate(); err != nil {
+		return err
+	}
 	if c.UIURL != "" {
 		parsed, err := url.Parse(c.UIURL)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
