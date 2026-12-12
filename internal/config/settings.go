@@ -24,6 +24,7 @@ type MCPServerSettings struct {
 }
 
 type Settings struct {
+	Retention                     RetentionSettings            `json:"retention"`
 	Version                       int                          `json:"version"`
 	LLMProvider                   string                       `json:"llm_provider"`
 	LLMModel                      string                       `json:"llm_model"`
@@ -52,6 +53,7 @@ func (c Config) SanitizedSettings() Settings {
 	}
 	return Settings{
 		Version:                       1,
+		Retention:                     c.Retention.Settings(),
 		LLMProvider:                   c.LLMProvider,
 		LLMModel:                      c.LLMModel,
 		AgentMaxRounds:                c.AgentMaxRounds,

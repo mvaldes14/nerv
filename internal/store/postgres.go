@@ -20,6 +20,19 @@ type Postgres struct {
 }
 
 func Open(ctx context.Context, databaseURL string) (*Postgres, error) {
+	p, err := Connect(ctx, databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.migrate(ctx); err != nil {
+		p.Close()
+		return nil, err
+	}
+	return p, nil
+}
+
+// Connect opens an existing database without running application migrations.
+func Connect(ctx context.Context, databaseURL string) (*Postgres, error) {
 	if databaseURL == "" {
 		return nil, fmt.Errorf("DATABASE_URL is required")
 	}
@@ -31,12 +44,7 @@ func Open(ctx context.Context, databaseURL string) (*Postgres, error) {
 		pool.Close()
 		return nil, fmt.Errorf("ping PostgreSQL: %w", err)
 	}
-	p := &Postgres{pool: pool}
-	if err := p.migrate(ctx); err != nil {
-		pool.Close()
-		return nil, err
-	}
-	return p, nil
+	return &Postgres{pool: pool}, nil
 }
 
 func (p *Postgres) Close() { p.pool.Close() }
@@ -499,6 +507,14 @@ BEGIN
     END IF;
 END $$;
 
+CREATE TABLE IF NOT EXISTS nerv.retention_state (
+    singleton boolean PRIMARY KEY CHECK (singleton),
+    last_success_at timestamptz NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS incidents_retention_idx ON nerv.incidents(updated_at, id);
+CREATE INDEX IF NOT EXISTS notification_batches_leader_idx ON nerv.notification_batches(leader_incident_id);
+CREATE INDEX IF NOT EXISTS notification_batch_items_incident_idx ON nerv.notification_batch_items(incident_id, batch_id);
 CREATE INDEX IF NOT EXISTS incidents_status_updated_idx ON nerv.incidents(status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS remediation_proposals_incident_created_idx ON nerv.remediation_proposals(incident_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS remediation_proposals_pending_expiry_idx ON nerv.remediation_proposals(expires_at) WHERE status = 'pending';

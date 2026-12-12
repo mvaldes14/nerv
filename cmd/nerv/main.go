@@ -19,6 +19,7 @@ import (
 	"github.com/mvaldes14/nerv/internal/config"
 	"github.com/mvaldes14/nerv/internal/detection"
 	"github.com/mvaldes14/nerv/internal/githubapp"
+	"github.com/mvaldes14/nerv/internal/housekeeping"
 	"github.com/mvaldes14/nerv/internal/investigation"
 	k8stools "github.com/mvaldes14/nerv/internal/kubernetes"
 	"github.com/mvaldes14/nerv/internal/llm"
@@ -72,7 +73,15 @@ func run(args []string) error {
 	}
 	defer shutdownTelemetry(context.Background())
 
-	svc, remediationSvc, kubeClient, cleanup, err := buildService(ctx, cfg, logger)
+	if args[1] == "retention" {
+		return runRetention(ctx, args[2:], cfg, logger)
+	}
+	postgres, err := store.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer postgres.Close()
+	svc, remediationSvc, kubeClient, cleanup, err := buildService(ctx, cfg, postgres, logger)
 	if err != nil {
 		return err
 	}
@@ -82,7 +91,8 @@ func run(args []string) error {
 	case "ask":
 		return runAsk(args[2:], svc)
 	case "serve":
-		return runServe(ctx, args[2:], cfg, svc, remediationSvc, kubeClient, logger)
+		retention := housekeeping.Service{Policy: cfg.Retention, Store: postgres, Logger: logger}
+		return runServe(ctx, args[2:], cfg, svc, remediationSvc, kubeClient, retention, logger)
 	default:
 		usage()
 		return fmt.Errorf("unknown command %q", args[1])
@@ -126,18 +136,12 @@ func extractConfigFlag(args []string) (string, []string, error) {
 	return path, remaining, nil
 }
 
-func buildService(ctx context.Context, cfg config.Config, logger *slog.Logger) (*investigation.Service, *remediation.Service, *k8stools.Client, func(), error) {
-	postgres, err := store.Open(ctx, cfg.DatabaseURL)
-	if err != nil {
-		return nil, nil, nil, nil, err
-	}
-	cleanup := func() { postgres.Close() }
-
+func buildService(ctx context.Context, cfg config.Config, postgres *store.Postgres, logger *slog.Logger) (*investigation.Service, *remediation.Service, *k8stools.Client, func(), error) {
 	dbosCtx, err := dbos.NewContext(ctx, dbos.Config{DatabaseURL: cfg.DatabaseURL, AppName: "nerv"})
 	if err != nil {
-		cleanup()
 		return nil, nil, nil, nil, fmt.Errorf("create DBOS context: %w", err)
 	}
+	cleanup := func() { dbos.Shutdown(dbosCtx, 10*time.Second) }
 
 	var provider investigation.AgentLLM
 	if cfg.LLMProvider == "echo" {
@@ -232,17 +236,13 @@ func buildService(ctx context.Context, cfg config.Config, logger *slog.Logger) (
 	}
 	reconciled, err := postgres.ReconcileTerminalInvestigations(ctx)
 	if err != nil {
-		dbos.Shutdown(dbosCtx, 10*time.Second)
 		cleanup()
 		return nil, nil, nil, nil, fmt.Errorf("reconcile terminal investigations: %w", err)
 	}
 	if reconciled.IncidentsFailed > 0 || reconciled.LeasesReleased > 0 {
 		logger.Warn("reconciled terminal investigations", "incidents_failed", reconciled.IncidentsFailed, "leases_released", reconciled.LeasesReleased)
 	}
-	return svc, remediationSvc, kubeClient, func() {
-		dbos.Shutdown(dbosCtx, 10*time.Second)
-		postgres.Close()
-	}, nil
+	return svc, remediationSvc, kubeClient, cleanup, nil
 }
 
 func runAsk(args []string, svc *investigation.Service) error {
@@ -276,7 +276,7 @@ func runAsk(args []string, svc *investigation.Service) error {
 	return enc.Encode(finding)
 }
 
-func runServe(ctx context.Context, args []string, cfg config.Config, svc *investigation.Service, remediationSvc *remediation.Service, kubeClient *k8stools.Client, logger *slog.Logger) error {
+func runServe(ctx context.Context, args []string, cfg config.Config, svc *investigation.Service, remediationSvc *remediation.Service, kubeClient *k8stools.Client, retention housekeeping.Service, logger *slog.Logger) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	addr := fs.String("addr", cfg.Addr, "listen address")
@@ -322,6 +322,19 @@ func runServe(ctx context.Context, args []string, cfg config.Config, svc *invest
 		}
 	}
 
+	if cfg.Retention.Enabled && cfg.Retention.Investigations > 0 {
+		retentionCtx, stopRetention := context.WithCancel(ctx)
+		retentionDone := make(chan struct{})
+		go func() {
+			defer close(retentionDone)
+			retention.Schedule(retentionCtx)
+		}()
+		defer func() {
+			stopRetention()
+			<-retentionDone
+		}()
+	}
+
 	handler := api.NewHandler(api.Dependencies{Service: svc, Remediation: remediationSvc, Dashboard: svc.DashboardUsage, DashboardSettings: cfg.OperationalSettings(), AuthToken: cfg.AuthToken, AskTimeout: cfg.AgentTimeout + 15*time.Second, Logger: logger})
 	srv := &http.Server{Addr: *addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	errCh := make(chan error, 1)
@@ -347,6 +360,8 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `Usage:
   nerv [--config /etc/nerv/config.yaml] ask [--timeout 90s] [--namespace ns --kind pod --name pod] <question>
   nerv [--config /etc/nerv/config.yaml] serve [--addr 127.0.0.1:8080]
+  nerv [--config /etc/nerv/config.yaml] retention status
+  nerv [--config /etc/nerv/config.yaml] retention run [--dry-run]
   nerv [--config /etc/nerv/config.yaml] version
 `)
 }

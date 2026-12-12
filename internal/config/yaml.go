@@ -49,8 +49,9 @@ type yamlTarget struct {
 	Resource yamlResource `yaml:"resource"`
 }
 type configFile struct {
-	Version *int `yaml:"version"`
-	Server  struct {
+	Version   *int          `yaml:"version"`
+	Retention yamlRetention `yaml:"retention"`
+	Server    struct {
 		Addr        *string `yaml:"addr"`
 		HTTPTimeout *string `yaml:"http_timeout"`
 	} `yaml:"server"`

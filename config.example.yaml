@@ -31,6 +31,13 @@ agent:
   input_price_per_million_tokens_usd: 0
   output_price_per_million_tokens_usd: 0
 
+# Opt in only after reviewing `nerv retention run --dry-run`.
+retention:
+  enabled: false
+  interval: 24h
+  investigations: 90d   # 0 disables investigation cleanup
+  batch_size: 100
+
 admission:
   max_concurrent: 2
   lease_ttl: 10m

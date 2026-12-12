@@ -86,6 +86,10 @@ go run ./cmd/nerv ask \
 
 The local environment uses the echo provider unless you configure cluster AI services.
 
+## Data retention
+
+PostgreSQL housekeeping is opt-in. Use `nerv retention status` to inspect the policy and `nerv retention run --dry-run` to preview eligible investigation data before enabling deletion. See [retention configuration and CLI usage](docs/configuration.md#data-retention).
+
 ## API
 
 | Route | Behavior |
