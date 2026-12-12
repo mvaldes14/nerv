@@ -12,6 +12,11 @@ images:
     newName: ghcr.io/mvaldes14/nerv
     newTag: dev
 
+configMapGenerator:
+  - name: nerv-config
+    behavior: merge
+    files:
+      - config.yaml
+
 patches:
-  - path: configmap-patch.yaml
   - path: deployment-patch.yaml

@@ -203,7 +203,7 @@ NERV emits GenAI operation metadata such as model names, token counts, finish re
 4. Compare effective settings in the read-only dashboard. Keys now use YAML paths such as `agent.max_rounds` and `detection.enabled`; configured credentials and secret-bearing URLs are shown only as configured/not configured.
 5. Remove migrated non-secret variables from deployment manifests after rollout. During the compatibility period, any non-empty legacy variable overrides the corresponding YAML property. YAML defaults apply when legacy variable is unset or empty. Secret environment variables are not deprecated. Legacy non-secret variables remain available until a breaking removal is announced in upgrade notes; this release does not remove them.
 
-There is no automatic conversion tool and no live reload. Restart NERV after replacing the file. Roll back by restoring the prior versioned deployment configuration; no database migration is involved.
+There is no automatic conversion tool and no live reload. The baseline Kubernetes manifests in `deploy/base` and its local/homelab profiles package `config.yaml` through a Kustomize ConfigMap generator. Its content hash updates the Deployment's ConfigMap reference and triggers a controlled rollout when configuration changes. Roll back by reverting the manifest/configuration revision in Git and reconciling; the prior hash-named ConfigMap and Deployment reference are restored together. No database migration is involved.
 
 ## Upgrade notes
 

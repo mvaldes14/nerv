@@ -7,12 +7,17 @@ resources:
   - ../base
   - postgres.yaml
 
+configMapGenerator:
+  - name: nerv-config
+    behavior: merge
+    files:
+      - config.yaml
+
 images:
   - name: ghcr.io/mvaldes14/nerv
     newName: nerv
     newTag: dev
 
 patches:
-  - path: configmap-patch.yaml
   - path: secret-patch.yaml
   - path: deployment-patch.yaml

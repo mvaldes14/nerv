@@ -3,11 +3,15 @@ kind: Kustomization
 
 namespace: nerv
 
+configMapGenerator:
+  - name: nerv-config
+    files:
+      - config.yaml
+
 resources:
   - namespace.yaml
   - serviceaccount.yaml
   - rbac.yaml
-  - configmap.yaml
   - secret.example.yaml
   - deployment.yaml
   - service.yaml
