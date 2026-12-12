@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,7 +79,11 @@ func (h *Handler) exportInvestigation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not read investigation")
 		return
 	}
-	report := makeInvestigationExport(detail, h.exportRedactor)
+	report, err := makeInvestigationExport(detail, h.exportRedactor)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not format investigation")
+		return
+	}
 	var body []byte
 	if format == "markdown" {
 		body = []byte(report.markdown())
@@ -95,7 +100,7 @@ func (h *Handler) exportInvestigation(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
-func makeInvestigationExport(detail investigation.Investigation, redact exportRedactor) investigationExport {
+func makeInvestigationExport(detail investigation.Investigation, redact exportRedactor) (investigationExport, error) {
 	i := detail.Incident
 	out := investigationExport{
 		ID: redact.text(i.ID), Question: redact.text(i.Question), Source: redact.text(i.Source),
@@ -130,8 +135,15 @@ func makeInvestigationExport(detail investigation.Investigation, redact exportRe
 			out.Execution.ToolsUsed = redact.list(f.ToolsUsed)
 		}
 		// Read budget JSON as stored so older, sparse records do not gain zero-valued counters.
-		if safe, ok := redact.structured(detail.PersistedBudget); ok && string(safe) != "{}" {
-			out.Execution.Budget = safe
+		budget := bytes.TrimSpace(detail.PersistedBudget)
+		if len(budget) > 0 && !bytes.Equal(budget, []byte("null")) {
+			safe, ok := redact.structured(budget)
+			if budget[0] != '{' || !ok || len(safe) == 0 {
+				return investigationExport{}, errors.New("invalid persisted investigation budget")
+			}
+			if string(safe) != "{}" {
+				out.Execution.Budget = safe
+			}
 		}
 	}
 	for _, item := range detail.Evidence {
@@ -151,7 +163,7 @@ func makeInvestigationExport(detail investigation.Investigation, redact exportRe
 		}
 		out.OperatorNotes = append(out.OperatorNotes, note)
 	}
-	return out
+	return out, nil
 }
 
 func (r exportRedactor) list(values []string) []string {
