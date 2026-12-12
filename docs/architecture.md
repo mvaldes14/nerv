@@ -147,7 +147,7 @@ The base role is cluster-wide. A production overlay should replace it with names
 
 Native Kubernetes tools remain sufficient for baseline cluster investigation. Future MCP integrations may add optional deeper research, but core answers cannot depend on an MCP server or external observability backend.
 
-NERV does not expose a shell tool or a generic Kubernetes mutation client to the model. Prompt instructions do not change RBAC permissions. GitOps mode retains read-only Kubernetes RBAC; GitHub writes are isolated to an App installation scoped to selected repositories and NERV has no merge operation. Optional Kubernetes-native mode requires a dedicated namespace-scoped identity limited to workload reads, `/scale` updates, and Pod-template updates needed for rolling restart; only approved allowlisted actions can reach it. Operator UI is a bearer-authenticated thin client with separate Ask, Incidents, and Remediation views.
+NERV does not expose a shell tool or a generic Kubernetes mutation client to the model. Prompt instructions do not change RBAC permissions. GitOps mode retains read-only Kubernetes RBAC; GitHub writes are isolated to an App installation scoped to selected repositories and NERV has no merge operation. Optional Kubernetes-native mode requires a dedicated namespace-scoped identity limited to workload reads, `/scale` updates, and Pod-template updates needed for rolling restart; only approved allowlisted actions can reach it. Operator UI is a bearer-authenticated thin client with Dashboard, Investigate, History, Incidents, and Remediation views. Manual and operational investigations share one lifecycle, with console listings separated by source metadata.
 
 ## Failure behavior
 

@@ -72,7 +72,7 @@ task db:up
 task run:serve
 ```
 
-Open `http://127.0.0.1:8080/` and enter `NERV_AUTH_TOKEN`. Operator panels remain hidden until token validation succeeds. Console separates freeform Ask, incident history, and remediation review into tabs. Ask tab loads persisted `http.ask` history from PostgreSQL and exposes a New conversation control for clearing the browser-session thread. UI keeps token in browser `sessionStorage` for at most 30 minutes and calls only NERV HTTP APIs.
+Open `http://127.0.0.1:8080/` and enter `NERV_AUTH_TOKEN`. Operator panels remain hidden until token validation succeeds. The console provides **Dashboard**, **Investigate**, **History**, **Incidents**, and **Remediation**. Enter a question or choose a suggested prompt in Investigate, optionally target a Kubernetes resource, then select **Run Investigation**. Each submission is independent and opens the persisted investigation detail when the synchronous request returns. History contains manual investigations (including CLI), while Incidents contains alerts and detector investigations. If a request times out or loses connectivity, check History before retrying: the durable investigation may still be running. The UI keeps the token in browser `sessionStorage` for at most 30 minutes and calls only NERV HTTP APIs.
 
 Ask about a pod from the CLI:
 

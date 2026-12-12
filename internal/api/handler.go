@@ -195,7 +195,15 @@ func (h *Handler) listInvestigations(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("offset must be between 0 and %d", investigation.MaxIncidentOffset))
 		return
 	}
+	category := investigation.IncidentCategory(r.URL.Query().Get("category"))
+	switch category {
+	case "", investigation.IncidentCategoryManual, investigation.IncidentCategoryOperational:
+	default:
+		writeError(w, http.StatusBadRequest, "category must be manual or operational")
+		return
+	}
 	page, err := h.service.List(r.Context(), investigation.IncidentFilter{
+		Category:  category,
 		Limit:     limit,
 		Offset:    offset,
 		Source:    r.URL.Query().Get("source"),

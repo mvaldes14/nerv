@@ -123,7 +123,7 @@ Example response:
 
 NERV derives the incident ID from the alert fingerprint. Replaying the same fingerprint returns the existing workflow. Alert and autonomous `kubernetes.detector` requests use local `investigate` policy.
 
-## Incident history
+## Investigation listings
 
 ### `GET /investigations/filter-options`
 
@@ -131,7 +131,7 @@ Returns known and persisted values for `sources`, `statuses`, `namespaces`, and 
 
 ### `GET /investigations`
 
-Returns incidents newest first. `limit` defaults to 50 and is capped at 100. `offset` is capped at 10000. Optional exact-match filters are `source`, `status`, `namespace`, and `workload` (target name). Statuses include `running`, `completed`, `inconclusive`, and `failed`; `inconclusive` means bounded execution ended without an accepted grounded finding.
+Returns incidents newest first. `limit` defaults to 50 and is capped at 100. `offset` is capped at 10000. Optional exact-match filters are `source`, `status`, `namespace`, and `workload` (target name). Use `category=manual` for `http.ask` and `cli` sources or `category=operational` for all other sources. Category and exact-match filters combine; omit category to list across all sources. List entries include `confidence` when a stored finding has it. Statuses include `running`, `completed`, `inconclusive`, and `failed`; `inconclusive` means bounded execution ended without an accepted grounded finding.
 
 ```bash
 curl -sS 'http://127.0.0.1:8080/investigations?limit=25&status=completed&namespace=apps' \
@@ -284,7 +284,11 @@ NERV never merges pull requests, pushes to the base branch, or calls Flux mutati
 
 Serves embedded HTML, CSS, and vanilla JavaScript from the same Go binary. The initial screen is an authentication gate; operator panels remain hidden until `GET /auth/check` validates the bearer token. The token is stored only in browser `sessionStorage` with a 30-minute expiry and is never inserted into HTML, JavaScript, URLs, or server logs. Static UI assets are not a security boundary; every data and mutation API remains bearer-protected.
 
-The authenticated console has separate Ask, Incidents, and Remediation tabs. Ask presents a conversational browser-session thread with one freeform question field, a New conversation control once the thread is active, and recent persisted `http.ask` history loaded from PostgreSQL. Each question remains a separate durable investigation; structured targets remain supported by API clients but are not required in operator UI. Incident routes support `#incidents/<incident-id>` deep links used by notifications. Incident filters are dropdowns populated from known source/status values and distinct persisted namespaces/workloads. Remediation queue exposes evidence, deterministic diff, approval/rejection controls, execution and verification status, plus PR lifecycle when using GitOps. Approval and execution require separate explicit browser confirmations. The UI has no direct PostgreSQL, Kubernetes, SigNoz, ClickHouse, Git, or GitHub access.
+The authenticated console provides **Dashboard**, **Investigate**, **History**, **Incidents**, and **Remediation**. Investigate launches a standalone investigation via the synchronous `POST /ask` API. Static suggestions fill the question without submitting it. The optional resource target accepts namespace, kind, name, and container. While waiting for the response, the launcher shows the original question and elapsed time. If waiting times out or the request fails, look in History before retrying; the browser cannot infer whether a durable run has stopped. To cancel a persisted run, open its running detail and use **Cancel investigation**. The API records cancellation as `failed`.
+
+History (`#history`) lists manual UI, HTTP, and CLI investigations. Incidents (`#incidents`) lists alert, detector, and other event-driven investigations. Both support pagination and status, namespace, and workload filters; Incidents also supports source filtering. Open manual details via `#history/<id>`. Existing `#incidents/<id>` links still resolve, including links to records now categorized under History. The launcher shows the five most recent manual investigations, and **New Investigation** in a manual detail returns to a blank launcher.
+
+Remediation exposes evidence, deterministic diff, approval/rejection controls, execution and verification status, plus PR lifecycle when using GitOps. Approval and execution require separate explicit browser confirmations. The UI has no direct PostgreSQL, Kubernetes, SigNoz, ClickHouse, Git, or GitHub access.
 
 ## Errors
 

@@ -117,7 +117,7 @@ func TestAlertRequestKeepsFingerprintWithoutKnownFailureIdentity(t *testing.T) {
 func TestAskSetsExplicitOperatorSource(t *testing.T) {
 	service := &fakeInvestigationService{askFinding: investigation.Finding{ID: "inc-1"}}
 	handler := NewHandler(Dependencies{Service: service})
-	req := httptest.NewRequest(http.MethodPost, "/ask", bytes.NewBufferString(`{"question":"is vault running?","source":"untrusted"}`))
+	req := httptest.NewRequest(http.MethodPost, "/ask", bytes.NewBufferString(`{"question":"is vault running?","source":"untrusted","target":{"namespace":"apps","kind":"Deployment","name":"vault","container":"server"}}`))
 	req.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, req)
@@ -126,6 +126,10 @@ func TestAskSetsExplicitOperatorSource(t *testing.T) {
 	}
 	if service.askRequest.Source != investigation.SourceHTTPAsk {
 		t.Fatalf("source = %q, want %q", service.askRequest.Source, investigation.SourceHTTPAsk)
+	}
+	wantTarget := investigation.Target{Namespace: "apps", Kind: "Deployment", Name: "vault", Container: "server"}
+	if service.askRequest.Target == nil || *service.askRequest.Target != wantTarget {
+		t.Fatalf("target = %+v, want %+v", service.askRequest.Target, wantTarget)
 	}
 }
 
@@ -227,14 +231,14 @@ func TestInvestigationHistoryRequiresBearerAuthentication(t *testing.T) {
 func TestInvestigationHistoryPassesFilters(t *testing.T) {
 	service := &fakeInvestigationService{page: investigation.IncidentPage{Items: []investigation.IncidentSummary{}}}
 	handler := NewHandler(Dependencies{Service: service, AuthToken: "secret"})
-	req := httptest.NewRequest(http.MethodGet, "/investigations?limit=12&offset=4&source=http.alert&status=completed&namespace=apps&workload=checkout", nil)
+	req := httptest.NewRequest(http.MethodGet, "/investigations?limit=12&offset=4&category=operational&source=http.alert&status=completed&namespace=apps&workload=checkout", nil)
 	req.Header.Set("Authorization", "Bearer secret")
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, req)
 	if response.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusOK, response.Body.String())
 	}
-	want := investigation.IncidentFilter{Limit: 12, Offset: 4, Source: "http.alert", Status: "completed", Namespace: "apps", Workload: "checkout"}
+	want := investigation.IncidentFilter{Category: investigation.IncidentCategoryOperational, Limit: 12, Offset: 4, Source: "http.alert", Status: "completed", Namespace: "apps", Workload: "checkout"}
 	if service.listFilter != want {
 		t.Fatalf("filter = %#v, want %#v", service.listFilter, want)
 	}
@@ -244,7 +248,7 @@ func TestInvestigationHistoryPassesFilters(t *testing.T) {
 	}
 }
 
-func TestInvestigationHistoryRejectsInvalidPagination(t *testing.T) {
+func TestInvestigationHistoryRejectsInvalidFilters(t *testing.T) {
 	handler := NewHandler(Dependencies{Service: &fakeInvestigationService{}, AuthToken: "secret"})
 	for _, query := range []string{
 		"limit=many",
@@ -252,6 +256,7 @@ func TestInvestigationHistoryRejectsInvalidPagination(t *testing.T) {
 		"limit=101",
 		"offset=-1",
 		"offset=10001",
+		"category=invalid",
 	} {
 		t.Run(query, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/investigations?"+query, nil)
@@ -286,7 +291,7 @@ func TestOperatorUIStartsBehindAuthenticationGate(t *testing.T) {
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, req)
 	body := response.Body.String()
-	for _, required := range []string{"auth-gate", "operator-shell", "Ask", "Incidents", "Remediation"} {
+	for _, required := range []string{"auth-gate", "operator-shell", "Dashboard", "Investigate", "History", "Incidents", "Remediation"} {
 		if !strings.Contains(body, required) {
 			t.Errorf("index does not contain %q", required)
 		}
@@ -296,20 +301,21 @@ func TestOperatorUIStartsBehindAuthenticationGate(t *testing.T) {
 	}
 }
 
-func TestOperatorUIUsesConversationAndDropdownFilters(t *testing.T) {
+func TestOperatorUIUsesLauncherAndDropdownFilters(t *testing.T) {
 	handler := NewHandler(Dependencies{Service: &fakeInvestigationService{}})
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, req)
 	body := response.Body.String()
-	askStart := strings.Index(body, `id="tab-ask"`)
-	incidentStart := strings.Index(body, `id="tab-incidents"`)
-	if askStart < 0 || incidentStart <= askStart {
-		t.Fatal("tab sections missing")
+	for _, required := range []string{`href="#investigate"`, `href="#history"`, `href="#incidents"`, `id="investigation-form"`, `id="target-options"`, `id="recent-list"`, "Run Investigation"} {
+		if !strings.Contains(body, required) {
+			t.Errorf("index does not contain %q", required)
+		}
 	}
-	ask := body[askStart:incidentStart]
-	if strings.Contains(ask, "target-grid") || !strings.Contains(ask, `id="conversation"`) || !strings.Contains(ask, `id="ask-history-list"`) {
-		t.Fatalf("unexpected Ask panel: %s", ask)
+	for _, removed := range []string{`id="tab-ask"`, `id="conversation"`, `id="new-conversation"`} {
+		if strings.Contains(body, removed) {
+			t.Errorf("index still contains %q", removed)
+		}
 	}
 	for _, name := range []string{"source", "status", "namespace", "workload"} {
 		if !strings.Contains(body, `<select name="`+name+`"`) {
