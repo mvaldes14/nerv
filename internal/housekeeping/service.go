@@ -30,13 +30,10 @@ type Service struct {
 
 type Report struct {
 	store.RetentionReport
-	Settings               config.RetentionSettings `json:"settings"`
-	DryRun                 bool                     `json:"dry_run"`
-	ConversationsAvailable bool                     `json:"conversations_available"`
-	EligibleConversations  *int64                   `json:"eligible_conversations"`
-	ConversationCutoff     *time.Time               `json:"conversation_cutoff"`
-	DBOSCleanupAvailable   bool                     `json:"dbos_cleanup_available"`
-	DBOSCleanupReason      string                   `json:"dbos_cleanup_reason"`
+	Settings             config.RetentionSettings `json:"settings"`
+	DryRun               bool                     `json:"dry_run"`
+	DBOSCleanupAvailable bool                     `json:"dbos_cleanup_available"`
+	DBOSCleanupReason    string                   `json:"dbos_cleanup_reason"`
 }
 
 func (s Service) report(r store.RetentionReport, dryRun bool) Report {

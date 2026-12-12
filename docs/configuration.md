@@ -90,17 +90,16 @@ retention:
   enabled: false
   interval: 24h
   investigations: 90d
-  conversations: 90d
   batch_size: 100
 ```
 
-Retention is YAML-only and disabled by default, including on upgrades. The interval must be positive; category ages must be nonnegative. Use Go duration syntax (e.g. `24h`, `1h30m`) or a standalone day duration (e.g. `90d` or `1.5d`, where a day is 24 hours). Use `0` to disable a category. Batch size is 1–1000 investigations per transaction. All values are validated even when disabled and appear in effective settings.
+Retention is YAML-only and disabled by default, including on upgrades. The interval must be positive; the investigation age must be nonnegative. Use Go duration syntax (e.g. `24h`, `1h30m`) or a standalone day duration (e.g. `90d` or `1.5d`, where a day is 24 hours). Set `investigations: 0` to disable investigation cleanup. Batch size is 1–1000 investigations per transaction. All values are validated even when disabled and appear in effective settings.
 
 `serve` starts the first pass after one interval and waits a full interval after each pass, including failures. Scheduled and manual runs share a PostgreSQL session advisory lock (use a direct or session-pooled connection). An interrupted run rolls back its uncommitted batch; earlier batches stay committed. The next pass can safely retry. The database records the time of the last fully successful destructive pass.
 
 Age is measured from the incident's last status update, not its creation. Only completed, inconclusive, or failed investigations with a settled DBOS workflow (`SUCCESS` or `ERROR`) can expire. Missing workflow state, resumable workflows (including cancelled or recovery-exhausted workflows), unreleased admission leases, active correlations or cooldowns, pending notification delivery and **all** remediation proposals protect investigations. Current UTC day findings are retained until admission budget accounting no longer needs them. When an investigation expires, its findings, evidence, delivery attempts, expired correlations, and released leases are deleted. Pending batches protect their leader and items. A terminal batch leader stays until all other items have expired and been removed; the leader may become eligible on a later pass. Expired items can be removed without deleting delivery state belonging to retained investigations.
 
-Persistent conversation management is not available on this branch. The conversation age is accepted and validated, but no conversation cutoff or eligibility is applied. Links to deleted investigations will no longer resolve. DBOS v1.8.0 has a supported `DeleteWorkflows` API, but it removes checkpoints and workflow IDs, which would remove existing deduplication guarantees. NERV does not prune DBOS data; DBOS storage and retained remediation audit data can still grow.
+Links to deleted investigations will no longer resolve. DBOS v1.8.0 has a supported `DeleteWorkflows` API, but it removes checkpoints and workflow IDs, which would remove existing deduplication guarantees. NERV does not prune DBOS data; DBOS storage and retained remediation audit data can still grow.
 
 ### Retention CLI
 
@@ -112,7 +111,7 @@ nerv --config /etc/nerv/config.yaml retention run --dry-run
 nerv --config /etc/nerv/config.yaml retention run
 ```
 
-`status` reports the effective policy, cutoff, last successful run and feature availability. `run --dry-run` also counts currently eligible investigations, their associated rows, and aged investigations skipped by their first protection reason. It uses a read-only snapshot and does not migrate the database or launch DBOS. Preview and status work with retention disabled; destructive runs require `retention.enabled: true`. A busy run exits nonzero without waiting. If a batch fails, the CLI prints any earlier committed counts and exits nonzero.
+`status` reports the effective policy, cutoff, last successful run, and DBOS cleanup availability. It does not evaluate eligibility; uncomputed counts are `null`. `run --dry-run` counts currently eligible investigations, their associated rows, and aged investigations skipped by their first protection reason. It uses a read-only snapshot and does not migrate the database or launch DBOS. Preview and status work with retention disabled; destructive runs require `retention.enabled: true`. A busy run exits nonzero without waiting. If a batch fails, the CLI prints any earlier committed counts and exits nonzero.
 
 Each execution logs aggregate results without investigation data. With OTLP configured, `nerv.retention.executions` and `nerv.retention.duration` are labeled by mode and outcome; `nerv.retention.deleted` counts committed records by category, `nerv.retention.protected` counts skips by reason and mode, and `nerv.retention.last_success` reports Unix seconds.
 

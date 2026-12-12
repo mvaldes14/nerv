@@ -47,7 +47,6 @@ func (c Config) OperationalSettings() []OperationalSetting {
 	add("retention", "retention.enabled", retention.Enabled)
 	add("retention", "retention.interval", retention.Interval)
 	add("retention", "retention.investigations", retention.Investigations)
-	add("retention", "retention.conversations", retention.Conversations)
 	add("retention", "retention.batch_size", retention.BatchSize)
 	add("detection", "detection.enabled", c.DetectionEnabled)
 	add("detection", "detection.flux_enabled", c.DetectionFluxEnabled)

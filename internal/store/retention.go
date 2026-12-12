@@ -15,7 +15,7 @@ type RetentionReport struct {
 	AsOf                   time.Time        `json:"as_of"`
 	InvestigationCutoff    *time.Time       `json:"investigation_cutoff"`
 	LastSuccessAt          *time.Time       `json:"last_success_at"`
-	EligibleInvestigations int64            `json:"eligible_investigations"`
+	EligibleInvestigations *int64           `json:"eligible_investigations"`
 	Protected              map[string]int64 `json:"protected_investigations_by_reason"`
 	Associated             map[string]int64 `json:"associated_records"`
 	Deleted                map[string]int64 `json:"deleted_records"`
@@ -28,7 +28,7 @@ func (p *Postgres) RetentionStatus(ctx context.Context, age time.Duration) (Rete
 }
 
 func retentionClock(row pgx.Row, age time.Duration) (RetentionReport, error) {
-	r := RetentionReport{Protected: map[string]int64{}, Associated: map[string]int64{}, Deleted: map[string]int64{}}
+	var r RetentionReport
 	if err := row.Scan(&r.AsOf, &r.LastSuccessAt); err != nil {
 		return r, fmt.Errorf("read retention state: %w", err)
 	}
@@ -135,6 +135,10 @@ func (p *Postgres) RunRetention(ctx context.Context, age time.Duration, batchSiz
 		return r, err
 	}
 
+	r.EligibleInvestigations = new(int64)
+	r.Protected = make(map[string]int64)
+	r.Associated = make(map[string]int64)
+	r.Deleted = make(map[string]int64)
 	var cursor retentionCursor
 	for {
 		var more bool
@@ -185,17 +189,21 @@ FROM nerv.incidents i WHERE i.updated_at <= $1 GROUP BY reason`, r.Investigation
 		return r, fmt.Errorf("preview retention eligibility: %w", err)
 	}
 	var reason string
-	var count int64
+	var count, eligible int64
+	protected := make(map[string]int64)
 	if _, err := pgx.ForEachRow(rows, []any{&reason, &count}, func() error {
 		if reason == "" {
-			r.EligibleInvestigations = count
+			eligible = count
 		} else {
-			r.Protected[reason] = count
+			protected[reason] = count
 		}
 		return nil
 	}); err != nil {
 		return r, fmt.Errorf("read retention eligibility: %w", err)
 	}
+	r.EligibleInvestigations = &eligible
+	r.Protected = protected
+	r.Deleted = make(map[string]int64)
 	r.Associated, err = readRetentionCounts(tx.QueryRow(ctx, `WITH picked AS MATERIALIZED (
 SELECT i.id, i.workflow_id FROM nerv.incidents i WHERE i.updated_at <= $1 AND (`+retentionReasonSQL+`) = ''
 )`+retentionCountsSQL, r.InvestigationCutoff))
@@ -268,7 +276,7 @@ SELECT i.id, i.updated_at, `+retentionReasonSQL+` FROM page i ORDER BY i.updated
 	if err := tx.Commit(ctx); err != nil {
 		return cursor, false, err
 	}
-	r.EligibleInvestigations += picked
+	*r.EligibleInvestigations += picked
 	r.Deleted["investigations"] += picked
 	for category, count := range counts {
 		r.Associated[category] += count

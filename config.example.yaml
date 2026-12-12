@@ -36,7 +36,6 @@ retention:
   enabled: false
   interval: 24h
   investigations: 90d   # 0 disables investigation cleanup
-  conversations: 90d    # reserved until persistent conversations are available
   batch_size: 100
 
 admission:

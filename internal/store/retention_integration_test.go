@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"reflect"
@@ -91,7 +92,7 @@ VALUES ('expired', $1, false, now() - interval '1 day'), ('cooldown', $2, false,
 
 	n := retentionCount(t, p, `SELECT count(*) FROM nerv.incidents`)
 	preview, err := p.RunRetention(ctx, testRetentionAge, 1, true)
-	if err != nil || preview.EligibleInvestigations != 2 || preview.LastSuccessAt != nil || preview.InvestigationCutoff == nil || len(preview.Deleted) != 0 {
+	if err != nil || preview.EligibleInvestigations == nil || *preview.EligibleInvestigations != 2 || preview.LastSuccessAt != nil || preview.InvestigationCutoff == nil || len(preview.Deleted) != 0 {
 		t.Fatalf("preview %+v, err=%v", preview, err)
 	}
 	wantProtected := map[string]int64{"non_terminal": 1, "workflow_not_settled": 5, "remediation_proposal": 1,
@@ -123,7 +124,7 @@ VALUES ('expired', $1, false, now() - interval '1 day'), ('cooldown', $2, false,
 		t.Fatal(err)
 	}
 	run, err := p.RunRetention(ctx, testRetentionAge, 2, false)
-	if err != nil || run.LastSuccessAt == nil || run.EligibleInvestigations != 2 || !reflect.DeepEqual(run.Associated, wantAssociated) {
+	if err != nil || run.LastSuccessAt == nil || run.EligibleInvestigations == nil || *run.EligibleInvestigations != 2 || !reflect.DeepEqual(run.Associated, wantAssociated) {
 		t.Fatalf("run %+v, err=%v", run, err)
 	}
 	for _, query := range []string{
@@ -145,6 +146,27 @@ VALUES ('expired', $1, false, now() - interval '1 day'), ('cooldown', $2, false,
 	status, err := p.RetentionStatus(ctx, testRetentionAge)
 	if err != nil || status.LastSuccessAt == nil || !status.LastSuccessAt.Equal(*run.LastSuccessAt) {
 		t.Fatalf("status %+v, err=%v", status, err)
+	}
+	assertRetentionEligibilityJSON(t, status, "null")
+	preview, err = p.RunRetention(ctx, testRetentionAge, 1, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRetentionEligibilityJSON(t, preview, "0")
+}
+
+func assertRetentionEligibilityJSON(t *testing.T, r RetentionReport, want string) {
+	t.Helper()
+	data, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(fields["eligible_investigations"]); got != want {
+		t.Fatalf("eligible_investigations = %q, want %q", got, want)
 	}
 }
 
