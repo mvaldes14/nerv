@@ -50,14 +50,14 @@ const snapshot = {
     models:[{provider:'agentgateway',model:'sol',findings:5,input_tokens:100,output_tokens:20,total_tokens:120}],
     tools:[{name:'list_workloads',investigations:4,recorded_results:5,estimated_evidence_tokens:100}]
   },
-  settings:[{group:'Admission',key:'NERV_ADMISSION_DAILY_MAX_TOKENS',value:1000},{group:'Routing',key:'NERV_AGENTGATEWAY_URL',value:true}]
+  settings:[{group:'Admission',key:'NERV_ADMISSION_DAILY_MAX_TOKENS',value:1000},{group:'llm',key:'llm.endpoint',value:true},{group:'telemetry',key:'telemetry.otlp_endpoint',value:false}]
 };
 
 test('shows the actual daily accounting, retained history, and safe settings', () => {
   const {renderDashboard,document} = harness();
   renderDashboard(snapshot);
   const output = document.querySelector('#dashboard-content').textContent;
-  for (const value of ['150 remaining','850 used / 1,000','Questions asked','100','Incident investigations completed','not confirmed resolved','list_workloads','sol','NERV_ADMISSION_DAILY_MAX_TOKENS','Configured','in-flight tokens','Individual tool durations are not recorded']) {
+  for (const value of ['150 remaining','850 used / 1,000','Questions asked','100','Incident investigations completed','not confirmed resolved','list_workloads','sol','NERV_ADMISSION_DAILY_MAX_TOKENS','llm.endpoint','Configured','Not configured','in-flight tokens','Individual tool durations are not recorded']) {
     assert.ok(output.includes(value), value);
   }
 });

@@ -1,6 +1,6 @@
 # Configuration
 
-NERV reads configuration from YAML plus environment variables. Set `NERV_CONFIG_FILE` to load a version-1 YAML file. Precedence is built-in defaults < YAML < environment variables. Environment variables remain supported as compatibility overrides; secret values stay in the environment and YAML refers to them with `token_env`.
+NERV loads non-secret settings from a typed, versioned YAML file. Pass `--config /etc/nerv/config.yaml` before the command, or set `NERV_CONFIG_FILE` as a compatibility fallback. Precedence is built-in defaults < YAML < non-empty legacy environment overrides. Legacy non-secret variables remain supported during migration and are deprecated; secrets stay in environment variables and YAML references them by variable name.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -64,35 +64,20 @@ NERV reads configuration from YAML plus environment variables. Set `NERV_CONFIG_
 
 ### YAML example
 
-```yaml
-version: 1
-llm:
-  endpoint: http://agentgateway-proxy.agentgateway.svc.cluster.local
-  model: openai/gpt-5-mini
-  auth:
-    token_env: NERV_AGENTGATEWAY_TOKEN
-agent:
-  max_rounds: 4
-  max_tool_calls: 6
-  max_tokens: 12000
-  final_answer_reserve_tokens: 2048
-  timeout: 75s
-notification:
-  debounce: 2m
-mcp:
-  servers:
-    observability:
-      transport: streamable_http
-      url: https://mcp.example.com/mcp
-      auth:
-        token_env: OBSERVABILITY_MCP_TOKEN
-      tools:
-        allow: [query_metrics, search_logs]
-      timeout: 15s
-      max_output_bytes: 32768
+[`config.example.yaml`](../config.example.yaml) contains complete version-1 schema with defaults for server, database, LLM, agent, admission, detection, notifications, remediation, telemetry, and MCP settings.
+
+```sh
+nerv --config /etc/nerv/config.yaml serve
+nerv --config /etc/nerv/config.yaml ask "why is deployment unhealthy?"
 ```
 
-`token_env` resolves only from process environment. Inline secret values are not part of YAML schema. MCP server entries are parsed and validated here; MCP execution is separate configuration work.
+`NERV_CONFIG_FILE` remains supported when `--config` is omitted. Command-line path takes precedence. Unknown keys, duplicate keys, multiple YAML documents, unsupported versions, invalid values, and unresolved secret references fail startup. Explicit `0`, `false`, and empty lists are retained as supplied, then validated against the same runtime constraints as legacy values.
+
+Secret values are never accepted inline. `database.url_env`, `llm.auth.token_env`, `notifications.gotify_token_env`, and each MCP server's `auth.token_env` name environment variables holding secret values. The GitHub App private key, API auth token, and other secret credentials remain environment-supplied. Non-secret GitHub App ID and installation ID can be configured under `remediation.github_app` or kept in legacy environment variables. Loading YAML does not set, unset, or rewrite process environment variables.
+
+For compatibility with the initial YAML loader, `notification.debounce` and `http.timeout` remain accepted aliases. New files should use `notifications.debounce` and `server.http_timeout`.
+
+MCP configuration remains declarative; this change does not add or alter MCP tool execution.
 
 `get_resource_utilization` uses the optional `metrics.k8s.io/v1beta1` Pod Metrics API. Base manifests grant read-only `get`/`list` access. When Metrics API is absent, only utilization and right-sizing questions report a capability gap; native status, events, logs, and health tools continue working.
 
@@ -210,8 +195,18 @@ NERV pins emitted telemetry to OpenTelemetry semantic conventions `1.37.0`. It e
 
 NERV emits GenAI operation metadata such as model names, token counts, finish reasons, and errors. Content capture is disabled in code: it does not export prompts, Kubernetes evidence, model responses, system instructions, or tool arguments/results. Any future content capture requires an explicit security review, opt-in configuration, redaction, and size limits before export.
 
+## Configuration migration
+
+1. Copy [`config.example.yaml`](../config.example.yaml) and set environment references for secrets (`DATABASE_URL`, `NERV_AUTH_TOKEN`, provider/notification tokens, and GitHub App private key where used).
+2. Move non-secret values from legacy variables into their YAML sections. Keep secret values outside YAML; set referenced environment variables or mount them as environment variables from Kubernetes Secrets.
+3. Start NERV with `--config /etc/nerv/config.yaml`. For deployments that cannot change arguments yet, set `NERV_CONFIG_FILE`.
+4. Compare effective settings in the read-only dashboard. Keys now use YAML paths such as `agent.max_rounds` and `detection.enabled`; configured credentials and secret-bearing URLs are shown only as configured/not configured.
+5. Remove migrated non-secret variables from deployment manifests after rollout. During the compatibility period, any non-empty legacy variable overrides the corresponding YAML property. YAML defaults apply when legacy variable is unset or empty. Secret environment variables are not deprecated. Legacy non-secret variables remain available until a breaking removal is announced in upgrade notes; this release does not remove them.
+
+There is no automatic conversion tool and no live reload. Restart NERV after replacing the file. Roll back by restoring the prior versioned deployment configuration; no database migration is involved.
+
 ## Upgrade notes
 
 Decision Gateway and quality-review integration are removed. Delete these obsolete environment variables from manifests, Secret/ConfigMap resources, Helm values, and external secret definitions: `NERV_DECISION_GATEWAY_URL`, `NERV_DECISION_GATEWAY_TOKEN`, `NERV_DECISION_NAME`, `NERV_DECISION_VERSION`, `NERV_QUALITY_DECISION_NAME`, and `NERV_QUALITY_DECISION_VERSION`. NERV ignores these variables if they remain set, but they have no effect and should be removed. All accepted requests now use local `investigate` policy; remove Decision Gateway service addresses and contracts from deployment automation. Agent Gateway remains the LLM provider interface.
 
-No database schema or configuration-file migration is required. Existing investigation findings, including historical decision and quality-review metadata, remain readable. DBOS continues to use the existing `decision-gateway` checkpoint name, so recovered workflows reuse recorded decision outputs rather than calling a removed service. Drain in-flight workflows before upgrading when outstanding quality-review steps may still be running; those optional external reviews are no longer performed.
+No database schema migration is required. Existing investigation findings, including historical decision and quality-review metadata, remain readable. DBOS continues to use the existing `decision-gateway` checkpoint name, so recovered workflows reuse recorded decision outputs rather than calling a removed service. Drain in-flight workflows before upgrading when outstanding quality-review steps may still be running; those optional external reviews are no longer performed.

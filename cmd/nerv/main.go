@@ -40,6 +40,15 @@ func run(args []string) error {
 		usage()
 		return errors.New("missing command")
 	}
+	configPath, commandArgs, err := extractConfigFlag(args[1:])
+	if err != nil {
+		return err
+	}
+	args = append(args[:1], commandArgs...)
+	if len(args) < 2 {
+		usage()
+		return errors.New("missing command")
+	}
 	if args[1] == "version" {
 		fmt.Println("nerv dev")
 		return nil
@@ -49,7 +58,7 @@ func run(args []string) error {
 		return nil
 	}
 
-	cfg, err := config.Load()
+	cfg, err := config.LoadFile(configPath)
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
@@ -78,6 +87,43 @@ func run(args []string) error {
 		usage()
 		return fmt.Errorf("unknown command %q", args[1])
 	}
+}
+
+func extractConfigFlag(args []string) (string, []string, error) {
+	var path string
+	seen := false
+	remaining := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			remaining = append(remaining, args[i:]...)
+			break
+		}
+		switch {
+		case arg == "--config":
+			if seen {
+				return "", nil, errors.New("--config may only be specified once")
+			}
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				return "", nil, errors.New("--config requires a file path")
+			}
+			i++
+			path = args[i]
+			seen = true
+		case strings.HasPrefix(arg, "--config="):
+			if seen {
+				return "", nil, errors.New("--config may only be specified once")
+			}
+			path = strings.TrimPrefix(arg, "--config=")
+			seen = true
+			if path == "" {
+				return "", nil, errors.New("--config requires a file path")
+			}
+		default:
+			remaining = append(remaining, arg)
+		}
+	}
+	return path, remaining, nil
 }
 
 func buildService(ctx context.Context, cfg config.Config, logger *slog.Logger) (*investigation.Service, *remediation.Service, *k8stools.Client, func(), error) {
@@ -299,8 +345,8 @@ func runServe(ctx context.Context, args []string, cfg config.Config, svc *invest
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `Usage:
-  nerv ask [--timeout 90s] [--namespace ns --kind pod --name pod] <question>
-  nerv serve [--addr 127.0.0.1:8080]
-  nerv version
+  nerv [--config /etc/nerv/config.yaml] ask [--timeout 90s] [--namespace ns --kind pod --name pod] <question>
+  nerv [--config /etc/nerv/config.yaml] serve [--addr 127.0.0.1:8080]
+  nerv [--config /etc/nerv/config.yaml] version
 `)
 }

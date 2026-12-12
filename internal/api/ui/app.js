@@ -378,12 +378,15 @@
     }
     const coverage = text('p', 'Activity covers all retained incident history. Model and tool rankings cover findings since ' + formatTime(usage.window_start) + ' (seven UTC calendar days including today).', 'dashboard-note');
     const config = section('Effective configuration');
-    config.append(text('p', 'Read-only startup configuration. Change deployment YAML or environment variables and roll out NERV to update these values. Endpoint URLs and credentials are not exposed.', 'dashboard-note'));
+    config.append(text('p', 'Read-only startup configuration. Change the versioned config file or legacy environment overrides, then restart NERV. Endpoint URLs and credentials are not exposed.', 'dashboard-note'));
     const groups = new Map();
+    const configStatusKeys = new Set(['database.url_env', 'database.kubeconfig', 'llm.endpoint', 'llm.auth.token_env', 'notifications.gotify_url', 'notifications.gotify_token_env', 'notifications.ui_url', 'remediation.repository', 'remediation.github_api_url', 'remediation.github_app.app_id', 'remediation.github_app.installation_id', 'remediation.github_app.private_key_env', 'telemetry.otlp_endpoint']);
     for (const setting of snapshot.settings || []) {
       if (!groups.has(setting.group)) groups.set(setting.group, []);
       const value = setting.value;
-      const display = setting.key.endsWith('_URL') || setting.key === 'OTEL_EXPORTER_OTLP_ENDPOINT'
+      const key = setting.key;
+      const isConfiguredStatus = configStatusKeys.has(key) || (key.startsWith('mcp.servers.') && (key.endsWith('.url') || key.endsWith('.auth.token_env')));
+      const display = isConfiguredStatus
         ? (value ? 'Configured' : 'Not configured')
         : Array.isArray(value) ? (value.join(', ') || 'None specified')
         : value === null || value === '' ? 'Not configured' : String(value);

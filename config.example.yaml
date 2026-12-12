@@ -1,0 +1,80 @@
+# NERV version-1 configuration. Supply credentials via referenced environment
+# variables or Kubernetes Secret mounts; never put secret values in this file.
+version: 1
+
+server:
+  addr: ":8080"
+  http_timeout: 30s
+
+database:
+  url_env: DATABASE_URL
+  kubeconfig: ""
+
+llm:
+  provider: agentgateway
+  endpoint: http://agentgateway-proxy.agentgateway.svc.cluster.local
+  model: openai/gpt-5-mini
+  fallback_model: ""
+  auth:
+    token_env: NERV_AGENTGATEWAY_TOKEN
+
+agent:
+  max_rounds: 4
+  max_tool_calls: 6
+  max_tokens: 12000
+  final_answer_reserve_tokens: 2048
+  timeout: 75s
+  tool_concurrency: 2
+  model_timeout: 30s
+  tool_timeout: 30s
+  max_evidence_bytes: 32768
+  max_tool_output_bytes: 32768
+  max_cost_usd: 0
+  input_price_per_million_tokens_usd: 0
+  output_price_per_million_tokens_usd: 0
+
+admission:
+  max_concurrent: 2
+  lease_ttl: 10m
+  ask_per_minute: 6
+  alert_per_minute: 30
+  detector_per_minute: 30
+  daily_max_tokens: 240000
+  daily_max_cost_usd: 0
+
+detection:
+  enabled: false
+  flux_enabled: false
+  persistence: 2m
+  cooldown: 30m
+  resync: 30s
+  workers: 2
+  queue_capacity: 512
+  restart_threshold: 3
+  restart_window: 10m
+  namespaces: []
+  maintenance_annotation: nerv.io/maintenance
+
+notifications:
+  gotify_url: ""
+  gotify_token_env: NERV_GOTIFY_TOKEN
+  ui_url: ""
+  debounce: 2m
+
+remediation:
+  # Empty targets disable proposals. Add trusted target identities explicitly.
+  executor: ""
+  repository: ""
+  targets: []
+  github_base_branch: main
+  github_api_url: https://api.github.com
+  github_app:
+    app_id: ""
+    installation_id: ""
+
+telemetry:
+  otlp_endpoint: ""
+  otlp_insecure: true
+
+mcp:
+  servers: {}
