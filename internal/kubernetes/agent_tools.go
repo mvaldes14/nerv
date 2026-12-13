@@ -74,10 +74,13 @@ func (c *Client) Definitions() []investigation.ToolDefinition {
 			"name": stringField(253, "Exact Node name, or empty for all names."), "label_selector": stringField(1024, "Kubernetes node label selector, or empty for no label filter."),
 			"limit": map[string]any{"description": "Maximum node detail rows to return, not the count scan limit.", "type": "integer", "minimum": 1, "maximum": maxDiscoveryItems},
 		}, "name", "label_selector", "limit")}},
-		{Type: "function", Function: investigation.ToolFunction{Name: "get_node_metrics", Description: "Use for recent node CPU and memory working-set samples from the optional Kubernetes Metrics API, not summed Pod usage. Compare fresh rows only; check coverage and truncation before claiming a cluster-wide extreme. Percentages use explicit capacity or allocatable denominators. Capacity minus working set is not OS available memory or scheduling headroom. No historical trends, filesystem, disk I/O or network measurements.", Strict: true, Parameters: objectSchema(map[string]any{
-			"name":  stringField(253, "Exact Node name, or empty for all nodes."),
-			"limit": map[string]any{"description": "Maximum node detail rows to return, not the count scan limit.", "type": "integer", "minimum": 1, "maximum": maxDiscoveryItems},
-		}, "name", "limit")}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "get_node_metrics", Description: "Use for an exact named Node's recent CPU and memory working set from the optional Kubernetes Metrics API. Includes raw capacity and allocatable denominators and utilization percentages. Capacity minus working set is not OS available memory or scheduling headroom. Not Pod usage, historical trends, filesystem, disk I/O or network measurements.", Strict: true, Parameters: objectSchema(map[string]any{
+			"name": map[string]any{"type": "string", "minLength": 1, "maxLength": 253, "description": "Exact, non-empty Node name."},
+		}, "name")}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "list_node_metrics", Description: "Use for bounded cluster-wide comparisons of current node CPU or memory working set from the optional Kubernetes Metrics API. Choose absolute usage or percent of configured capacity. Fresh, rankable samples are sorted highest first before limiting detail; unrankable rows follow. ranking_complete means every eligible node was rankable and scans were complete, even if the returned ranking is only a prefix. Otherwise qualify top-N as observed among ranked nodes. Not Pod usage, OS available memory or historical trends.", Strict: true, Parameters: objectSchema(map[string]any{
+			"sort_by": map[string]any{"type": "string", "enum": nodeMetricSorts[:], "description": "Descending absolute CPU millicores or memory working-set bytes, or descending CPU or memory percent of configured capacity."},
+			"limit":   map[string]any{"description": "Maximum detail rows to return after sorting. Use the requested N for top-N comparisons.", "type": "integer", "minimum": 1, "maximum": maxDiscoveryItems},
+		}, "sort_by", "limit")}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "list_flux_resources", Description: "Use to list Flux reconciliation status across a namespace or cluster. Set status=not_ready for non-ready objects. matched_count is exact if count_complete=true, even when details are truncated. A complete zero match answers whether any are not ready; do not re-list all objects or check cluster health just to confirm. For a specific object or reconciliation cause use describe_flux_resource.", Strict: true, Parameters: objectSchema(map[string]any{
 			"kind": map[string]any{"description": "Flux resource kind to list.", "type": "string", "enum": []string{"kustomization", "helmrelease", "gitrepository", "helmrepository"}}, "namespace": stringField(253, "Exact namespace, or empty for all namespaces."), "status": map[string]any{"description": "not_ready filters non-ready objects; all lists all statuses.", "type": "string", "enum": []string{"all", "not_ready"}}, "limit": map[string]any{"description": "Maximum returned detail rows, not the total match count.", "type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": maxBytesField,
 		}, "kind", "namespace", "status", "limit", "max_bytes")}},
@@ -416,7 +419,7 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 			return "", err
 		}
 		return encodeToolOutput(value, args.MaxBytes)
-	case "list_nodes", "get_node_metrics":
+	case "list_nodes", "get_node_metrics", "list_node_metrics":
 		return c.executeNodeQuery(ctx, name, raw)
 	case "get_node":
 		args := nodeArgs{MaxBytes: c.defaultToolBytes()}

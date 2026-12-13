@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -27,18 +28,7 @@ type nodeInventoryArgs struct {
 	MaxBytes      int    `json:"max_bytes"`
 }
 
-type nodeMetricsArgs struct {
-	Name     string `json:"name"`
-	Limit    int    `json:"limit"`
-	MaxBytes int    `json:"max_bytes"`
-}
-
-func (c *Client) validateNodeQuery(name string, limit, maxBytes int) error {
-	if name != "" {
-		if err := validateName("node", name); err != nil {
-			return err
-		}
-	}
+func (c *Client) validateNodeList(limit, maxBytes int) error {
 	if limit < 1 || limit > maxDiscoveryItems {
 		return fmt.Errorf("limit must be between 1 and %d", maxDiscoveryItems)
 	}
@@ -51,7 +41,12 @@ func (c *Client) executeNodeQuery(ctx context.Context, tool, raw string) (string
 		if err := decodeStrict(raw, &args); err != nil {
 			return "", err
 		}
-		if err := c.validateNodeQuery(args.Name, args.Limit, args.MaxBytes); err != nil {
+		if args.Name != "" {
+			if err := validateName("node", args.Name); err != nil {
+				return "", err
+			}
+		}
+		if err := c.validateNodeList(args.Limit, args.MaxBytes); err != nil {
 			return "", err
 		}
 		if len(args.LabelSelector) > 1024 {
@@ -63,14 +58,30 @@ func (c *Client) executeNodeQuery(ctx context.Context, tool, raw string) (string
 		}
 		return c.listNodes(ctx, args, selector)
 	}
-	args := nodeMetricsArgs{Limit: 50, MaxBytes: c.defaultToolBytes()}
+	if tool == "get_node_metrics" {
+		args := nodeArgs{MaxBytes: c.defaultToolBytes()}
+		if err := decodeStrict(raw, &args); err != nil {
+			return "", err
+		}
+		if err := validateName("node", args.Name); err != nil {
+			return "", err
+		}
+		if err := c.validateMaxBytes(args.MaxBytes); err != nil {
+			return "", err
+		}
+		return c.getNodeMetrics(ctx, args)
+	}
+	args := nodeMetricsListArgs{Limit: 50, MaxBytes: c.defaultToolBytes()}
 	if err := decodeStrict(raw, &args); err != nil {
 		return "", err
 	}
-	if err := c.validateNodeQuery(args.Name, args.Limit, args.MaxBytes); err != nil {
+	if !slices.Contains(nodeMetricSorts[:], args.SortBy) {
+		return "", fmt.Errorf("invalid sort_by: choose cpu_usage, memory_usage, cpu_percent_of_capacity or memory_percent_of_capacity")
+	}
+	if err := c.validateNodeList(args.Limit, args.MaxBytes); err != nil {
 		return "", err
 	}
-	return c.getNodeMetrics(ctx, args)
+	return c.listNodeMetrics(ctx, args)
 }
 
 type nodeObservation struct {

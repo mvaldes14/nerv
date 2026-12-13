@@ -33,66 +33,176 @@ type nodeMetricResource struct {
 	PercentOfAllocatable *float64 `json:"percent_of_allocatable"`
 }
 
+type nodeMetricSample struct {
+	Name         string     `json:"name"`
+	SampleStatus string     `json:"sample_status"`
+	Timestamp    *time.Time `json:"timestamp,omitempty"`
+	Window       string     `json:"window,omitempty"`
+}
+
 type nodeMetricItem struct {
-	Name                  string             `json:"name"`
-	SampleStatus          string             `json:"sample_status"`
-	Timestamp             *time.Time         `json:"timestamp,omitempty"`
-	Window                string             `json:"window,omitempty"`
+	nodeMetricSample
 	CPUMillicores         nodeMetricResource `json:"cpu_millicores"`
 	MemoryWorkingSetBytes nodeMetricResource `json:"memory_working_set_bytes"`
 }
 
-type nodeMetricsResult struct {
+type nodeMetricsCoverage struct {
 	nodeObservation
-	EligibleNodeCount   int              `json:"eligible_node_count"`
-	MeasuredNodeCount   int              `json:"measured_node_count"`
-	FreshNodeCount      int              `json:"fresh_node_count"`
-	StaleNodeCount      int              `json:"stale_node_count"`
-	MissingNodeCount    int              `json:"missing_node_count"`
-	InvalidNodeCount    int              `json:"invalid_node_count"`
-	UnobservedNodeCount int              `json:"unobserved_node_count"`
-	MaxSampleAgeSeconds int              `json:"max_sample_age_seconds"`
-	Items               []nodeMetricItem `json:"items"`
+	EligibleNodeCount   int `json:"eligible_node_count"`
+	MeasuredNodeCount   int `json:"measured_node_count"`
+	FreshNodeCount      int `json:"fresh_node_count"`
+	StaleNodeCount      int `json:"stale_node_count"`
+	MissingNodeCount    int `json:"missing_node_count"`
+	InvalidNodeCount    int `json:"invalid_node_count"`
+	UnobservedNodeCount int `json:"unobserved_node_count"`
+	MaxSampleAgeSeconds int `json:"max_sample_age_seconds"`
 }
 
-func (c *Client) getNodeMetrics(ctx context.Context, args nodeMetricsArgs) (string, error) {
+type nodeMetricsResult struct {
+	nodeMetricsCoverage
+	Items []nodeMetricItem `json:"items"`
+}
+
+type nodeMetricsListArgs struct {
+	SortBy   string `json:"sort_by"`
+	Limit    int    `json:"limit"`
+	MaxBytes int    `json:"max_bytes"`
+}
+
+var nodeMetricSorts = [...]string{"cpu_usage", "memory_usage", "cpu_percent_of_capacity", "memory_percent_of_capacity"}
+
+type nodeMetricListItem struct {
+	nodeMetricSample
+	CPUMillicores           *int64   `json:"cpu_millicores"`
+	MemoryWorkingSetBytes   *int64   `json:"memory_working_set_bytes"`
+	CPUPercentOfCapacity    *float64 `json:"cpu_percent_of_capacity"`
+	MemoryPercentOfCapacity *float64 `json:"memory_percent_of_capacity"`
+	Rank                    int      `json:"rank,omitempty"`
+}
+
+type nodeMetricsListResult struct {
+	nodeMetricsCoverage
+	SortBy            string               `json:"sort_by"`
+	RankableNodeCount int                  `json:"rankable_node_count"`
+	RankingComplete   bool                 `json:"ranking_complete"`
+	Items             []nodeMetricListItem `json:"items"`
+}
+
+func (c *Client) getNodeMetrics(ctx context.Context, args nodeArgs) (string, error) {
+	result, err := c.collectNodeMetrics(ctx, args.Name)
+	if err != nil {
+		return "", err
+	}
+	return encodeNodeRows(result.Items, 1, args.MaxBytes, func(items []nodeMetricItem) any {
+		out := result
+		out.Items = items
+		out.setCoverage(len(items), len(result.Items), result.FreshNodeCount == len(result.Items))
+		return out
+	})
+}
+
+func (c *Client) listNodeMetrics(ctx context.Context, args nodeMetricsListArgs) (string, error) {
+	report, err := c.collectNodeMetrics(ctx, "")
+	if err != nil {
+		return "", err
+	}
+	rows, rankable := rankNodeMetrics(report.Items, args.SortBy)
+	result := nodeMetricsListResult{
+		nodeMetricsCoverage: report.nodeMetricsCoverage, SortBy: args.SortBy, RankableNodeCount: rankable,
+		RankingComplete: report.CountComplete && rankable == report.EligibleNodeCount,
+	}
+	return encodeNodeRows(rows, args.Limit, args.MaxBytes, func(items []nodeMetricListItem) any {
+		out := result
+		out.Items = items
+		out.setCoverage(len(items), len(rows), report.FreshNodeCount == len(rows))
+		return out
+	})
+}
+
+// Rank the full observed population before applying any detail or byte limit.
+func rankNodeMetrics(items []nodeMetricItem, sortBy string) ([]nodeMetricListItem, int) {
+	byPercent := sortBy == "cpu_percent_of_capacity" || sortBy == "memory_percent_of_capacity"
+	rankValue := func(row nodeMetricItem) (nodeMetricResource, bool) {
+		value := row.CPUMillicores
+		if sortBy == "memory_usage" || sortBy == "memory_percent_of_capacity" {
+			value = row.MemoryWorkingSetBytes
+		}
+		return value, row.SampleStatus == "fresh" && value.Usage != nil && (!byPercent || value.PercentOfCapacity != nil)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		a, aOK := rankValue(items[i])
+		b, bOK := rankValue(items[j])
+		if aOK != bOK {
+			return aOK
+		}
+		if aOK {
+			if byPercent {
+				if *a.PercentOfCapacity != *b.PercentOfCapacity {
+					return *a.PercentOfCapacity > *b.PercentOfCapacity
+				}
+			} else if *a.Usage != *b.Usage {
+				return *a.Usage > *b.Usage
+			}
+		}
+		return items[i].Name < items[j].Name
+	})
+	rows := make([]nodeMetricListItem, 0, len(items))
+	rankable := 0
+	for _, item := range items {
+		row := nodeMetricListItem{
+			nodeMetricSample: item.nodeMetricSample,
+			CPUMillicores:    item.CPUMillicores.Usage, MemoryWorkingSetBytes: item.MemoryWorkingSetBytes.Usage,
+			CPUPercentOfCapacity: item.CPUMillicores.PercentOfCapacity, MemoryPercentOfCapacity: item.MemoryWorkingSetBytes.PercentOfCapacity,
+		}
+		if _, ok := rankValue(item); ok {
+			rankable++
+			row.Rank = rankable
+		}
+		rows = append(rows, row)
+	}
+	return rows, rankable
+}
+
+func (c *Client) collectNodeMetrics(ctx context.Context, name string) (nodeMetricsResult, error) {
 	if c.dynamic == nil {
-		return "", fmt.Errorf("Kubernetes Node Metrics API is unavailable: dynamic Kubernetes client is not configured")
+		return nodeMetricsResult{}, fmt.Errorf("Kubernetes Node Metrics API is unavailable: dynamic Kubernetes client is not configured")
 	}
 	var nodes []corev1.Node
 	var samples []unstructured.Unstructured
 	nodeScanComplete, metricScanComplete := true, true
 	metrics := c.dynamic.Resource(nodeMetricsGVR)
-	if args.Name != "" {
-		node, err := c.GetNode(ctx, args.Name)
+	if name != "" {
+		node, err := c.GetNode(ctx, name)
 		if err != nil {
-			return "", fmt.Errorf("read Node for metrics: %w", err)
+			return nodeMetricsResult{}, fmt.Errorf("read Node for metrics: %w", err)
 		}
 		nodes = []corev1.Node{*node}
-		sample, err := metrics.Get(ctx, args.Name, metav1.GetOptions{})
+		sample, err := metrics.Get(ctx, name, metav1.GetOptions{})
 		if err == nil {
 			samples = []unstructured.Unstructured{*sample}
-		} else if !missingNamedNodeMetric(err, args.Name) {
-			return "", fmt.Errorf("read optional Kubernetes Node Metrics API: %w", err)
+		} else if !missingNamedNodeMetric(err, name) {
+			return nodeMetricsResult{}, fmt.Errorf("read optional Kubernetes Node Metrics API: %w", err)
 		}
 	} else {
 		opts := metav1.ListOptions{Limit: nodeScanLimit}
 		nodeList, err := c.client.CoreV1().Nodes().List(ctx, opts)
 		if err != nil {
-			return "", fmt.Errorf("list Nodes for metrics: %w", err)
+			return nodeMetricsResult{}, fmt.Errorf("list Nodes for metrics: %w", err)
 		}
 		nodes, nodeScanComplete = nodeList.Items, nodeList.Continue == ""
 		sampleList, err := metrics.List(ctx, opts)
 		if err != nil {
-			return "", fmt.Errorf("list optional Kubernetes Node Metrics API: %w", err)
+			return nodeMetricsResult{}, fmt.Errorf("list optional Kubernetes Node Metrics API: %w", err)
 		}
 		samples, metricScanComplete = sampleList.Items, sampleList.GetContinue() == ""
 	}
 
 	observedAt := time.Now().UTC()
 	result := nodeMetricsResult{
-		nodeObservation:   nodeObservation{Source: nodeMetricsSource, ObservedAt: observedAt, CountComplete: nodeScanComplete && metricScanComplete},
-		EligibleNodeCount: len(nodes), MaxSampleAgeSeconds: int(nodeMetricsMaxAge / time.Second),
+		nodeMetricsCoverage: nodeMetricsCoverage{
+			nodeObservation:   nodeObservation{Source: nodeMetricsSource, ObservedAt: observedAt, CountComplete: nodeScanComplete && metricScanComplete},
+			EligibleNodeCount: len(nodes), MaxSampleAgeSeconds: int(nodeMetricsMaxAge / time.Second),
+		},
 	}
 	byName := make(map[string]*unstructured.Unstructured, len(samples))
 	for i := range samples {
@@ -106,7 +216,7 @@ func (c *Client) getNodeMetrics(ctx context.Context, args nodeMetricsArgs) (stri
 	rows := make([]nodeMetricItem, 0, len(nodes))
 	for _, node := range nodes {
 		row := nodeMetricItem{
-			Name:                  node.Name,
+			nodeMetricSample:      nodeMetricSample{Name: node.Name},
 			CPUMillicores:         nodeMetricCapacity(node, corev1.ResourceCPU),
 			MemoryWorkingSetBytes: nodeMetricCapacity(node, corev1.ResourceMemory),
 		}
@@ -132,12 +242,8 @@ func (c *Client) getNodeMetrics(ctx context.Context, args nodeMetricsArgs) (stri
 		rows = append(rows, row)
 	}
 	result.MeasuredNodeCount = result.FreshNodeCount + result.StaleNodeCount
-	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
-	return encodeNodeRows(rows, args.Limit, args.MaxBytes, func(items []nodeMetricItem) any {
-		result.Items = items
-		result.setCoverage(len(items), len(rows), result.FreshNodeCount == len(rows))
-		return result
-	})
+	result.Items = rows
+	return result, nil
 }
 
 // A 404 for a named sample is different from a 404 for the API/route itself.

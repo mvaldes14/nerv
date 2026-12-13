@@ -663,9 +663,9 @@
     {
       "id": "node-cpu-leader",
       "question": "Which Kubernetes node is currently using the most CPU, and how many millicores is it using?",
-      "tool": "get_node_metrics",
-      "arguments": {"name": "", "limit": 20},
-      "assert": {"count_complete": true, "exact_numbers": [1250], "contains": ["\"fresh_node_count\":2", "\"cpu_millicores\":{\"usage\":1250"]}
+      "tool": "list_node_metrics",
+      "arguments": {"sort_by": "cpu_usage", "limit": 1},
+      "assert": {"count_complete": true, "exact_numbers": [1250], "contains": ["\"fresh_node_count\":2", "\"ranking_complete\":true", "\"cpu_millicores\":1250", "\"rank\":1"]}
     },
     {
       "id": "node-workload-discovery",

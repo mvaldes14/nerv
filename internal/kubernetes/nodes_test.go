@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/mvaldes14/nerv/internal/investigation"
 )
@@ -126,11 +127,19 @@ func TestNodeMetricsCoverageAndUtilization(t *testing.T) {
 		}
 	}
 	c := NewWithClients(core, metrics)
-	all := decodeNodeResult[nodeMetricsResult](t, runNodeTool(c, "get_node_metrics", `{}`))
+	all := decodeNodeResult[nodeMetricsListResult](t, runNodeTool(c, "list_node_metrics", `{"sort_by":"cpu_usage"}`))
 	if all.EligibleNodeCount != 4 || all.MeasuredNodeCount != 2 || all.FreshNodeCount != 1 || all.StaleNodeCount != 1 || all.MissingNodeCount != 1 || all.InvalidNodeCount != 1 || !all.CountComplete || all.Truncated || all.Complete {
 		t.Fatalf("unexpected coverage: %+v", all)
 	}
-	a := all.Items[0]
+	core.ClearActions()
+	metrics.ClearActions()
+	one := decodeNodeResult[nodeMetricsResult](t, runNodeTool(c, "get_node_metrics", `{"name":"a-fresh"}`))
+	for _, actions := range [][]k8stesting.Action{core.Actions(), metrics.Actions()} {
+		if len(actions) != 1 || !actions[0].Matches("get", "nodes") || actions[0].(k8stesting.GetAction).GetName() != fresh.Name {
+			t.Fatalf("expected only an exact node GET, got %v", actions)
+		}
+	}
+	a := one.Items[0]
 	if a.Timestamp == nil || !a.Timestamp.Equal(now) || a.Window != "30s" || a.SampleStatus != "fresh" {
 		t.Fatalf("unexpected sample metadata: %+v", a)
 	}
@@ -142,7 +151,7 @@ func TestNodeMetricsCoverageAndUtilization(t *testing.T) {
 	}
 	for i, want := range []string{"stale", "missing", "invalid"} {
 		row := all.Items[i+1]
-		if row.SampleStatus != want || (row.CPUMillicores.Usage == nil) != (want != "stale") {
+		if row.SampleStatus != want || (row.CPUMillicores == nil) != (want != "stale") {
 			t.Errorf("unexpected sample: %+v, want %s", row, want)
 		}
 	}
@@ -152,23 +161,72 @@ func TestNodeMetricsCoverageAndUtilization(t *testing.T) {
 			t.Errorf("unexpected scoped metrics: %+v", one)
 		}
 	}
-	bounded := runNodeTool(c, "get_node_metrics", `{"max_bytes":650}`)
-	value := decodeNodeResult[nodeMetricsResult](t, bounded)
+	bounded := runNodeTool(c, "list_node_metrics", `{"sort_by":"cpu_usage","max_bytes":650}`)
+	value := decodeNodeResult[nodeMetricsListResult](t, bounded)
 	if len(bounded.Content) > 650 || !value.Truncated || !value.CountComplete || value.EligibleNodeCount != 4 || value.ReturnedCount != len(value.Items) || value.ReturnedCount >= 4 {
 		t.Fatalf("unexpected byte-limited metrics: %s", bounded.Content)
 	}
-	unavailable := runNodeTool(NewWithClient(core), "get_node_metrics", `{}`)
+	unavailable := runNodeTool(NewWithClient(core), "get_node_metrics", `{"name":"a-fresh"}`)
 	if unavailable.Outcome != investigation.EvidenceUnavailable {
 		t.Fatalf("unexpected missing client response: %+v", unavailable)
+	}
+}
+
+func TestListNodeMetricsRanksBeforeLimiting(t *testing.T) {
+	now := time.Now()
+	core := fake.NewClientset()
+	metrics := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{nodeMetricsGVR: "NodeMetricsList"})
+	for _, fixture := range []struct {
+		name, cpu, memory, cpuCapacity, memoryCapacity string
+		age                                            time.Duration
+	}{
+		{"a-small", "900m", "2Gi", "1", "2Gi", 0},
+		{"b-no-capacity", "1100m", "1Gi", "", "", 0},
+		{"x-stale", "4000m", "4Gi", "4", "8Gi", 5 * time.Minute},
+		{"y-big", "2000m", "1Gi", "4", "8Gi", 0},
+		{"z-memory", "900m", "3Gi", "4", "8Gi", 0},
+	} {
+		node := nodeFixture(fixture.name, corev1.ConditionTrue)
+		node.Status.Capacity = nil
+		if fixture.cpuCapacity != "" {
+			node.Status.Capacity = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(fixture.cpuCapacity), corev1.ResourceMemory: resource.MustParse(fixture.memoryCapacity)}
+		}
+		if err := core.Tracker().Create(corev1.SchemeGroupVersion.WithResource("nodes"), node, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := metrics.Tracker().Create(nodeMetricsGVR, nodeSample(fixture.name, fixture.cpu, fixture.memory, now.Add(-fixture.age)), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := NewWithClients(core, metrics)
+	for _, tc := range []struct {
+		sortBy, first, second string
+		rankable              int
+	}{
+		{"cpu_usage", "y-big", "b-no-capacity", 4},
+		{"memory_usage", "z-memory", "a-small", 4},
+		{"cpu_percent_of_capacity", "a-small", "y-big", 3},
+		{"memory_percent_of_capacity", "a-small", "z-memory", 3},
+	} {
+		t.Run(tc.sortBy, func(t *testing.T) {
+			result := decodeNodeResult[nodeMetricsListResult](t, runNodeTool(c, "list_node_metrics", fmt.Sprintf(`{"sort_by":%q,"limit":2}`, tc.sortBy)))
+			if !result.CountComplete || !result.Truncated || result.RankingComplete || result.RankableNodeCount != tc.rankable || result.StaleNodeCount != 1 || result.ReturnedCount != 2 {
+				t.Fatalf("unexpected coverage: %+v", result)
+			}
+			if result.Items[0].Name != tc.first || result.Items[0].Rank != 1 || result.Items[1].Name != tc.second || result.Items[1].Rank != 2 {
+				t.Fatalf("unexpected ranking: %+v", result.Items)
+			}
+		})
 	}
 }
 
 func TestNodeQueryValidation(t *testing.T) {
 	c := NewWithClient(fake.NewClientset())
 	for name, cases := range map[string][]string{
-		"list_nodes":       {`{"name":"node*"}`, `{"label_selector":"pool in ("}`, `{"extra":false}`, `{"limit":201}`},
-		"get_node_metrics": {`{"name":"../node"}`, `{"label_selector":"pool=edge"}`},
-		"list_workloads":   {`{"kind":"all","node_name":"node"}`, `{"kind":"pod","node_name":"node*"}`},
+		"list_nodes":        {`{"name":"node*"}`, `{"label_selector":"pool in ("}`, `{"extra":false}`, `{"limit":201}`},
+		"get_node_metrics":  {`{}`, `{"name":""}`, `{"name":null}`, `{"name":" "}`, `{"name":"../node"}`, `{"name":"a","limit":1}`},
+		"list_node_metrics": {`{}`, `{"sort_by":"bad"}`, `{"sort_by":"cpu_usage","name":"a"}`, `{"sort_by":"memory_usage","limit":0}`},
+		"list_workloads":    {`{"kind":"all","node_name":"node"}`, `{"kind":"pod","node_name":"node*"}`},
 	} {
 		for _, args := range cases {
 			if got := runNodeTool(c, name, args); got.Outcome != investigation.EvidenceInvalidArguments {

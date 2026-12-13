@@ -128,8 +128,8 @@ func TestNodeToolsHTTPIntegration(t *testing.T) {
 				if inv.CountComplete != (mode == "success") || inv.Truncated != (mode == "partial") || inv.ReadyCount != 1 || inv.NotReadyCount != 1 {
 					t.Fatalf("unexpected inventory: %+v", inv)
 				}
-				res := decodeNodeResult[nodeMetricsResult](t, runNodeTool(c, "get_node_metrics", `{}`))
-				if res.FreshNodeCount != 1 || res.CountComplete != (mode == "success") || res.Complete {
+				res := decodeNodeResult[nodeMetricsListResult](t, runNodeTool(c, "list_node_metrics", `{"sort_by":"cpu_usage"}`))
+				if res.FreshNodeCount != 1 || res.CountComplete != (mode == "success") || res.Complete || res.RankingComplete || res.RankableNodeCount != 1 {
 					t.Fatalf("unexpected metrics coverage: %+v", res)
 				}
 				if mode == "partial" && (res.Items[1].SampleStatus != "unobserved" || res.MissingNodeCount != 0 || !res.Truncated) {
