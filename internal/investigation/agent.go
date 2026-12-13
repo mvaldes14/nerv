@@ -54,6 +54,7 @@ type TokenUsage struct {
 	InputTokens       int  `json:"input_tokens"`
 	OutputTokens      int  `json:"output_tokens"`
 	TotalTokens       int  `json:"total_tokens"`
+	Available         bool `json:"available"`
 	CachedInputTokens *int `json:"cached_input_tokens,omitempty"`
 }
 
@@ -129,21 +130,32 @@ type AgentBudget struct {
 	OutputPricePerM         float64
 }
 
+// ModelRequestAccounting records overlapping serialized-size views: role byte
+// counts sum to MessageBytes; native tool-result bytes are a subset of tool
+// messages; compacted evidence bytes are a subset of user messages. These are
+// diagnostics, not additive token components.
 type ModelRequestAccounting struct {
-	Round                   int    `json:"round"`
-	Mode                    string `json:"mode"`
-	Provider                string `json:"provider,omitempty"`
-	Model                   string `json:"model,omitempty"`
-	Attempts                int    `json:"attempts,omitempty"`
-	InputTokens             int    `json:"input_tokens"`
-	OutputTokens            int    `json:"output_tokens"`
-	TotalTokens             int    `json:"total_tokens"`
-	CachedInputTokens       *int   `json:"cached_input_tokens,omitempty"`
-	InputEstimate           int    `json:"input_estimate"`
-	MessageBytes            int    `json:"message_bytes"`
-	ToolDefinitionBytes     int    `json:"tool_definition_bytes"`
-	ToolResultEvidenceBytes int    `json:"tool_result_evidence_bytes"`
-	RetryReason             string `json:"retry_reason,omitempty"`
+	Round                           int    `json:"round"`
+	Mode                            string `json:"mode"`
+	Provider                        string `json:"provider,omitempty"`
+	Model                           string `json:"model,omitempty"`
+	Attempts                        int    `json:"attempts,omitempty"`
+	UsageAvailable                  bool   `json:"usage_available"`
+	InputTokens                     int    `json:"input_tokens"`
+	OutputTokens                    int    `json:"output_tokens"`
+	TotalTokens                     int    `json:"total_tokens"` // Effective value used by aggregate budget, including fallback.
+	ProviderTotalTokens             int    `json:"provider_total_tokens"`
+	CachedInputTokens               *int   `json:"cached_input_tokens,omitempty"`
+	InputEstimate                   int    `json:"input_estimate"`
+	SystemMessageBytes              int    `json:"system_message_bytes"`
+	UserMessageBytes                int    `json:"user_message_bytes"`
+	AssistantMessageBytes           int    `json:"assistant_message_bytes"`
+	NativeToolResultBytes           int    `json:"native_tool_result_bytes"`
+	ToolDefinitionBytes             int    `json:"tool_definition_bytes"`
+	CompactedSynthesisEvidenceBytes int    `json:"compacted_synthesis_evidence_bytes"`
+	ResponseSchemaBytes             int    `json:"response_schema_bytes"`
+	MessageBytes                    int    `json:"message_bytes"`
+	RetryReason                     string `json:"retry_reason,omitempty"`
 }
 
 type BudgetMetadata struct {

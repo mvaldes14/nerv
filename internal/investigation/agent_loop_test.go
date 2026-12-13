@@ -89,7 +89,7 @@ func TestAgentLoopSeparatesNativeCollectionFromStructuredSynthesis(t *testing.T)
 	if err != nil || got.Budget.Outcome != "answered" || len(requests) != 4 || got.Budget.ToolCallsUsed != 2 {
 		t.Fatalf("separated collection and synthesis failed: generation=%+v requests=%d err=%v", got, len(requests), err)
 	}
-	if got.Budget.ModelRequests[3].Mode != "synthesis" || got.Budget.ModelRequests[3].ToolDefinitionBytes != 0 {
+	if got.Budget.ModelRequests[3].Mode != "synthesis" || got.Budget.ModelRequests[3].ToolDefinitionBytes != 0 || got.Budget.ModelRequests[3].ResponseSchemaBytes == 0 || got.Budget.ModelRequests[3].SystemMessageBytes == 0 || got.Budget.ModelRequests[3].UserMessageBytes == 0 || got.Budget.ModelRequests[3].AssistantMessageBytes == 0 {
 		t.Fatalf("synthesis request included tool definitions: %#v", got.Budget.ModelRequests[3])
 	}
 	if strings.Contains(got.Answer, "untrusted premature") {
@@ -151,7 +151,7 @@ func TestAgentLoopDiscoversWorkloadAndReturnsStructuredFinding(t *testing.T) {
 			if len(request.Tools) != 1 || request.ResponseFormat != nil {
 				t.Fatalf("collection continuation mixed in synthesis schema: %#v", request)
 			}
-			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete; synthesize the observed result."}, Usage: TokenUsage{TotalTokens: 10}}, nil
+			return AgentResponse{Message: AgentMessage{Role: "assistant", Content: "Collection complete; synthesize the observed result."}, Usage: TokenUsage{InputTokens: 7, OutputTokens: 3}}, nil
 		}
 		if len(request.Tools) != 1 || request.ResponseFormat != nil || request.ToolChoice != "auto" {
 			t.Fatalf("expected model-selected continuation within budget: %#v", request)
@@ -192,8 +192,18 @@ func TestAgentLoopDiscoversWorkloadAndReturnsStructuredFinding(t *testing.T) {
 	if requests[0].Round != 1 || requests[0].Mode != "tool_enabled" || requests[0].InputEstimate <= 0 || requests[0].MessageBytes <= 0 || requests[0].ToolDefinitionBytes <= 0 {
 		t.Fatalf("missing collection request accounting: %#v", requests[0])
 	}
-	if requests[2].Mode != "validation_retry" || requests[2].RetryReason != "final_answer_validation" || requests[2].ToolResultEvidenceBytes <= 0 {
+	if requests[2].Mode != "tool_enabled" || requests[2].RetryReason != "final_answer_validation" || requests[2].NativeToolResultBytes <= 0 {
 		t.Fatalf("missing retry/evidence accounting: %#v", requests[2])
+	}
+	if requests[1].ProviderTotalTokens != 0 || requests[1].TotalTokens != 10 || !requests[1].UsageAvailable {
+		t.Fatalf("provider total fallback was not recorded consistently: %#v", requests[1])
+	}
+	var summedRoundTokens int
+	for _, request := range requests {
+		summedRoundTokens += request.TotalTokens
+	}
+	if summedRoundTokens != generation.Budget.TotalTokens {
+		t.Fatalf("per-round token sum %d != aggregate %d", summedRoundTokens, generation.Budget.TotalTokens)
 	}
 	if requests[2].Provider != "test" || requests[2].Model != "model" || requests[2].Attempts != 1 || requests[2].InputTokens != 140 || requests[2].OutputTokens != 40 || requests[2].TotalTokens != 180 || requests[2].CachedInputTokens == nil || *requests[2].CachedInputTokens != 12 {
 		t.Fatalf("missing provider usage accounting: %#v", requests[2])
@@ -673,6 +683,58 @@ func TestCompactSynthesisDropsToolSchemasAndRetainsWholeRecords(t *testing.T) {
 	request, included, tools, ordinals := compactSynthesisRequest(Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk}, evidence, 1800)
 	if len(request.Tools) != 0 || request.ToolChoice != "none" || len(included) != 1 || len(tools) != 1 || tools[0] != "list_workloads" || len(ordinals) != 1 || ordinals[0] != 1 || !strings.Contains(request.Messages[len(request.Messages)-1].Content, "1 retained records were omitted") {
 		t.Fatalf("bad compact synthesis: %+v %+v %+v", request, included, tools)
+	}
+}
+
+func TestAgentLoopAccountsCompactedSynthesisAndUnavailableUsage(t *testing.T) {
+	service := &Service{tools: markerToolExecutor{}, agentProvider: "test", agentModel: "model"}
+	state := testAgentState(defaultTestBudget())
+	initial := AgentRequest{Messages: []AgentMessage{{Role: "system", Content: agentSystemPrompt()}, {Role: "user", Content: agentUserPrompt(Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Summary: "inspect"})}}, Tools: state.Definitions, ToolChoice: "auto"}
+	state.Budget.MaxTokens = estimateRequestTokens(initial) + state.Budget.FinalAnswerTokenReserve + 50
+	model := func(_ context.Context, round int, _ time.Duration, request AgentRequest) (AgentResponse, error) {
+		if round == 1 {
+			return AgentResponse{Message: AgentMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "call", Type: "function", Function: ToolCallFunction{Name: "list_workloads", Arguments: `{}`}}}}, Usage: TokenUsage{TotalTokens: 10}}, nil
+		}
+		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Observed workload apps/api is Running.","confidence":"high","uncertainty":[],"recommended_action":"Continue monitoring."}`}, Usage: TokenUsage{InputTokens: 0, OutputTokens: 0, TotalTokens: 0, Available: true}}, nil
+	}
+	tool := func(_ context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+		return completedTool(ToolResult{CallID: call.ID, Name: call.Function.Name, Content: `{"ok":true,"result":{"items":[{"namespace":"apps","name":"api","phase":"Running"}]}}`}), nil
+	}
+	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "inspect"}, state, model, tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Budget.ModelRequests) != 2 {
+		t.Fatalf("requests = %#v", got.Budget.ModelRequests)
+	}
+	request := got.Budget.ModelRequests[1]
+	if request.Mode != "synthesis" || request.CompactedSynthesisEvidenceBytes <= 0 || request.ResponseSchemaBytes <= 0 {
+		t.Fatalf("compacted evidence/schema not measured: %#v", request)
+	}
+	if !request.UsageAvailable || request.InputTokens != 0 || request.OutputTokens != 0 || request.TotalTokens != 0 {
+		t.Fatalf("confirmed zero usage lost: %#v", request)
+	}
+	var accounted int
+	for _, round := range got.Budget.ModelRequests {
+		accounted += round.TotalTokens
+	}
+	if accounted != got.Budget.TotalTokens || got.Budget.TotalTokens != 10 {
+		t.Fatalf("per-round total %d does not reconcile with aggregate %d", accounted, got.Budget.TotalTokens)
+	}
+}
+
+func TestAgentLoopAccountsFailedModelRequestWithoutInventingUsage(t *testing.T) {
+	service := &Service{agentProvider: "test", agentModel: "model"}
+	model := func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error) {
+		return AgentResponse{Failure: &AgentModelFailure{Category: "provider_error", Attempt: 2}}, nil
+	}
+	got, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "inspect"}, Decision{Action: "investigate"}, Evidence{Summary: "inspect"}, testAgentState(defaultTestBudget()), model, nil)
+	if err != nil || len(got.Budget.ModelRequests) != 1 {
+		t.Fatalf("failed request accounting missing: %+v err=%v", got, err)
+	}
+	request := got.Budget.ModelRequests[0]
+	if request.UsageAvailable || request.InputTokens != 0 || request.OutputTokens != 0 || request.TotalTokens != 0 || request.Attempts != 2 {
+		t.Fatalf("failed request invented usage: %#v", request)
 	}
 }
 

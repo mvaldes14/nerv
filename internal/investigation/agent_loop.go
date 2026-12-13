@@ -71,21 +71,28 @@ func requestByteSize(value any) int {
 	return len(encoded)
 }
 
-func requestMode(request AgentRequest) (string, string) {
-	last := ""
-	if len(request.Messages) > 0 {
-		last = request.Messages[len(request.Messages)-1].Content
+func requestMessageSizes(messages []AgentMessage) (system, user, assistant, nativeTool int) {
+	for _, message := range messages {
+		size := requestByteSize(message)
+		switch message.Role {
+		case "system":
+			system += size
+		case "user":
+			user += size
+		case "assistant":
+			assistant += size
+		case "tool":
+			nativeTool += size
+		}
 	}
-	if strings.Contains(last, "Previous model response was truncated") {
-		return "truncation_retry", "output_truncated"
+	return
+}
+
+func requestMode(synthesisLocked, toolsAvailable bool) string {
+	if synthesisLocked || !toolsAvailable {
+		return "synthesis"
 	}
-	if strings.Contains(last, "failed final-answer validation") {
-		return "validation_retry", "final_answer_validation"
-	}
-	if request.ResponseFormat != nil {
-		return "synthesis", ""
-	}
-	return "tool_enabled", ""
+	return "tool_enabled"
 }
 
 func estimateRequestTokens(request AgentRequest) int {
@@ -138,6 +145,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 	var synthesisEvidence []Evidence
 	var synthesisTools []string
 	var synthesisOrdinals []int
+	pendingRetryReason := ""
 
 	stop := func(reason string) Generation {
 		budget.StopReason = reason
@@ -251,21 +259,28 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			return stop("token_limit"), nil
 		}
 		request.MaxOutputTokens = maxOutputTokens
+		mode := requestMode(synthesisLocked, toolsAvailable)
+		retryReason := pendingRetryReason
+		pendingRetryReason = ""
 		response, err := modelStep(agentCtx, round, callTimeout, request)
-		mode, retryReason := requestMode(request)
-		messageBytes := requestByteSize(request.Messages)
+		systemBytes, userBytes, assistantBytes, nativeToolBytes := requestMessageSizes(request.Messages)
+		messageBytes := systemBytes + userBytes + assistantBytes + nativeToolBytes
 		toolDefinitionBytes := 0
 		if len(request.Tools) > 0 {
 			toolDefinitionBytes = requestByteSize(request.Tools)
 		}
-		toolResultBytes := 0
-		for _, message := range request.Messages {
-			if message.Role == "tool" {
-				toolResultBytes += requestByteSize(message)
+		responseSchemaBytes := 0
+		if request.ResponseFormat != nil {
+			responseSchemaBytes = requestByteSize(request.ResponseFormat)
+		}
+		compactedEvidenceBytes := 0
+		if synthesisLocked && len(request.Messages) > 3 {
+			for _, message := range request.Messages[2 : len(request.Messages)-1] {
+				compactedEvidenceBytes += requestByteSize(message)
 			}
 		}
 		if err != nil {
-			budget.ModelRequests = append(budget.ModelRequests, ModelRequestAccounting{Round: round, Mode: mode, Provider: s.agentProvider, Model: s.agentModel, InputEstimate: inputEstimate, MessageBytes: messageBytes, ToolDefinitionBytes: toolDefinitionBytes, ToolResultEvidenceBytes: toolResultBytes, RetryReason: retryReason})
+			budget.ModelRequests = append(budget.ModelRequests, ModelRequestAccounting{Round: round, Mode: mode, Provider: s.agentProvider, Model: s.agentModel, InputEstimate: inputEstimate, SystemMessageBytes: systemBytes, UserMessageBytes: userBytes, AssistantMessageBytes: assistantBytes, NativeToolResultBytes: nativeToolBytes, MessageBytes: messageBytes, ToolDefinitionBytes: toolDefinitionBytes, CompactedSynthesisEvidenceBytes: compactedEvidenceBytes, ResponseSchemaBytes: responseSchemaBytes, RetryReason: retryReason})
 			return stop("model_error"), nil
 		}
 		if response.Failure != nil {
@@ -274,18 +289,24 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				failure.Attempt = max(response.Attempts, 1)
 			}
 			budget.ModelFailure = &failure
-			budget.ModelRequests = append(budget.ModelRequests, ModelRequestAccounting{Round: round, Mode: mode, Provider: s.agentProvider, Model: s.agentModel, Attempts: failure.Attempt, InputEstimate: inputEstimate, MessageBytes: messageBytes, ToolDefinitionBytes: toolDefinitionBytes, ToolResultEvidenceBytes: toolResultBytes, RetryReason: retryReason})
+			budget.ModelRequests = append(budget.ModelRequests, ModelRequestAccounting{Round: round, Mode: mode, Provider: s.agentProvider, Model: s.agentModel, Attempts: failure.Attempt, InputEstimate: inputEstimate, SystemMessageBytes: systemBytes, UserMessageBytes: userBytes, AssistantMessageBytes: assistantBytes, NativeToolResultBytes: nativeToolBytes, MessageBytes: messageBytes, ToolDefinitionBytes: toolDefinitionBytes, CompactedSynthesisEvidenceBytes: compactedEvidenceBytes, ResponseSchemaBytes: responseSchemaBytes, RetryReason: retryReason})
 			budget.ModelAttempts += failure.Attempt
 			return stop("model_error"), nil
 		}
 		budget.RoundsUsed = round
+		used := response.Usage.TotalTokens
+		if used <= 0 {
+			used = response.Usage.InputTokens + response.Usage.OutputTokens
+		}
+		usageAvailable := response.Usage.Available || response.Usage.InputTokens != 0 || response.Usage.OutputTokens != 0 || response.Usage.TotalTokens != 0 || response.Usage.CachedInputTokens != nil
 		budget.ModelRequests = append(budget.ModelRequests, ModelRequestAccounting{
 			Round: round, Mode: mode, Provider: response.Provider, Model: response.Model,
-			Attempts: response.Attempts, InputTokens: response.Usage.InputTokens,
-			OutputTokens: response.Usage.OutputTokens, TotalTokens: response.Usage.TotalTokens,
+			Attempts: response.Attempts, UsageAvailable: usageAvailable, InputTokens: response.Usage.InputTokens,
+			OutputTokens: response.Usage.OutputTokens, TotalTokens: used, ProviderTotalTokens: response.Usage.TotalTokens,
 			CachedInputTokens: response.Usage.CachedInputTokens, InputEstimate: inputEstimate,
-			MessageBytes: messageBytes, ToolDefinitionBytes: toolDefinitionBytes,
-			ToolResultEvidenceBytes: toolResultBytes, RetryReason: retryReason,
+			SystemMessageBytes: systemBytes, UserMessageBytes: userBytes, AssistantMessageBytes: assistantBytes,
+			NativeToolResultBytes: nativeToolBytes, MessageBytes: messageBytes, ToolDefinitionBytes: toolDefinitionBytes,
+			CompactedSynthesisEvidenceBytes: compactedEvidenceBytes, ResponseSchemaBytes: responseSchemaBytes, RetryReason: retryReason,
 		})
 		budget.InputTokens += response.Usage.InputTokens
 		budget.OutputTokens += response.Usage.OutputTokens
@@ -293,10 +314,6 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		budget.FallbackUsed = budget.FallbackUsed || response.FallbackUsed
 		budget.ModelFinishReason = response.FinishReason
 		lastProvider, lastModel = response.Provider, response.Model
-		used := response.Usage.TotalTokens
-		if used <= 0 {
-			used = response.Usage.InputTokens + response.Usage.OutputTokens
-		}
 		if used <= 0 {
 			return stop("token_usage_unavailable"), nil
 		}
@@ -314,6 +331,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				return stop("model_output_limit"), nil
 			}
 			messages = append(messages, AgentMessage{Role: "user", Content: "Previous model response was truncated by its output limit and cannot be used. Retry with a concise, complete structured finding. Do not omit conclusions after an introductory heading."})
+			pendingRetryReason = "output_truncated"
 			continue
 		}
 		messages = append(messages, response.Message)
@@ -367,6 +385,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				lastRejectedCandidate, lastRejectedToolCount = candidateText, budget.ToolCallsUsed
 				instruction := "Return only a complete grounded structured finding or request approved tools."
 				messages = append(messages, AgentMessage{Role: "user", Content: fmt.Sprintf("Previous response failed final-answer validation: %v. %s", parseErr, instruction)})
+				pendingRetryReason = "final_answer_validation"
 				continue
 			}
 			cost, accounting := calculateCost(limits, budget.InputTokens, budget.OutputTokens)
