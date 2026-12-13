@@ -51,9 +51,10 @@ type AgentRequest struct {
 }
 
 type TokenUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
-	TotalTokens  int `json:"total_tokens"`
+	InputTokens       int  `json:"input_tokens"`
+	OutputTokens      int  `json:"output_tokens"`
+	TotalTokens       int  `json:"total_tokens"`
+	CachedInputTokens *int `json:"cached_input_tokens,omitempty"`
 }
 
 type AgentModelFailure struct {
@@ -128,36 +129,54 @@ type AgentBudget struct {
 	OutputPricePerM         float64
 }
 
+type ModelRequestAccounting struct {
+	Round                   int    `json:"round"`
+	Mode                    string `json:"mode"`
+	Provider                string `json:"provider,omitempty"`
+	Model                   string `json:"model,omitempty"`
+	Attempts                int    `json:"attempts,omitempty"`
+	InputTokens             int    `json:"input_tokens"`
+	OutputTokens            int    `json:"output_tokens"`
+	TotalTokens             int    `json:"total_tokens"`
+	CachedInputTokens       *int   `json:"cached_input_tokens,omitempty"`
+	InputEstimate           int    `json:"input_estimate"`
+	MessageBytes            int    `json:"message_bytes"`
+	ToolDefinitionBytes     int    `json:"tool_definition_bytes"`
+	ToolResultEvidenceBytes int    `json:"tool_result_evidence_bytes"`
+	RetryReason             string `json:"retry_reason,omitempty"`
+}
+
 type BudgetMetadata struct {
-	Outcome               string                `json:"outcome,omitempty"`
-	ModelFailure          *AgentModelFailure    `json:"model_failure,omitempty"`
-	MaxRounds             int                   `json:"max_rounds"`
-	RoundsUsed            int                   `json:"rounds_used"`
-	MaxToolCalls          int                   `json:"max_tool_calls"`
-	ToolCallsUsed         int                   `json:"tool_calls_used"`
-	MaxTokens             int                   `json:"max_tokens"`
-	InputTokens           int                   `json:"input_tokens"`
-	OutputTokens          int                   `json:"output_tokens"`
-	TotalTokens           int                   `json:"total_tokens"`
-	TimeoutMillis         int64                 `json:"timeout_millis"`
-	CostUSD               *float64              `json:"cost_usd,omitempty"`
-	CostAccounting        string                `json:"cost_accounting"`
-	FallbackUsed          bool                  `json:"fallback_used"`
-	ModelAttempts         int                   `json:"model_attempts"`
-	ModelFinishReason     string                `json:"model_finish_reason,omitempty"`
-	OutputTruncations     int                   `json:"output_truncations,omitempty"`
-	ValidationFailures    int                   `json:"validation_failures,omitempty"`
-	LastValidationError   string                `json:"last_validation_error,omitempty"`
-	LastInputEstimate     int                   `json:"last_input_estimate,omitempty"`
-	SynthesisCompactions  int                   `json:"synthesis_compactions,omitempty"`
-	SynthesisTransitions  []SynthesisTransition `json:"synthesis_transitions,omitempty"`
-	QualityReviews        int                   `json:"quality_reviews,omitempty"`
-	QualityReviewFailures int                   `json:"quality_review_failures,omitempty"`
-	QualityRejections     int                   `json:"quality_rejections,omitempty"`
-	QualityProvider       string                `json:"quality_provider,omitempty"`
-	QualityRequestID      string                `json:"quality_request_id,omitempty"`
-	ExecutionMode         string                `json:"execution_mode,omitempty"`
-	StopReason            string                `json:"stop_reason,omitempty"`
+	Outcome               string                   `json:"outcome,omitempty"`
+	ModelFailure          *AgentModelFailure       `json:"model_failure,omitempty"`
+	MaxRounds             int                      `json:"max_rounds"`
+	RoundsUsed            int                      `json:"rounds_used"`
+	MaxToolCalls          int                      `json:"max_tool_calls"`
+	ToolCallsUsed         int                      `json:"tool_calls_used"`
+	MaxTokens             int                      `json:"max_tokens"`
+	InputTokens           int                      `json:"input_tokens"`
+	OutputTokens          int                      `json:"output_tokens"`
+	TotalTokens           int                      `json:"total_tokens"`
+	TimeoutMillis         int64                    `json:"timeout_millis"`
+	CostUSD               *float64                 `json:"cost_usd,omitempty"`
+	CostAccounting        string                   `json:"cost_accounting"`
+	FallbackUsed          bool                     `json:"fallback_used"`
+	ModelAttempts         int                      `json:"model_attempts"`
+	ModelFinishReason     string                   `json:"model_finish_reason,omitempty"`
+	OutputTruncations     int                      `json:"output_truncations,omitempty"`
+	ValidationFailures    int                      `json:"validation_failures,omitempty"`
+	LastValidationError   string                   `json:"last_validation_error,omitempty"`
+	LastInputEstimate     int                      `json:"last_input_estimate,omitempty"`
+	ModelRequests         []ModelRequestAccounting `json:"model_requests,omitempty"`
+	SynthesisCompactions  int                      `json:"synthesis_compactions,omitempty"`
+	SynthesisTransitions  []SynthesisTransition    `json:"synthesis_transitions,omitempty"`
+	QualityReviews        int                      `json:"quality_reviews,omitempty"`
+	QualityReviewFailures int                      `json:"quality_review_failures,omitempty"`
+	QualityRejections     int                      `json:"quality_rejections,omitempty"`
+	QualityProvider       string                   `json:"quality_provider,omitempty"`
+	QualityRequestID      string                   `json:"quality_request_id,omitempty"`
+	ExecutionMode         string                   `json:"execution_mode,omitempty"`
+	StopReason            string                   `json:"stop_reason,omitempty"`
 }
 
 type SynthesisTransition struct {

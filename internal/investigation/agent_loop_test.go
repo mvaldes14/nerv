@@ -89,6 +89,9 @@ func TestAgentLoopSeparatesNativeCollectionFromStructuredSynthesis(t *testing.T)
 	if err != nil || got.Budget.Outcome != "answered" || len(requests) != 4 || got.Budget.ToolCallsUsed != 2 {
 		t.Fatalf("separated collection and synthesis failed: generation=%+v requests=%d err=%v", got, len(requests), err)
 	}
+	if got.Budget.ModelRequests[3].Mode != "synthesis" || got.Budget.ModelRequests[3].ToolDefinitionBytes != 0 {
+		t.Fatalf("synthesis request included tool definitions: %#v", got.Budget.ModelRequests[3])
+	}
 	if strings.Contains(got.Answer, "untrusted premature") {
 		t.Fatalf("collection content became final finding: %q", got.Answer)
 	}
@@ -157,9 +160,10 @@ func TestAgentLoopDiscoversWorkloadAndReturnsStructuredFinding(t *testing.T) {
 		if last.Role != "user" || !strings.Contains(last.Content, "failed final-answer validation") {
 			t.Fatalf("validation feedback missing: %#v", last)
 		}
+		cached := 12
 		return AgentResponse{
 			Message:  AgentMessage{Role: "assistant", Content: `{"answer":"Vault is running.","confidence":"high","uncertainty":[],"recommended_action":"Continue monitoring.","evidence_used":["list_workloads"]}`},
-			Provider: "test", Model: "model", Attempts: 1, Usage: TokenUsage{InputTokens: 140, OutputTokens: 40, TotalTokens: 180},
+			Provider: "test", Model: "model", Attempts: 1, Usage: TokenUsage{InputTokens: 140, OutputTokens: 40, TotalTokens: 180, CachedInputTokens: &cached},
 		}, nil
 	}
 	toolCalls := 0
@@ -180,6 +184,22 @@ func TestAgentLoopDiscoversWorkloadAndReturnsStructuredFinding(t *testing.T) {
 	}
 	if generation.Budget.RoundsUsed != 3 || generation.Budget.ToolCallsUsed != 1 || generation.Budget.TotalTokens != 310 {
 		t.Fatalf("unexpected budget: %#v", generation.Budget)
+	}
+	requests := generation.Budget.ModelRequests
+	if len(requests) != 3 {
+		t.Fatalf("model request accounting count=%d, want 3", len(requests))
+	}
+	if requests[0].Round != 1 || requests[0].Mode != "tool_enabled" || requests[0].InputEstimate <= 0 || requests[0].MessageBytes <= 0 || requests[0].ToolDefinitionBytes <= 0 {
+		t.Fatalf("missing collection request accounting: %#v", requests[0])
+	}
+	if requests[2].Mode != "validation_retry" || requests[2].RetryReason != "final_answer_validation" || requests[2].ToolResultEvidenceBytes <= 0 {
+		t.Fatalf("missing retry/evidence accounting: %#v", requests[2])
+	}
+	if requests[2].Provider != "test" || requests[2].Model != "model" || requests[2].Attempts != 1 || requests[2].InputTokens != 140 || requests[2].OutputTokens != 40 || requests[2].TotalTokens != 180 || requests[2].CachedInputTokens == nil || *requests[2].CachedInputTokens != 12 {
+		t.Fatalf("missing provider usage accounting: %#v", requests[2])
+	}
+	if requests[2].ToolDefinitionBytes == 0 || strings.Contains(string(mustJSON(requests)), "Vault is running") || strings.Contains(string(mustJSON(requests)), "vault-0") {
+		t.Fatalf("accounting leaked content: %s", mustJSON(requests))
 	}
 	if len(generation.Evidence) != 1 || generation.ToolsUsed[0] != "list_workloads" {
 		t.Fatalf("unexpected executed evidence: %#v tools=%#v", generation.Evidence, generation.ToolsUsed)

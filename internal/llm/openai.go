@@ -61,9 +61,12 @@ type chatResponse struct {
 		FinishReason string                     `json:"finish_reason"`
 	} `json:"choices"`
 	Usage struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
+		PromptTokens        int `json:"prompt_tokens"`
+		CompletionTokens    int `json:"completion_tokens"`
+		TotalTokens         int `json:"total_tokens"`
+		PromptTokensDetails struct {
+			CachedTokens *int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
@@ -261,7 +264,7 @@ func (p *OpenAICompatible) completeModel(ctx context.Context, request investigat
 		Model:        responseModel,
 		ResponseID:   result.ID,
 		FinishReason: result.Choices[0].FinishReason,
-		Usage:        investigation.TokenUsage{InputTokens: result.Usage.PromptTokens, OutputTokens: result.Usage.CompletionTokens, TotalTokens: result.Usage.TotalTokens},
+		Usage:        investigation.TokenUsage{InputTokens: result.Usage.PromptTokens, OutputTokens: result.Usage.CompletionTokens, TotalTokens: result.Usage.TotalTokens, CachedInputTokens: result.Usage.PromptTokensDetails.CachedTokens},
 	}, nil
 }
 

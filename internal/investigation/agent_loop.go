@@ -63,6 +63,31 @@ func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, c
 	return s.runAgentLoopWithSteps(workflowSpan, req, decision, trigger, state, modelStep, toolStep)
 }
 
+func requestByteSize(value any) int {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return 0
+	}
+	return len(encoded)
+}
+
+func requestMode(request AgentRequest) (string, string) {
+	last := ""
+	if len(request.Messages) > 0 {
+		last = request.Messages[len(request.Messages)-1].Content
+	}
+	if strings.Contains(last, "Previous model response was truncated") {
+		return "truncation_retry", "output_truncated"
+	}
+	if strings.Contains(last, "failed final-answer validation") {
+		return "validation_retry", "final_answer_validation"
+	}
+	if request.ResponseFormat != nil {
+		return "synthesis", ""
+	}
+	return "tool_enabled", ""
+}
+
 func estimateRequestTokens(request AgentRequest) int {
 	encoded, err := json.Marshal(request)
 	if err != nil {
@@ -227,7 +252,20 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		}
 		request.MaxOutputTokens = maxOutputTokens
 		response, err := modelStep(agentCtx, round, callTimeout, request)
+		mode, retryReason := requestMode(request)
+		messageBytes := requestByteSize(request.Messages)
+		toolDefinitionBytes := 0
+		if len(request.Tools) > 0 {
+			toolDefinitionBytes = requestByteSize(request.Tools)
+		}
+		toolResultBytes := 0
+		for _, message := range request.Messages {
+			if message.Role == "tool" {
+				toolResultBytes += requestByteSize(message)
+			}
+		}
 		if err != nil {
+			budget.ModelRequests = append(budget.ModelRequests, ModelRequestAccounting{Round: round, Mode: mode, Provider: s.agentProvider, Model: s.agentModel, InputEstimate: inputEstimate, MessageBytes: messageBytes, ToolDefinitionBytes: toolDefinitionBytes, ToolResultEvidenceBytes: toolResultBytes, RetryReason: retryReason})
 			return stop("model_error"), nil
 		}
 		if response.Failure != nil {
@@ -236,10 +274,19 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				failure.Attempt = max(response.Attempts, 1)
 			}
 			budget.ModelFailure = &failure
+			budget.ModelRequests = append(budget.ModelRequests, ModelRequestAccounting{Round: round, Mode: mode, Provider: s.agentProvider, Model: s.agentModel, Attempts: failure.Attempt, InputEstimate: inputEstimate, MessageBytes: messageBytes, ToolDefinitionBytes: toolDefinitionBytes, ToolResultEvidenceBytes: toolResultBytes, RetryReason: retryReason})
 			budget.ModelAttempts += failure.Attempt
 			return stop("model_error"), nil
 		}
 		budget.RoundsUsed = round
+		budget.ModelRequests = append(budget.ModelRequests, ModelRequestAccounting{
+			Round: round, Mode: mode, Provider: response.Provider, Model: response.Model,
+			Attempts: response.Attempts, InputTokens: response.Usage.InputTokens,
+			OutputTokens: response.Usage.OutputTokens, TotalTokens: response.Usage.TotalTokens,
+			CachedInputTokens: response.Usage.CachedInputTokens, InputEstimate: inputEstimate,
+			MessageBytes: messageBytes, ToolDefinitionBytes: toolDefinitionBytes,
+			ToolResultEvidenceBytes: toolResultBytes, RetryReason: retryReason,
+		})
 		budget.InputTokens += response.Usage.InputTokens
 		budget.OutputTokens += response.Usage.OutputTokens
 		budget.ModelAttempts += max(response.Attempts, 1)
