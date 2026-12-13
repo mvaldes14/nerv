@@ -212,6 +212,8 @@ Historical findings with `decision.action` values such as `suppress`, `escalate`
 
 Downloads a read-only snapshot of the persisted investigation. Both formats include the original question, target, status and UTC timestamps, findings, evidence and sources, execution metadata, and separate operator notes. `completed_at` is `null` while running; for terminal records it is the persisted status transition time. Running, inconclusive, and failed investigations, or records with no finding, are flagged as partial. The filename uses the investigation's UTC creation date and ID.
 
+Markdown starts with YAML frontmatter for Obsidian and other note tools. It includes the note name and type, investigation ID, status, source, partial flag, and recorded UTC timestamps. Workload target and finding properties are included when available. The same core details remain readable in the Markdown body for viewers that ignore frontmatter. JSON is unchanged.
+
 Execution metadata includes the successful tool list and budget fields when recorded. It does not infer attempted tools, per-evidence diagnostics, or counters missing from older records. JSON uses `null` for an unrecorded successful tool list.
 
 The existing bearer auth applies. Export content excludes raw configuration, request metadata, and notifications, and redacts recognized credentials in persisted content. Review before sharing externally. Markdown is also available through **Copy as Markdown** on the investigation detail page.
