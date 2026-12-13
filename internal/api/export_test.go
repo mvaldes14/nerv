@@ -349,6 +349,38 @@ func TestInvestigationMarkdownFrontmatter(t *testing.T) {
 	}
 }
 
+func TestInvestigationMarkdownFrontmatterStringRoundTrip(t *testing.T) {
+	value := `C:\vault\nerv\ "report" \u005b https://www.example.com/a [ref] dev@example.com` + "\n---\nextra: not a property"
+	report := investigationExport{ID: value}
+	raw, ok := strings.CutPrefix(report.markdown(), "---\n")
+	propertiesYAML, _, closed := strings.Cut(raw, "\n---\n")
+	if !ok || !closed {
+		t.Fatalf("missing frontmatter: %s", raw)
+	}
+	var properties map[string]any
+	if err := yaml.Unmarshal([]byte(propertiesYAML), &properties); err != nil {
+		t.Fatalf("invalid YAML: %v", err)
+	}
+	if properties["investigation_id"] != value || properties["name"] != "NERV investigation "+value {
+		t.Fatalf("metadata did not round-trip: %#v", properties)
+	}
+	if _, exists := properties["extra"]; exists {
+		t.Fatalf("value introduced an extra YAML property: %#v", properties)
+	}
+}
+
+func TestMarkdownInlineOrderedListMarkerBoundaries(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{`2`, `2`}, {`2)`, `2\)`}, {`2) item`, `2\) item`}, {`2.item`, `2.item`},
+		{`2)word`, `2)word`}, {`v1.2.3)`, `v1.2.3)`}, {`1. item`, `1\. item`},
+		{`123456789) item`, `123456789\) item`}, {`1234567890) item`, `1234567890) item`},
+	} {
+		if got := markdownInline(tc.input); got != tc.want {
+			t.Errorf("markdownInline(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
 func TestInvestigationMarkdownKeepsPunctuationReadable(t *testing.T) {
 	s := &exportReadService{detail: exportFixture()}
 	s.detail.Finding.Answer = "Run cilium-dbg status --all-health (node-1). Then check v1.2.3!\n" +

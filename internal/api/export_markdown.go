@@ -8,7 +8,9 @@ import (
 )
 
 // Keep raw frontmatter inert in Markdown renderers that don't recognize YAML.
-// JSON string quoting (also valid YAML) already escapes HTML and line breaks.
+// JSON string quoting also handles YAML backslashes, quotes, and line breaks.
+// The link escaper only adds YAML-compatible Unicode escapes; it must not
+// double the backslashes already emitted by json.Marshal.
 var frontmatterLinkEscaper = strings.NewReplacer("[", `\u005b`, "@", `\u0040`, "://", `\u003a//`, "www.", `www\u002e`)
 
 func (r investigationExport) writeFrontmatter(b *strings.Builder) {
@@ -179,18 +181,20 @@ func markdownBlockMarker(value string) int {
 		return -1
 	}
 	start := len(value) - len(line)
-	endsMarker := func(n int) bool { return n == len(line) || line[n] == ' ' }
+	followedBySpaceOrEnd := func(offset int) bool {
+		return offset == len(line) || (offset < len(line) && line[offset] == ' ')
+	}
 	switch line[0] {
 	case '#':
-		if endsMarker(len(line) - len(strings.TrimLeft(line, "#"))) {
+		if followedBySpaceOrEnd(len(line) - len(strings.TrimLeft(line, "#"))) {
 			return start
 		}
 	case '-':
-		if endsMarker(1) || strings.Trim(line, "- ") == "" {
+		if followedBySpaceOrEnd(1) || strings.Trim(line, "- ") == "" {
 			return start
 		}
 	case '+':
-		if endsMarker(1) {
+		if followedBySpaceOrEnd(1) {
 			return start
 		}
 	case '=':
@@ -202,7 +206,9 @@ func markdownBlockMarker(value string) int {
 		for n < len(line) && line[n] >= '0' && line[n] <= '9' {
 			n++
 		}
-		if n > 0 && n <= 9 && n < len(line) && (line[n] == '.' || line[n] == ')') && endsMarker(n+1) {
+		// A bare number is not a marker. CommonMark requires a delimiter
+		// followed by whitespace or the end of the line.
+		if n > 0 && n <= 9 && n < len(line) && (line[n] == '.' || line[n] == ')') && followedBySpaceOrEnd(n+1) {
 			return start + n
 		}
 	}
