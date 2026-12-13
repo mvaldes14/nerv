@@ -61,9 +61,12 @@ type chatResponse struct {
 		FinishReason string                     `json:"finish_reason"`
 	} `json:"choices"`
 	Usage struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
+		PromptTokens        *int `json:"prompt_tokens"`
+		CompletionTokens    *int `json:"completion_tokens"`
+		TotalTokens         *int `json:"total_tokens"`
+		PromptTokensDetails struct {
+			CachedTokens *int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
@@ -254,14 +257,25 @@ func (p *OpenAICompatible) completeModel(ctx context.Context, request investigat
 			finishReasons = append(finishReasons, choice.FinishReason)
 		}
 	}
-	chatSpan.Success(responseModel, result.ID, finishReasons, result.Usage.PromptTokens, result.Usage.CompletionTokens)
+	inputTokens, outputTokens, totalTokens := 0, 0, 0
+	usageAvailable := result.Usage.PromptTokens != nil || result.Usage.CompletionTokens != nil || result.Usage.TotalTokens != nil
+	if result.Usage.PromptTokens != nil {
+		inputTokens = *result.Usage.PromptTokens
+	}
+	if result.Usage.CompletionTokens != nil {
+		outputTokens = *result.Usage.CompletionTokens
+	}
+	if result.Usage.TotalTokens != nil {
+		totalTokens = *result.Usage.TotalTokens
+	}
+	chatSpan.Success(responseModel, result.ID, finishReasons, inputTokens, outputTokens)
 	return investigation.AgentResponse{
 		Message:      message,
 		Provider:     p.provider,
 		Model:        responseModel,
 		ResponseID:   result.ID,
 		FinishReason: result.Choices[0].FinishReason,
-		Usage:        investigation.TokenUsage{InputTokens: result.Usage.PromptTokens, OutputTokens: result.Usage.CompletionTokens, TotalTokens: result.Usage.TotalTokens},
+		Usage:        investigation.TokenUsage{InputTokens: inputTokens, OutputTokens: outputTokens, TotalTokens: totalTokens, Available: usageAvailable, CachedInputTokens: result.Usage.PromptTokensDetails.CachedTokens},
 	}, nil
 }
 

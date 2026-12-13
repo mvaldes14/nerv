@@ -110,10 +110,14 @@ func TestOpenAICompatibleOmitsTemperatureFromSerializedRequest(t *testing.T) {
 	defer server.Close()
 
 	client := NewOpenAICompatible(server.URL, "", "agentgateway", "primary", time.Second)
-	if _, err := client.Complete(context.Background(), investigation.AgentRequest{
+	response, err := client.Complete(context.Background(), investigation.AgentRequest{
 		Messages: []investigation.AgentMessage{{Role: "user", Content: "test"}},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if response.Usage.Available {
+		t.Fatalf("missing usage marked available: %#v", response.Usage)
 	}
 }
 
@@ -129,7 +133,7 @@ func TestOpenAICompatibleCompleteSupportsToolsAndStructuredResponse(t *testing.T
 			t.Fatalf("missing agent fields: %#v", request)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"call","model":"primary","choices":[{"message":{"role":"assistant","tool_calls":[{"id":"tool-1","type":"function","function":{"name":"list_workloads","arguments":"{\"namespace\":\"\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}`))
+		_, _ = w.Write([]byte(`{"id":"call","model":"primary","choices":[{"message":{"role":"assistant","tool_calls":[{"id":"tool-1","type":"function","function":{"name":"list_workloads","arguments":"{\"namespace\":\"\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13,"prompt_tokens_details":{"cached_tokens":7}}}`))
 	}))
 	defer server.Close()
 	client := NewOpenAICompatible(server.URL, "", "agentgateway", "primary", time.Second)
@@ -143,7 +147,7 @@ func TestOpenAICompatibleCompleteSupportsToolsAndStructuredResponse(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 1 || len(response.Message.ToolCalls) != 1 || response.Usage.TotalTokens != 13 || response.FinishReason != "tool_calls" {
+	if calls != 1 || len(response.Message.ToolCalls) != 1 || response.Usage.TotalTokens != 13 || !response.Usage.Available || response.Usage.CachedInputTokens == nil || *response.Usage.CachedInputTokens != 7 || response.FinishReason != "tool_calls" {
 		t.Fatalf("unexpected response: %#v calls=%d", response, calls)
 	}
 }
