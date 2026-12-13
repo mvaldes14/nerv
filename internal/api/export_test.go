@@ -16,6 +16,7 @@ import (
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/renderer/html"
+	"go.yaml.in/yaml/v3"
 )
 
 type exportReadService struct {
@@ -310,11 +311,113 @@ func TestExportNonSensitiveMalformedYAMLIsUnchanged(t *testing.T) {
 	}
 }
 
+func TestInvestigationMarkdownFrontmatter(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		s := &exportReadService{detail: exportFixture()}
+		if partial {
+			s.detail.Incident.Status = "running"
+			s.detail.Incident.Target = nil
+			s.detail.Finding = nil
+		}
+		w := exportRequest(NewHandler(Dependencies{Service: s}), "markdown", "")
+		body, hasFrontmatter := strings.CutPrefix(w.Body.String(), "---\n")
+		propertiesYAML, body, closed := strings.Cut(body, "\n---\n")
+		if w.Code != http.StatusOK || !hasFrontmatter || !closed || !strings.HasPrefix(body, "\n# Investigation export\n") {
+			t.Fatalf("expected YAML frontmatter and Markdown body: %d %s", w.Code, w.Body)
+		}
+		var properties map[string]any
+		if err := yaml.Unmarshal([]byte(propertiesYAML), &properties); err != nil {
+			t.Fatalf("invalid frontmatter: %v\n%s", err, propertiesYAML)
+		}
+		want := map[string]any{
+			"name": "NERV investigation inc-123", "type": "investigation", "investigation_id": "inc-123",
+			"status": s.detail.Incident.Status, "source": "http.ask", "partial": partial, "created_at": "2026-12-13T03:00:00Z",
+		}
+		if !partial {
+			want["completed_at"] = "2026-12-13T03:01:00Z"
+			want["target_namespace"], want["target_kind"], want["target_name"], want["target_container"] = "apps", "deployment", "checkout", "api"
+			want["finding_origin"], want["confidence"] = "ai", "high"
+		}
+		if len(properties) != len(want) {
+			t.Errorf("unexpected properties: %v", properties)
+		}
+		for key, value := range want {
+			if properties[key] != value {
+				t.Errorf("frontmatter %s = %v, want %v", key, properties[key], value)
+			}
+		}
+	}
+}
+
+func TestInvestigationMarkdownFrontmatterStringRoundTrip(t *testing.T) {
+	value := `C:\vault\nerv\ "report" \u005b https://www.example.com/a [ref] dev@example.com` + "\n---\nextra: not a property"
+	report := investigationExport{ID: value}
+	raw, ok := strings.CutPrefix(report.markdown(), "---\n")
+	propertiesYAML, _, closed := strings.Cut(raw, "\n---\n")
+	if !ok || !closed {
+		t.Fatalf("missing frontmatter: %s", raw)
+	}
+	var properties map[string]any
+	if err := yaml.Unmarshal([]byte(propertiesYAML), &properties); err != nil {
+		t.Fatalf("invalid YAML: %v", err)
+	}
+	if properties["investigation_id"] != value || properties["name"] != "NERV investigation "+value {
+		t.Fatalf("metadata did not round-trip: %#v", properties)
+	}
+	if _, exists := properties["extra"]; exists {
+		t.Fatalf("value introduced an extra YAML property: %#v", properties)
+	}
+}
+
+func TestMarkdownInlineOrderedListMarkerBoundaries(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{`2`, `2`}, {`2)`, `2\)`}, {`2) item`, `2\) item`}, {`2.item`, `2.item`},
+		{`2)word`, `2)word`}, {`v1.2.3)`, `v1.2.3)`}, {`1. item`, `1\. item`},
+		{`123456789) item`, `123456789\) item`}, {`1234567890) item`, `1234567890) item`},
+	} {
+		if got := markdownInline(tc.input); got != tc.want {
+			t.Errorf("markdownInline(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestInvestigationMarkdownKeepsPunctuationReadable(t *testing.T) {
+	s := &exportReadService{detail: exportFixture()}
+	s.detail.Finding.Answer = "Run cilium-dbg status --all-health (node-1). Then check v1.2.3!\n" +
+		"--all-health works on its own, too.\n" +
+		"\n# Not a heading\n\n- Not a list\n\n1. Not a list\n\n2) Not a list\n\nNot a heading either\n===\n\n---\n\nwww.example.com"
+	w := exportRequest(NewHandler(Dependencies{Service: s}), "markdown", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("export failed: %d %s", w.Code, w.Body)
+	}
+	for _, want := range []string{
+		"> Run cilium-dbg status --all-health (node-1). Then check v1.2.3!",
+		"> --all-health works on its own, too.",
+		`> \# Not a heading`, `> \- Not a list`, `> 1\. Not a list`, `> 2\) Not a list`, `> \===`, `> \---`,
+	} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Errorf("missing %q in export: %s", want, w.Body)
+		}
+	}
+	_, body, _ := strings.Cut(w.Body.String(), "\n---\n")
+	var rendered bytes.Buffer
+	md := goldmark.New(goldmark.WithExtensions(extension.GFM), goldmark.WithRendererOptions(html.WithUnsafe()))
+	if err := md.Convert([]byte(body), &rendered); err != nil {
+		t.Fatal(err)
+	}
+	for _, unwanted := range []string{"<h1>Not a heading", "<li>Not a list", "<hr", "<a href="} {
+		if strings.Contains(rendered.String(), unwanted) {
+			t.Errorf("export rendered unexpected markup %q: %s", unwanted, rendered.String())
+		}
+	}
+}
+
 func TestInvestigationExportRedactsSecretsAndKeepsMarkupInert(t *testing.T) {
 	s := &exportReadService{detail: exportFixture()}
 	s.detail.Incident.ID = "../../inc-123\r\nX-Injected: bad"
 	s.detail.Incident.Question += " shared-auth-secret"
 	s.detail.Incident.Target.Container = "private-config-value"
+	s.detail.Incident.Target.Name = "checkout\n---\nextra: <img src=https://remote.example/leak> www.example.com ![[embed]]"
 	s.detail.Finding.Answer += "\n<img src=https://remote.example/leak>\n![bad](https://remote.example/leak)\nhttps://remote.example/leak"
 	s.detail.PersistedBudget = json.RawMessage(`{"last_validation_error":"failed: Bearer leaked-bearer-value"}`)
 	s.detail.Finding.Uncertainty = []string{"postgres://dbuser:leaked-dsn-password@pg/db?secret=leaked-query"}
