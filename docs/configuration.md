@@ -79,7 +79,7 @@ For compatibility with the initial YAML loader, `notification.debounce` and `htt
 
 MCP configuration remains declarative; this change does not add or alter MCP tool execution.
 
-`get_resource_utilization` uses the optional `metrics.k8s.io/v1beta1` Pod Metrics API. Base manifests grant read-only `get`/`list` access. When Metrics API is absent, only utilization and right-sizing questions report a capability gap; native status, events, logs, and health tools continue working.
+`get_resource_utilization` and `get_node_metrics` use the optional `metrics.k8s.io/v1beta1` Pod and Node Metrics APIs, respectively. Base manifests grant read-only `get`/`list` on `pods` and `nodes` in that API group. On custom RBAC, grant these verbs explicitly; node metrics and inventory are cluster-scoped. If Metrics API is absent or denied, native node status and inventory, workload discovery, events, logs, and health tools continue working. See [node observability](node-observability.md) for sample semantics and deferred telemetry.
 
 Agent and admission limits must be positive and within built-in safety caps. Startup fails on invalid values. Configure both price variables together; configuring a per-investigation or daily cost ceiling without both prices also fails startup. When prices are absent, token limits still apply and findings report cost accounting as `unknown_disabled` rather than inventing a cost.
 

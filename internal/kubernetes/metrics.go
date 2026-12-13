@@ -95,9 +95,9 @@ type resourceUtilizationResult struct {
 }
 
 type workloadIdentity struct {
-	Kind      string
-	Namespace string
-	Name      string
+	Kind      string `json:"kind"`
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
 }
 
 func (c *Client) getResourceUtilization(ctx context.Context, args utilizationArgs) (resourceUtilizationResult, error) {
