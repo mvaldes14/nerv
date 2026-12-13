@@ -29,8 +29,8 @@ func NewFixtureMode(metricsUnavailable bool) *kube.Client {
 
 func NewFixtureForScenario(metricsUnavailable, rbacDenied, metricsEmpty bool) *kube.Client {
 	pods := []runtime.Object{
-		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "atlas-api-0", Namespace: "apps", Labels: map[string]string{"app": "atlas"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "api", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: quantity("100m"), corev1.ResourceMemory: quantity("64Mi")}, Limits: corev1.ResourceList{corev1.ResourceCPU: quantity("500m"), corev1.ResourceMemory: quantity("256Mi")}}}}}, Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "api", RestartCount: 5, LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "OOMKilled", ExitCode: 137, FinishedAt: metav1.NewTime(time.Now().Add(-time.Minute))}}, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}}}},
-		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "atlas-api-1", Namespace: "apps", Labels: map[string]string{"app": "atlas"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "api"}}}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "atlas-api-0", Namespace: "apps", Labels: map[string]string{"app": "atlas"}}, Spec: corev1.PodSpec{NodeName: "node-2", Containers: []corev1.Container{{Name: "api", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: quantity("100m"), corev1.ResourceMemory: quantity("64Mi")}, Limits: corev1.ResourceList{corev1.ResourceCPU: quantity("500m"), corev1.ResourceMemory: quantity("256Mi")}}}}}, Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "api", RestartCount: 5, LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "OOMKilled", ExitCode: 137, FinishedAt: metav1.NewTime(time.Now().Add(-time.Minute))}}, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "atlas-api-1", Namespace: "apps", Labels: map[string]string{"app": "atlas"}}, Spec: corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "api"}}}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker-pending", Namespace: "apps"}, Status: corev1.PodStatus{Phase: corev1.PodPending}},
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "cache", Namespace: "apps"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "api"}}}, Status: corev1.PodStatus{Phase: corev1.PodRunning}},
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "external", Namespace: "other"}, Status: corev1.PodStatus{Phase: corev1.PodRunning}},
@@ -42,7 +42,19 @@ func NewFixtureForScenario(metricsUnavailable, rbacDenied, metricsEmpty bool) *k
 	metricsGVR := schema.GroupVersionResource{Group: "metrics.k8s.io", Version: "v1beta1", Resource: "pods"}
 	fluxGVR := schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
 	scheme := runtime.NewScheme()
-	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{metricsGVR: "PodMetricsList", fluxGVR: "HelmReleaseList"})
+	nodeMetricsGVR := schema.GroupVersionResource{Group: "metrics.k8s.io", Version: "v1beta1", Resource: "nodes"}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{metricsGVR: "PodMetricsList", nodeMetricsGVR: "NodeMetricsList", fluxGVR: "HelmReleaseList"})
+	if !metricsEmpty {
+		for _, sample := range []struct{ name, cpu, memory string }{{"node-1", "1250m", "3Gi"}, {"node-2", "250m", "1Gi"}} {
+			o := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "metrics.k8s.io/v1beta1", "kind": "NodeMetrics", "metadata": map[string]any{"name": sample.name},
+				"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "window": "30s", "usage": map[string]any{"cpu": sample.cpu, "memory": sample.memory},
+			}}
+			if err := dyn.Tracker().Create(nodeMetricsGVR, o, ""); err != nil {
+				panic(err)
+			}
+		}
+	}
 	for _, m := range []struct{ name, ns, cpu, memory string }{{"atlas-api-0", "apps", "250m", "128Mi"}, {"atlas-api-1", "apps", "80m", "96Mi"}, {"cache", "apps", "20m", "32Mi"}} {
 		if metricsEmpty {
 			break

@@ -93,7 +93,7 @@ Model receives only explicit typed read operations:
 - list attached Kubernetes Events or recent namespace-wide or cluster-wide Warning events
 - current and previous Pod logs
 - Pod owner chain
-- get Node status summary
+- [discover Nodes, inspect readiness, pressure and configured capacity, and query optional Node Metrics API samples](node-observability.md); filter Pod discovery by assigned node
 - list and inspect Flux Kustomizations, HelmReleases, GitRepositories, and HelmRepositories
 - trace a Service through EndpointSlices to selector-matched Pods
 

@@ -13,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	kvalidation "k8s.io/apimachinery/pkg/util/validation"
 
@@ -56,10 +57,10 @@ func (c *Client) Definitions() []investigation.ToolDefinition {
 		{Type: "function", Function: investigation.ToolFunction{Name: "list_missing_resource_config", Description: "Use to find regular Pod containers missing any CPU/memory request or limit; no metrics or workload discovery prerequisite. Explicit zero differs from absent configuration. matched_count is total matching containers if count_complete=true; returned_count is the number of detail rows, never greater than matched_count, even when truncated. Report observed names and missing fields; do not claim these are distinct controllers. A complete count can be answered even if detail rows are bounded.", Strict: true, Parameters: objectSchema(map[string]any{
 			"namespace": stringField(253, "Exact namespace, or empty for all namespaces."), "label_selector": stringField(1024, "Kubernetes label selector; empty for no filter. Do not invent selectors."), "name_contains": stringField(253, "Case-insensitive substring of Pod name or label values; empty for no filter."), "limit": map[string]any{"description": "Maximum matching container detail rows, not the total count.", "type": "integer", "minimum": 1, "maximum": maxDiscoveryItems},
 		}, "namespace", "label_selector", "name_contains", "limit")}},
-		{Type: "function", Function: investigation.ToolFunction{Name: "list_workloads", Description: "Use for current scoped workload counts, discovery or Pod status, not CPU/memory usage or historical counts. For counts set include_items=false; matched_count is exact if count_complete=true regardless of detail truncation. For discovery use include_items=true. Running and Ready are distinct; not_ready excludes Succeeded Pods. For kind=pod,pod_status=restarting, min_restarts=0 finds Pods with currently restarting containers; positive min_restarts filters cumulative restartCount plus latest termination time within the window (max 86400 seconds). It does not count restarts during that interval. With pod_status=all a positive threshold filters cumulative counts only, not time. Zero matches apply only to the exact filter. Do not relax the threshold or window to infer absence. A complete scoped result is sufficient for its count or list; inspect named Pods only if causes or detail are requested.", Strict: true, Parameters: objectSchema(map[string]any{
-			"namespace": stringField(253, "Exact namespace, or empty for all namespaces."), "kind": map[string]any{"description": "Choose the requested resource kind; all includes Pods and controllers, so do not use all for Pod counts.", "type": "string", "enum": []string{"all", "pod", "deployment", "statefulset", "daemonset"}}, "label_selector": stringField(1024, "Kubernetes label selector; empty for no filter. Do not invent selectors."), "name_contains": stringField(253, "Case-insensitive substring of resource names or label values; empty for no filter."), "pod_status": map[string]any{"description": "Pod-only filter; running is phase, ready is Ready condition; not_ready excludes succeeded Pods. Use all for non-Pod kinds.", "type": "string", "enum": []string{"all", "running", "ready", "pending", "restarting", "pending_or_restarting", "failed", "not_ready"}}, "min_restarts": map[string]any{"description": "Set 0 to disable the cumulative threshold, or a positive minimum cumulative restart count (kind=pod; supply a positive restart_window_seconds). With restarting or pending_or_restarting, threshold plus latest termination time defines restarting; with all, threshold only. Other statuses ignore the threshold.", "type": "integer", "minimum": 0, "maximum": 1000000}, "restart_window_seconds": map[string]any{"description": "Seconds since latest termination, not an interval restart count. Set 0 to disable the window when no threshold is needed; otherwise use 1-86400. The window applies only to the restarting branch of restarting or pending_or_restarting.", "type": "integer", "minimum": 0, "maximum": 86400}, "include_items": map[string]any{"description": "False for a count; true only if names or status details are needed.", "type": "boolean"}, "limit": map[string]any{"description": "Maximum returned detail rows, not the total match count; use 1 for count-only requests.", "type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": maxBytesField,
-		}, "namespace", "kind", "label_selector", "name_contains", "pod_status", "min_restarts", "restart_window_seconds", "include_items", "limit", "max_bytes")}},
-		{Type: "function", Function: investigation.ToolFunction{Name: "describe_resource", Description: "Use for current status, conditions, container state, termination reason or configured resources of one exact Pod, Deployment, StatefulSet, DaemonSet or Node. If the exact identity is supplied, call directly; otherwise discover with list_workloads. For Node prefer get_node. A not-found response is evidence of absence for that exact identity at observation time; no generic cluster scan needed. Use logs/events only if a specific diagnostic gap remains.", Strict: true, Parameters: objectSchema(map[string]any{
+		{Type: "function", Function: investigation.ToolFunction{Name: "list_workloads", Description: "Use for current scoped workload counts, discovery or Pod status, not CPU/memory usage or historical counts. For Pods assigned to one node, set kind=pod and node_name to the exact name; leave it empty for no node filter. Assignment is not proof of reachability. Pod rows include the immediate controlling workload; use get_owner_chain only if the top-level owner matters. For counts set include_items=false; matched_count is exact if count_complete=true regardless of detail truncation. For discovery use include_items=true. Running and Ready are distinct; not_ready excludes Succeeded Pods. For kind=pod,pod_status=restarting, min_restarts=0 finds Pods with currently restarting containers; positive min_restarts filters cumulative restartCount plus latest termination time within the window (max 86400 seconds). It does not count restarts during that interval. With pod_status=all a positive threshold filters cumulative counts only, not time. Zero matches apply only to the exact filter. Do not relax the threshold or window to infer absence. A complete scoped result is sufficient for its count or list; inspect named Pods only if causes or detail are requested.", Strict: true, Parameters: objectSchema(map[string]any{
+			"namespace": stringField(253, "Exact namespace, or empty for all namespaces."), "kind": map[string]any{"description": "Choose the requested resource kind; all includes Pods and controllers, so do not use all for Pod counts.", "type": "string", "enum": []string{"all", "pod", "deployment", "statefulset", "daemonset"}}, "label_selector": stringField(1024, "Kubernetes label selector; empty for no filter. Do not invent selectors."), "name_contains": stringField(253, "Case-insensitive substring of resource names or label values; empty for no filter."), "node_name": stringField(253, "Exact assigned Node name for kind=pod; empty for no filter."), "pod_status": map[string]any{"description": "Pod-only filter; running is phase, ready is Ready condition; not_ready excludes succeeded Pods. Use all for non-Pod kinds.", "type": "string", "enum": []string{"all", "running", "ready", "pending", "restarting", "pending_or_restarting", "failed", "not_ready"}}, "min_restarts": map[string]any{"description": "Set 0 to disable the cumulative threshold, or a positive minimum cumulative restart count (kind=pod; supply a positive restart_window_seconds). With restarting or pending_or_restarting, threshold plus latest termination time defines restarting; with all, threshold only. Other statuses ignore the threshold.", "type": "integer", "minimum": 0, "maximum": 1000000}, "restart_window_seconds": map[string]any{"description": "Seconds since latest termination, not an interval restart count. Set 0 to disable the window when no threshold is needed; otherwise use 1-86400. The window applies only to the restarting branch of restarting or pending_or_restarting.", "type": "integer", "minimum": 0, "maximum": 86400}, "include_items": map[string]any{"description": "False for a count; true only if names or status details are needed.", "type": "boolean"}, "limit": map[string]any{"description": "Maximum returned detail rows, not the total match count; use 1 for count-only requests.", "type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": maxBytesField,
+		}, "namespace", "kind", "label_selector", "name_contains", "node_name", "pod_status", "min_restarts", "restart_window_seconds", "include_items", "limit", "max_bytes")}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "describe_resource", Description: "Use for current status, conditions, container state, termination reason or configured resources of one exact Pod, Deployment, StatefulSet, DaemonSet or Node. If the exact identity is supplied, call directly; otherwise discover Pods and controllers with list_workloads or Nodes with list_nodes. For Node details prefer get_node. A not-found response is evidence of absence for that exact identity at observation time; no generic cluster scan needed. Use logs/events only if a specific diagnostic gap remains.", Strict: true, Parameters: objectSchema(map[string]any{
 			"kind": map[string]any{"description": "Exact Kubernetes resource kind; use Node only with an empty namespace.", "type": "string", "enum": []string{"Pod", "Deployment", "StatefulSet", "DaemonSet", "Node"}}, "namespace": stringField(253, "Exact namespace; empty only for Node."), "name": stringField(253, "Exact resource name, not a substring."), "max_bytes": maxBytesField,
 		}, "kind", "namespace", "name", "max_bytes")}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "list_events", Description: "Use for retained Kubernetes events attached to one exact named Pod, Deployment, StatefulSet, DaemonSet or Node. Useful for scheduling, rollout or container failure context, not a historical event archive. For warnings across a namespace or cluster use list_warning_events. Call after discovery only if identity is not already known; absence of events does not establish health or resolution.", Strict: true, Parameters: objectSchema(map[string]any{
@@ -68,7 +69,18 @@ func (c *Client) Definitions() []investigation.ToolDefinition {
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_pod_logs", Description: "Use for bounded current logs from one exact existing Pod and container when application messages are needed to explain symptoms. Discover with list_workloads only if identity is unknown. Use exact observed or supplied names, not controllers or wildcards; an empty container is valid only for default/single-container selection. Use get_previous_pod_logs for prior container instance. Reading logs does not execute commands or prove root cause by itself.", Strict: true, Parameters: logSchema(stringField, maxBytesField, maxTail)}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_previous_pod_logs", Description: "Use for bounded logs of the previous instance of an exact Pod/container, especially after a restart or crash. Discover only if identity is unknown; use exact observed or supplied names, with empty container only for default/single-container selection. Not a historical log archive; unavailable previous logs do not rule out failure. Use get_pod_logs for the current instance. No command execution.", Strict: true, Parameters: logSchema(stringField, maxBytesField, maxTail)}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "get_owner_chain", Description: "Use to resolve an exact Pod's owner chain (e.g. ReplicaSet to Deployment) when controller identity is needed. Not a workload inventory, health check, or resource usage query; skip if the owner is already known from retained evidence.", Strict: true, Parameters: objectSchema(map[string]any{"namespace": stringField(253, "Exact namespace of the target."), "name": stringField(253, "Exact Pod name, not controller name."), "max_bytes": maxBytesField}, "namespace", "name", "max_bytes")}},
-		{Type: "function", Function: investigation.ToolFunction{Name: "get_node", Description: "Use for current Kubernetes status and conditions of one exact named Node. For cluster-wide node counts or health use get_cluster_health. Does not provide current CPU/memory usage or historical node trends.", Strict: true, Parameters: objectSchema(map[string]any{"name": stringField(253, "Exact Node name."), "max_bytes": maxBytesField}, "name", "max_bytes")}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "get_node", Description: "Use for one exact Node's Kubernetes Ready and pressure conditions with timestamps, cordon status, taints, roles, versions, capacity and allocatable resources. Kubernetes Ready does not test host reachability. For inventory use list_nodes; for observed CPU and memory use get_node_metrics.", Strict: true, Parameters: objectSchema(map[string]any{"name": stringField(253, "Exact Node name."), "max_bytes": maxBytesField}, "name", "max_bytes")}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "list_nodes", Description: "Use for bounded Kubernetes node discovery and readiness counts without a cluster health scan. Counts apply to the supplied scope and are exact only when count_complete=true. Ready, NotReady and Unknown reflect Kubernetes Ready conditions, not host reachability. A cordon is separate from readiness. Capacity and allocatable are configured resources, not free space, usage or proof that a workload can schedule. Placement also depends on per-node requests, taints, affinity and storage constraints.", Strict: true, Parameters: objectSchema(map[string]any{
+			"name": stringField(253, "Exact Node name, or empty for all names."), "label_selector": stringField(1024, "Kubernetes node label selector, or empty for no label filter."),
+			"limit": map[string]any{"description": "Maximum node detail rows to return, not the count scan limit.", "type": "integer", "minimum": 1, "maximum": maxDiscoveryItems},
+		}, "name", "label_selector", "limit")}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "get_node_metrics", Description: "Use for an exact named Node's recent CPU and memory working set from the optional Kubernetes Metrics API. Includes raw capacity and allocatable denominators and utilization percentages. Capacity minus working set is not OS available memory or scheduling headroom. Not Pod usage, historical trends, filesystem, disk I/O or network measurements.", Strict: true, Parameters: objectSchema(map[string]any{
+			"name": map[string]any{"type": "string", "minLength": 1, "maxLength": 253, "description": "Exact, non-empty Node name."},
+		}, "name")}},
+		{Type: "function", Function: investigation.ToolFunction{Name: "list_node_metrics", Description: "Use for bounded cluster-wide comparisons of current node CPU or memory working set from the optional Kubernetes Metrics API. Choose absolute usage or percent of configured capacity. Fresh, rankable samples are sorted highest first before limiting detail; unrankable rows follow. ranking_complete means every eligible node was rankable and scans were complete, even if the returned ranking is only a prefix. Otherwise qualify top-N as observed among ranked nodes. Not Pod usage, OS available memory or historical trends.", Strict: true, Parameters: objectSchema(map[string]any{
+			"sort_by": map[string]any{"type": "string", "enum": nodeMetricSorts[:], "description": "Descending absolute CPU millicores or memory working-set bytes, or descending CPU or memory percent of configured capacity."},
+			"limit":   map[string]any{"description": "Maximum detail rows to return after sorting. Use the requested N for top-N comparisons.", "type": "integer", "minimum": 1, "maximum": maxDiscoveryItems},
+		}, "sort_by", "limit")}},
 		{Type: "function", Function: investigation.ToolFunction{Name: "list_flux_resources", Description: "Use to list Flux reconciliation status across a namespace or cluster. Set status=not_ready for non-ready objects. matched_count is exact if count_complete=true, even when details are truncated. A complete zero match answers whether any are not ready; do not re-list all objects or check cluster health just to confirm. For a specific object or reconciliation cause use describe_flux_resource.", Strict: true, Parameters: objectSchema(map[string]any{
 			"kind": map[string]any{"description": "Flux resource kind to list.", "type": "string", "enum": []string{"kustomization", "helmrelease", "gitrepository", "helmrepository"}}, "namespace": stringField(253, "Exact namespace, or empty for all namespaces."), "status": map[string]any{"description": "not_ready filters non-ready objects; all lists all statuses.", "type": "string", "enum": []string{"all", "not_ready"}}, "limit": map[string]any{"description": "Maximum returned detail rows, not the total match count.", "type": "integer", "minimum": 1, "maximum": maxDiscoveryItems}, "max_bytes": maxBytesField,
 		}, "kind", "namespace", "status", "limit", "max_bytes")}},
@@ -126,6 +138,7 @@ type listArgs struct {
 	Kind                 string `json:"kind"`
 	LabelSelector        string `json:"label_selector"`
 	NameContains         string `json:"name_contains"`
+	NodeName             string `json:"node_name"`
 	PodStatus            string `json:"pod_status"`
 	MinRestarts          int32  `json:"min_restarts"`
 	RestartWindowSeconds int64  `json:"restart_window_seconds"`
@@ -326,6 +339,14 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		if args.Kind != "pod" && (args.PodStatus != "all" || args.MinRestarts > 0 || args.RestartWindowSeconds > 0) {
 			return "", fmt.Errorf("Pod status and restart filters require kind=pod")
 		}
+		if args.NodeName != "" {
+			if args.Kind != "pod" {
+				return "", fmt.Errorf("node_name must be empty unless kind=pod")
+			}
+			if err := validateName("node", args.NodeName); err != nil {
+				return "", err
+			}
+		}
 		value, err := c.listWorkloads(ctx, args)
 		if err != nil {
 			return "", err
@@ -398,6 +419,8 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 			return "", err
 		}
 		return encodeToolOutput(value, args.MaxBytes)
+	case "list_nodes", "get_node_metrics", "list_node_metrics":
+		return c.executeNodeQuery(ctx, name, raw)
 	case "get_node":
 		args := nodeArgs{MaxBytes: c.defaultToolBytes()}
 		if err := decodeStrict(raw, &args); err != nil {
@@ -409,11 +432,11 @@ func (c *Client) execute(ctx context.Context, name, raw string) (string, error) 
 		if err := validateName("node", args.Name); err != nil {
 			return "", err
 		}
-		value, err := c.describeResourceValue(ctx, "", "Node", args.Name)
+		node, err := c.GetNode(ctx, args.Name)
 		if err != nil {
 			return "", err
 		}
-		return encodeToolOutput(value, args.MaxBytes)
+		return encodeToolOutput(describeNode(node), args.MaxBytes)
 	case "list_flux_resources":
 		args := fluxListArgs{Limit: 50, MaxBytes: c.defaultToolBytes()}
 		if err := decodeStrict(raw, &args); err != nil {
@@ -906,13 +929,21 @@ func (c *Client) listWorkloads(ctx context.Context, args listArgs) (workloadList
 	}
 	want := func(kind string) bool { return args.Kind == "all" || strings.EqualFold(args.Kind, kind) }
 	if want("pod") {
-		items, err := c.client.CoreV1().Pods(args.Namespace).List(ctx, metav1.ListOptions{LabelSelector: args.LabelSelector, Limit: queryLimit})
+		opts := metav1.ListOptions{LabelSelector: args.LabelSelector, Limit: queryLimit}
+		if args.NodeName != "" {
+			opts.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", args.NodeName).String()
+		}
+		items, err := c.client.CoreV1().Pods(args.Namespace).List(ctx, opts)
 		if err != nil {
 			return workloadListResult{}, err
 		}
 		markIncomplete(items.Continue)
 		for i := range items.Items {
 			pod := &items.Items[i]
+			// Also enforce the filter for clients that don't honor Pod field selectors.
+			if args.NodeName != "" && pod.Spec.NodeName != args.NodeName {
+				continue
+			}
 			ready := false
 			for _, condition := range pod.Status.Conditions {
 				if condition.Type == "Ready" && condition.Status == "True" {
@@ -924,7 +955,7 @@ func (c *Client) listWorkloads(ctx context.Context, args listArgs) (workloadList
 			if !matchesPodStatus(string(pod.Status.Phase), ready, restarts, currentlyRestarting, latestTermination, args.PodStatus, args.MinRestarts, time.Duration(args.RestartWindowSeconds)*time.Second, observedAt) {
 				continue
 			}
-			appendValue("Pod", pod.Name, pod.Labels, map[string]any{"name": pod.Name, "namespace": pod.Namespace, "phase": pod.Status.Phase, "ready": ready, "restarts": restarts, "currently_restarting": currentlyRestarting, "containers": containers, "node": pod.Spec.NodeName})
+			appendValue("Pod", pod.Name, pod.Labels, map[string]any{"name": pod.Name, "namespace": pod.Namespace, "phase": pod.Status.Phase, "ready": ready, "restarts": restarts, "currently_restarting": currentlyRestarting, "containers": containers, "node": pod.Spec.NodeName, "workload": workloadForPod(pod, nil)})
 		}
 	}
 	if want("deployment") {

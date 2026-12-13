@@ -652,6 +652,27 @@
         "must_mention_not_found": true,
         "must_not_claim_healthy": true
       }
+    },
+    {
+      "id": "node-readiness-inventory",
+      "question": "How many nodes does Kubernetes report as Ready, and which node is NotReady?",
+      "tool": "list_nodes",
+      "arguments": {"name": "", "label_selector": "", "limit": 20},
+      "assert": {"count_complete": true, "contains": ["\"ready_count\":1", "\"not_ready_count\":1", "\"name\":\"node-2\",\"readiness\":\"NotReady\""]}
+    },
+    {
+      "id": "node-cpu-leader",
+      "question": "Which Kubernetes node is currently using the most CPU, and how many millicores is it using?",
+      "tool": "list_node_metrics",
+      "arguments": {"sort_by": "cpu_usage", "limit": 1},
+      "assert": {"count_complete": true, "exact_numbers": [1250], "contains": ["\"fresh_node_count\":2", "\"ranking_complete\":true", "\"cpu_millicores\":1250", "\"rank\":1"]}
+    },
+    {
+      "id": "node-workload-discovery",
+      "question": "Which Pods are assigned to node-2 in the apps namespace?",
+      "tool": "list_workloads",
+      "arguments": {"namespace": "apps", "kind": "pod", "node_name": "node-2", "include_items": true, "limit": 20},
+      "assert": {"matched_count": 1, "count_complete": true, "identity": "apps/atlas-api-0", "forbidden_identities": ["apps/atlas-api-1"]}
     }
   ],
   "control_questions": [
