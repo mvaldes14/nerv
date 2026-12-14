@@ -6,32 +6,40 @@
   Durable incident investigation for Kubernetes.
 </p>
 
-NERV runs inside a cluster, accepts questions and alerts, autonomously detects sustained Kubernetes failures, gathers evidence, and records each investigation in PostgreSQL. DBOS checkpoints the workflow so it can resume after a restart instead of repeating completed work.
+NERV investigates Kubernetes failures from inside your cluster. Ask a question in the console or CLI, send an Alertmanager webhook, or let NERV detect sustained Pod, workload, and optional Flux reconciliation failures.
 
-NERV keeps investigation access read-only. It can notify operators and execute human-approved remediation through either a least-privilege GitOps pull request or an optional Kubernetes-native executor (disabled by default) for scaling and rolling restarts. Kubernetes-native writes remain separate from model tools and require dedicated narrow RBAC.
+## Investigate a rollout
+
+> Why is checkout restarting after the rollout?
+
+In this example, NERV compares the new Deployment revision with the previous one and checks the failed containers’ logs. Both pods report a missing environment variable. The finding identifies the missing Secret reference and suggests how to verify the fix.
+
+![Investigation with the checkout diagnosis, recommended action, and export controls](assets/history.png)
+
+The screenshots use sample data. To try your own investigation, open **Investigate** and optionally specify a namespace, resource kind, and name. **History** keeps manual questions, including CLI requests. **Incidents** collects alerts and detector investigations.
+
+<details>
+<summary>See the investigation form</summary>
+
+![Investigate tab with a question about the checkout rollout](assets/investigate.png)
+
+</details>
+
+Add Markdown **Notes** to keep operator observations separate from the model’s findings. Export the record as Markdown with Obsidian frontmatter or as JSON. Incomplete investigations are marked as partial.
+
+## Monitor usage
+
+Check **Dashboard** for the remaining UTC daily token budget, active investigations, and effective configuration. Activity counts cover retained history. Model and tool rankings cover seven UTC calendar days. Tool token estimates reflect retained evidence size, so use the model table for recorded token totals.
+
+![Dashboard showing daily token consumption, investigation activity, and model usage](assets/dashboard.png)
 
 ## How it works
 
-NERV starts the same investigation workflow from two inputs:
+DBOS checkpoints model rounds and tool executions in PostgreSQL so investigations can resume after a restart. Go validates read-only tool calls and enforces execution budgets. NERV stores findings and supporting evidence and can send Gotify notifications.
 
-- `POST /ask` for operator questions
-- `POST /alert` for Alertmanager-compatible webhooks
-- client-go informers for sustained Pod, workload, and optional Flux reconciliation failures
-- the embedded private operator UI at `/`
+Overlapping alerts and detector events can share an active incident when they identify the same failure. A completed investigation means NERV finished its analysis. Check the workload to confirm recovery.
 
-Every request runs through one bounded durable model/tool loop. NERV applies local `investigate` policy for operator questions, alerts, and autonomous detections. The model receives request context and approved read-only tool schemas, chooses whether to answer or collect evidence, and can correlate multiple tools. Go validates and executes tools, preserves evidence provenance and completeness, and enforces configured execution budgets. Each model round and tool execution is a DBOS checkpoint. NERV persists evidence, structured finding, budget accounting, and Gotify notification.
-
-```text
-question or alert
-       |
-       v
-  DBOS workflow ------> PostgreSQL
-       |
-       +----> Kubernetes API
-       +----> Agentgateway
-       +----> Gotify
-       +----> GitHub App (approved remediation PRs)
-```
+**Remediation requires human approval.** Review the proposed change and diff, then approve and execute in separate steps. The GitOps executor opens a pull request. The optional Kubernetes executor supports scaling and rolling restarts with dedicated RBAC and is disabled by default.
 
 See [docs/architecture.md](docs/architecture.md) for workflow and component details.
 
@@ -72,9 +80,7 @@ task db:up
 task run:serve
 ```
 
-Open `http://127.0.0.1:8080/` and enter `NERV_AUTH_TOKEN`. Operator panels remain hidden until token validation succeeds. The console provides **Dashboard**, **Investigate**, **History**, **Incidents**, and **Remediation**. Enter a question or choose a suggested prompt in Investigate, optionally target a Kubernetes resource, then select **Run Investigation**. Each submission is independent and opens the persisted investigation detail when the synchronous request returns. History contains manual investigations (including CLI), while Incidents contains alerts and detector investigations. If a request times out or loses connectivity, check History before retrying: the durable investigation may still be running. The UI keeps the token in browser `sessionStorage` for at most 30 minutes and calls only NERV HTTP APIs.
-
-Use **Notes** on any investigation detail to record observations and follow-ups in Markdown. Notes are separate from AI findings, included in exports, and deleted with the investigation.
+Open `http://127.0.0.1:8080/` and enter `NERV_AUTH_TOKEN`. Operator panels remain hidden until token validation succeeds. The UI keeps the token in browser `sessionStorage` for at most 30 minutes. If a request times out, check **History** before retrying. The workflow may still be running.
 
 Ask about a pod from the CLI:
 
@@ -98,11 +104,14 @@ PostgreSQL housekeeping is opt-in. Use `nerv retention status` to inspect the po
 | --- | --- |
 | `GET /healthz` | Process liveness |
 | `GET /readyz` | PostgreSQL readiness |
+| `GET /api/stats` | Read usage, activity, and effective configuration |
 | `POST /ask` | Run an investigation and return the finding |
 | `POST /alert` | Durably accept alerts and return workflow IDs |
 | `GET /investigations/filter-options` | Return source, status, namespace, and workload dropdown values |
 | `GET /investigations` | List incident history with bounded pagination and filters |
 | `GET /investigations/{id}` | Return incident metadata, status, finding, evidence, notifications, and operator notes |
+| `GET /investigations/{id}/export?format=markdown` | Download a snapshot. Use `format=json` for JSON |
+| `POST /investigations/{id}/cancel` | Stop a running investigation and release its admission lease |
 | `POST /investigations/{id}/notes` | Add a Markdown operator note |
 | `PUT / DELETE /investigations/{id}/notes/{noteID}` | Edit or delete an operator note |
 | `POST/GET /investigations/{id}/remediation-proposals` | Create or list bounded remediation proposals |
