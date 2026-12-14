@@ -32,7 +32,7 @@ func TestStructuredAnswerValidation(t *testing.T) {
 
 func TestAgentPromptDefinesGenericEvidenceAndSecurityRules(t *testing.T) {
 	prompt := agentSystemPrompt()
-	for _, want := range []string{"read-only", "untrusted", "supplied tools", "unexecuted action", "Ground factual claims", "completeness metadata", "Zero results", "Never invent", "multiple tools", "smallest useful scope", "return the finding immediately", "independently complete count", "uncertainty (array of strings", "unfinished headings", "capability is unavailable", "budget is limited", "evidence_used", "human-approved"} {
+	for _, want := range []string{"read-only", "untrusted", "supplied tools", "unexecuted action", "Ground claims", "completeness", "Zero proves absence", "Never invent", "distinct gap", "smallest useful scope", "stop when it sufficiently answers", "complete count", "uncertainty (array)", "No surrounding prose", "unavailable evidence", "budget limit", "evidence_used", "human approval", "Respect resource types", "never infer a type", "Node metrics are node-level"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt missing %q", want)
 		}
