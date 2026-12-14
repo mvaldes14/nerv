@@ -85,9 +85,9 @@ func TestAgentToolDefinitionsAreStrict(t *testing.T) {
 
 func TestResourceAndRestartDescriptionsPreserveMeasurementSemantics(t *testing.T) {
 	want := map[string][]string{
-		"get_resource_utilization": {"absolute Pod CPU and memory usage", "memory usage divided by positive configured memory limit", "Use this tool once for memory-limit risk"},
-		"rank_resource_usage":      {"absolute observed Pod or owning-workload", "not memory usage divided by its configured limit"},
-		"list_workloads":           {"cumulative restartCount", "latest termination time within the window", "does not count restarts during that interval", "Do not relax the threshold"},
+		"get_resource_utilization": {"Current Pod CPU/memory usage", "top five measured memory-limit ratios", "Not a ranking", "Missing limits are not zero usage"},
+		"rank_resource_usage":      {"Top-N current absolute CPU or memory usage", "Check complete and scan_complete", "Not limit ratios"},
+		"list_workloads":           {"count_complete=true", "zero applies only to the exact filter", "not interval restart counts"},
 	}
 	for _, tool := range NewWithClient(fake.NewClientset()).Definitions() {
 		phrases, ok := want[tool.Function.Name]
