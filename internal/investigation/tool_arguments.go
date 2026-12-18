@@ -181,6 +181,12 @@ func matchesArgumentSchema(value any, schema map[string]any) bool {
 	return true
 }
 
+// SupportsProviderSchema checks the same closed schema subset enforced by
+// registration and execution. Discovery uses it to omit incompatible tools.
+func SupportsProviderSchema(schema map[string]any) bool {
+	return schema["type"] == "object" && supportedToolSchema(schema, 0)
+}
+
 // supportedToolSchema is a deliberately small, closed subset for added
 // providers. Unknown constraints are rejected at registration, not ignored
 // by the execution validator. It is not used for the native tool schemas.
@@ -207,6 +213,10 @@ func supportedToolSchema(schema map[string]any, depth int) bool {
 		case "maxLength", "maxItems", "minimum", "maximum":
 			forType := map[string]string{"maxLength": "string", "maxItems": "array", "minimum": "integer", "maximum": "integer"}
 			n, ok := schemaNumber(value)
+			if raw, exact := value.(json.Number); exact {
+				_, err := raw.Int64()
+				ok = ok && err == nil
+			}
 			if !ok || typ != forType[key] || math.Trunc(n) != n || math.Abs(n) > (1<<53)-1 || (n < 0 && (key == "maxLength" || key == "maxItems")) {
 				return false
 			}

@@ -25,12 +25,7 @@ type agentToolStep func(context.Context, int, time.Duration, ToolCall) (<-chan d
 func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, client AgentLLM, req Request, decision Decision, trigger Evidence) (Generation, error) {
 	state, err := dbos.RunAsStep(ctx, func(context.Context) (agentLoopStart, error) {
 		state := agentLoopStart{StartedAt: time.Now().UTC(), Budget: s.agentBudget}
-		if s.tools != nil {
-			state.Definitions = s.tools.Definitions()
-		}
-		if registry, ok := s.tools.(*ToolRegistry); ok {
-			state.Bindings = registry.bindings()
-		}
+		state.Definitions, state.Bindings = toolCatalogSnapshot(s.tools)
 		return state, nil
 	}, dbos.WithStepName("agent-budget-start"))
 	if err != nil {
@@ -65,6 +60,17 @@ func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, c
 		}, dbos.WithStepName(fmt.Sprintf("execute-tool-%02d", ordinal)))
 	}
 	return s.runAgentLoopWithSteps(workflowSpan, req, decision, trigger, state, modelStep, toolStep)
+}
+
+func toolCatalogSnapshot(tools ToolExecutor) ([]ToolDefinition, map[string]toolBinding) {
+	if registry, ok := tools.(*ToolRegistry); ok {
+		snapshot := registry.snapshot()
+		return snapshot.definitionsCopy(), snapshot.bindings()
+	}
+	if tools != nil {
+		return tools.Definitions(), nil
+	}
+	return nil, nil
 }
 
 func executeCheckpointedTool(ctx context.Context, tools ToolExecutor, bindings map[string]toolBinding, call ToolCall) ToolResult {

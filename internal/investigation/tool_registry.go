@@ -32,12 +32,12 @@ type ToolProvider struct {
 	Executor  ToolExecutor
 }
 
-// ToolRegistry routes a fixed catalog. Provider-local names never appear as
-// unqualified aliases in the model catalog. Native names and order are retained.
+// ToolRegistry routes a fixed native catalog and optionally cached providers.
+// Provider-local names never appear as unqualified aliases in the model catalog.
 type ToolRegistry struct {
-	definitions []byte
-	entries     map[string]registeredTool
-	outputLimit int
+	definitions    []byte
+	entries        map[string]registeredTool
+	providerSource func() []*ToolRegistry
 }
 
 type toolBinding struct {
@@ -45,18 +45,19 @@ type toolBinding struct {
 }
 
 type registeredTool struct {
-	executor  ToolExecutor
-	localName string
-	binding   toolBinding
-	schema    map[string]any
-	native    bool
+	executor    ToolExecutor
+	localName   string
+	binding     toolBinding
+	schema      map[string]any
+	native      bool
+	outputLimit int
 }
 
 func NewToolRegistry(native ToolExecutor, maxOutputBytes int, providers ...ToolProvider) (*ToolRegistry, error) {
 	if maxOutputBytes < 256 {
 		return nil, fmt.Errorf("tool output limit must be at least 256 bytes")
 	}
-	r := &ToolRegistry{entries: make(map[string]registeredTool), outputLimit: maxOutputBytes}
+	r := &ToolRegistry{entries: make(map[string]registeredTool)}
 	var catalog []ToolDefinition
 	register := func(executor ToolExecutor, namespace, revision string, native bool) error {
 		for _, def := range executor.Definitions() {
@@ -84,13 +85,13 @@ func NewToolRegistry(native ToolExecutor, maxOutputBytes int, providers ...ToolP
 			if err := json.Unmarshal(encoded, &def); err != nil {
 				return fmt.Errorf("decode definition for %q: %w", alias, err)
 			}
-			if !native && (def.Function.Parameters["type"] != "object" || !supportedToolSchema(def.Function.Parameters, 0)) {
+			if !native && !SupportsProviderSchema(def.Function.Parameters) {
 				return fmt.Errorf("unsupported input schema for %q", alias)
 			}
 			// Include the alias, exact provider-local identity, schema, and
 			// operator-owned backend revision in a non-secret checkpoint digest.
 			identity := fmt.Sprintf("%s\x00%s\x00%s\x00%s", namespace, revision, local, encoded)
-			r.entries[alias] = registeredTool{executor: executor, localName: local, binding: toolBinding{Digest: fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))}, schema: def.Function.Parameters, native: native}
+			r.entries[alias] = registeredTool{executor: executor, localName: local, binding: toolBinding{Digest: fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))}, schema: def.Function.Parameters, native: native, outputLimit: maxOutputBytes}
 			catalog = append(catalog, def)
 		}
 		return nil
@@ -118,7 +119,49 @@ func NewToolRegistry(native ToolExecutor, maxOutputBytes int, providers ...ToolP
 	return r, nil
 }
 
+// WithProviderSource adds immutable provider-only registries from a local cache.
+// The source must be non-blocking and must not return duplicate aliases.
+func (r *ToolRegistry) WithProviderSource(source func() []*ToolRegistry) *ToolRegistry {
+	copy := *r
+	copy.providerSource = source
+	return &copy
+}
+
+func (r *ToolRegistry) snapshot() *ToolRegistry {
+	if r.providerSource == nil {
+		return r
+	}
+	providers := r.providerSource()
+	if len(providers) == 0 {
+		return r
+	}
+	merged := &ToolRegistry{entries: make(map[string]registeredTool)}
+	for k, entry := range r.entries {
+		merged.entries[k] = entry
+	}
+	defs := r.definitionsCopy()
+	for _, provider := range providers {
+		for _, def := range provider.definitionsCopy() {
+			alias := def.Function.Name
+			entry, exists := provider.entries[alias]
+			if !exists || entry.native {
+				continue
+			}
+			if _, duplicate := merged.entries[alias]; !duplicate {
+				merged.entries[alias] = entry
+				defs = append(defs, def)
+			}
+		}
+	}
+	merged.definitions, _ = json.Marshal(defs) // Copied from validated catalogs.
+	return merged
+}
+
 func (r *ToolRegistry) Definitions() []ToolDefinition {
+	return r.snapshot().definitionsCopy()
+}
+
+func (r *ToolRegistry) definitionsCopy() []ToolDefinition {
 	var definitions []ToolDefinition
 	_ = json.Unmarshal(r.definitions, &definitions) // Built by NewToolRegistry.
 	return definitions
@@ -133,10 +176,15 @@ func (r *ToolRegistry) bindings() map[string]toolBinding {
 }
 
 func (r *ToolRegistry) Execute(ctx context.Context, call ToolCall) ToolResult {
-	return r.executeBound(ctx, call, r.entries[call.Function.Name].binding, false)
+	snapshot := r.snapshot()
+	return snapshot.executeBound(ctx, call, snapshot.entries[call.Function.Name].binding, false)
 }
 
 func (r *ToolRegistry) executeBound(ctx context.Context, call ToolCall, binding toolBinding, legacy bool) ToolResult {
+	// Only a pending added-provider call needs the current catalog.
+	if !legacy && strings.HasPrefix(call.Function.Name, addedToolPrefix) {
+		r = r.snapshot()
+	}
 	entry, ok := r.entries[call.Function.Name]
 	if !ok || (legacy && !entry.native) || (!legacy && (binding.Digest == "" || entry.binding != binding)) {
 		return failedProviderTool(call, EvidenceUnavailable, "dispatch", "tool_binding_unavailable")
@@ -188,7 +236,7 @@ func (r *ToolRegistry) executeAdded(ctx context.Context, call ToolCall, entry re
 		}
 		return failedProviderTool(call, outcome, "execute", "tool_provider_failure")
 	}
-	if len(reply.Content) > r.outputLimit {
+	if len(reply.Content) > entry.outputLimit {
 		return failedProviderTool(call, EvidenceUnavailable, "normalize", "tool_output_limit")
 	}
 	var compact bytes.Buffer
@@ -199,7 +247,7 @@ func (r *ToolRegistry) executeAdded(ctx context.Context, call ToolCall, entry re
 	// Put provider data in an opaque string. Its status fields are not NERV
 	// outcomes, and its resource identities do not prove Kubernetes state.
 	content, _ := json.Marshal(map[string]any{"ok": true, "result": map[string]string{"observation": compact.String()}})
-	if len(content) > r.outputLimit {
+	if len(content) > entry.outputLimit {
 		return failedProviderTool(call, EvidenceUnavailable, "normalize", "tool_output_limit")
 	}
 	return ToolResult{CallID: call.ID, Name: call.Function.Name, Content: string(content), Outcome: EvidenceSuccess}

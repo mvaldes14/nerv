@@ -66,6 +66,7 @@ type Config struct {
 	Retention                      Retention
 	Remediation                    remediation.Config
 	GitHubApp                      githubapp.Config
+	MCPEnabled                     bool
 	MCPServers                     map[string]MCPServer
 }
 

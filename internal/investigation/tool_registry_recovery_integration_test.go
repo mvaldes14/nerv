@@ -62,7 +62,8 @@ func TestToolRegistryResumesInvestigationCheckpoints(t *testing.T) {
 				remoteCalls.Add(1)
 				return providerTestSuccess(call, `{"unexpected":true}`)
 			})
-			registry := testRegistry(t, native, 1024, ToolProvider{Namespace: "obs", Revision: "changed-route", Executor: remote})
+			remoteRegistry := testRegistry(t, nil, 1024, ToolProvider{Namespace: "obs", Revision: "changed-route", Executor: remote})
+			registry := testRegistry(t, native, 1024).WithProviderSource(func() []*ToolRegistry { return []*ToolRegistry{remoteRegistry} })
 			ctxDBOS, _ := launchToolRecoveryWorkflow(t, databaseURL, workflowID, registry, func(_ context.Context, request AgentRequest) (AgentResponse, error) {
 				modelCalls.Add(1)
 				return toolRecoveryReply(mode, request), nil
@@ -123,7 +124,8 @@ func runToolRecoveryChild(t *testing.T, databaseURL, mode, id string) {
 	})
 	var tools ToolExecutor = catalog // No bindings: the production legacy checkpoint format.
 	if mode == "provider-drift" {
-		tools = testRegistry(t, nil, 1024, ToolProvider{Namespace: "obs", Revision: "original-route", Executor: catalog})
+		remoteRegistry := testRegistry(t, nil, 1024, ToolProvider{Namespace: "obs", Revision: "original-route", Executor: catalog})
+		tools = testRegistry(t, nil, 1024).WithProviderSource(func() []*ToolRegistry { return []*ToolRegistry{remoteRegistry} })
 	}
 	ctx, workflow := launchToolRecoveryWorkflow(t, databaseURL, id, tools, func(_ context.Context, request AgentRequest) (AgentResponse, error) {
 		return toolRecoveryReply(mode, request), nil
