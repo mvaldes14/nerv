@@ -17,6 +17,7 @@ type agentLoopStart struct {
 	Budget      AgentBudget            `json:"budget"`
 	Definitions []ToolDefinition       `json:"definitions"`
 	Bindings    map[string]toolBinding `json:"tool_bindings,omitempty"`
+	Progressive bool                   `json:"progressive_discovery,omitempty"`
 }
 
 type agentModelStep func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error)
@@ -26,6 +27,9 @@ func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, c
 	state, err := dbos.RunAsStep(ctx, func(context.Context) (agentLoopStart, error) {
 		state := agentLoopStart{StartedAt: time.Now().UTC(), Budget: s.agentBudget}
 		state.Definitions, state.Bindings = toolCatalogSnapshot(s.tools)
+		// Missing flag means an older checkpoint: replay the original loop
+		// behavior, including tool ordinals and model request shapes.
+		state.Progressive = hasAddedTools(state.Definitions) && state.Budget.MaxRounds >= 3 && state.Budget.MaxToolCalls >= 2
 		return state, nil
 	}, dbos.WithStepName("agent-budget-start"))
 	if err != nil {
@@ -120,12 +124,14 @@ func requestMode(synthesisLocked, toolsAvailable bool) string {
 	return "tool_enabled"
 }
 
+const invalidInputEstimate = int(^uint(0)>>1) / 2
+
 func estimateRequestTokens(request AgentRequest) int {
 	encoded, err := json.Marshal(request)
 	if err != nil {
 		// Return a large sentinel that fails budget checks without overflowing
 		// when the synthesis reserve is added or the estimate is subtracted.
-		return int(^uint(0)>>1) / 2
+		return invalidInputEstimate
 	}
 	// JSON byte count is a conservative, provider-independent approximation.
 	// Include per-message framing overhead; actual usage remains authoritative.
@@ -134,7 +140,23 @@ func estimateRequestTokens(request AgentRequest) int {
 
 func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Request, decision Decision, trigger Evidence, state agentLoopStart, modelStep agentModelStep, toolStep agentToolStep) (generation Generation, loopErr error) {
 	startedAt, limits, definitions := state.StartedAt, state.Budget, state.Definitions
-	systemPrompt := agentSystemPrompt()
+	progressive := state.Progressive
+	systemPrompt := agentSystemPromptWithSufficiency(progressive)
+	var active []ToolDefinition
+	var previousEstimate collectionEstimate
+	var executionAttempts int
+	var catalog string
+	var minimumCollectionOutput int
+	collectionReserve := limits.FinalAnswerTokenReserve
+	if progressive {
+		// Reserve covers total synthesis input + output. Do not treat it as
+		// all output, or budget the collection transcript twice.
+		systemPrompt += progressiveCollectionInstruction + evidenceSufficiencyInstruction
+		catalog = discoveryCatalog(definitions)
+		minimumCollectionOutput = 128 // Leave room to emit usable tool arguments.
+		minimum, _, _, _ := buildCompactSynthesis(req, decision, trigger, nil, limits.MaxTokens, true)
+		collectionReserve = max(collectionReserve, estimateRequestTokens(minimum)+compactSynthesisOutputFloor)
+	}
 	agentCtx, agentSpan := telemetry.StartAgent(workflowSpan, s.agentProvider, s.agentModel, limits.MaxRounds, limits.MaxToolCalls, limits.MaxTokens)
 	messages := []AgentMessage{
 		{Role: "system", Content: systemPrompt},
@@ -232,30 +254,44 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		}
 		remainingTokens := limits.MaxTokens - budget.TotalTokens
 		tools := definitions
+		if progressive {
+			tools = append([]ToolDefinition(nil), active...)
+			if round+1 < limits.MaxRounds && budget.ToolCallsUsed+1 < limits.MaxToolCalls {
+				tools = append(tools, discoveryTool())
+			}
+		}
 		toolChoice := any("auto")
 		// Keep final configured round for interpreting evidence. A tool call here
 		// would leave results with no model turn to synthesize them.
-		toolsAvailable := round < limits.MaxRounds && !synthesisLocked && budget.ToolCallsUsed < limits.MaxToolCalls
+		toolsAvailable := round < limits.MaxRounds && !synthesisLocked && budget.ToolCallsUsed < limits.MaxToolCalls && (!progressive || len(tools) > 0)
 		if !toolsAvailable {
 			tools = nil
 			toolChoice = "none"
-			if !synthesisLocked {
+			if !synthesisLocked && !progressive {
 				messages = append(messages, AgentMessage{Role: "user", Content: "Tool execution is finished. Return the required complete structured finding now using only collected evidence. Do not generate evidence provenance; state capability gaps and uncertainty explicitly, and do not request more tools."})
 			}
 		}
 		request := AgentRequest{Messages: messages, Tools: tools, ToolChoice: toolChoice}
+		if toolsAvailable && progressive && hasToolDefinition(tools, discoveryToolName) {
+			request.Messages = append([]AgentMessage(nil), messages...)
+			request.Messages[0].Content += catalog
+		}
 		if !toolsAvailable {
 			// Collection and final finding synthesis are separate provider-neutral
 			// phases. Never combine native tool definitions with final JSON schema.
-			request.ResponseFormat = findingResponseFormat()
+			request.ResponseFormat = findingSchema(progressive)
 		}
-		inputEstimate := estimateRequestTokens(request)
-		if toolsAvailable && remainingTokens <= inputEstimate+limits.FinalAnswerTokenReserve {
-			// Preserve configured output budget for a structured finding.
+		rawEstimate := estimateRequestTokens(request)
+		inputEstimate := rawEstimate
+		if progressive && toolsAvailable {
+			inputEstimate = previousEstimate.input(request, rawEstimate)
+		}
+		if toolsAvailable && remainingTokens <= inputEstimate+collectionReserve+minimumCollectionOutput {
+			// Preserve token headroom for a structured finding.
 			toolsAvailable = false
 			// Replace the tool-call transcript and tool schemas with a compact
 			// synthesis request. Whole evidence records only; never clip JSON.
-			request, synthesisEvidence, synthesisTools, synthesisOrdinals = compactSynthesisRequest(req, decision, trigger, evidence, remainingTokens)
+			request, synthesisEvidence, synthesisTools, synthesisOrdinals = buildCompactSynthesis(req, decision, trigger, evidence, remainingTokens, progressive)
 			recordSynthesisTransition(&budget, "token_reserve", len(evidence), synthesisOrdinals)
 			if len(toolsUsed) > 0 && len(synthesisTools) == 0 {
 				return stop("token_limit"), nil
@@ -264,8 +300,8 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			budget.SynthesisCompactions++
 			messages = request.Messages
 			inputEstimate = estimateRequestTokens(request)
-		} else if !toolsAvailable && !synthesisLocked && remainingTokens <= inputEstimate {
-			request, synthesisEvidence, synthesisTools, synthesisOrdinals = compactSynthesisRequest(req, decision, trigger, evidence, remainingTokens)
+		} else if !toolsAvailable && !synthesisLocked && (progressive || remainingTokens <= inputEstimate) {
+			request, synthesisEvidence, synthesisTools, synthesisOrdinals = buildCompactSynthesis(req, decision, trigger, evidence, remainingTokens, progressive)
 			recordSynthesisTransition(&budget, "synthesis_round", len(evidence), synthesisOrdinals)
 			if len(toolsUsed) > 0 && len(synthesisTools) == 0 {
 				return stop("token_limit"), nil
@@ -278,7 +314,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		budget.LastInputEstimate = inputEstimate
 		maxOutputTokens := remainingTokens - inputEstimate
 		if toolsAvailable {
-			maxOutputTokens -= limits.FinalAnswerTokenReserve
+			maxOutputTokens -= collectionReserve
 		}
 		if maxOutputTokens <= 0 {
 			return stop("token_limit"), nil
@@ -333,6 +369,11 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			NativeToolResultBytes: nativeToolBytes, MessageBytes: messageBytes, ToolDefinitionBytes: toolDefinitionBytes,
 			CompactedSynthesisEvidenceBytes: compactedEvidenceBytes, ResponseSchemaBytes: responseSchemaBytes, RetryReason: retryReason,
 		})
+		if progressive && toolsAvailable && !response.FallbackUsed {
+			previousEstimate = collectionEstimate{collectionToolKey(request), rawEstimate, response.Usage.InputTokens}
+		} else {
+			previousEstimate = collectionEstimate{}
+		}
 		budget.InputTokens += response.Usage.InputTokens
 		budget.OutputTokens += response.Usage.OutputTokens
 		budget.ModelAttempts += max(response.Attempts, 1)
@@ -371,6 +412,20 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				visibleEvidence, visibleTools = synthesisEvidence, synthesisTools
 			}
 			answer, parseErr := parseFinding(response.Message.Content)
+			if parseErr == nil && progressive {
+				switch {
+				case answer.EvidenceSufficient == nil:
+					parseErr = fmt.Errorf("finding must include evidence_sufficient")
+				case len(visibleTools) == 0 && *answer.EvidenceSufficient:
+					parseErr = fmt.Errorf("no usable observations support a sufficient finding")
+				case !*answer.EvidenceSufficient && !hasUncertainty(answer):
+					parseErr = fmt.Errorf("insufficient evidence requires an explicit uncertainty")
+				case !*answer.EvidenceSufficient && executionAttempts == 1 && toolsAvailable && round+1 < limits.MaxRounds && budget.ToolCallsUsed < limits.MaxToolCalls && len(active) > 0:
+					parseErr = fmt.Errorf("one attempt did not resolve the question; use a refined query or another relevant evidence source if available")
+				case !*answer.EvidenceSufficient && len(visibleTools) > 0 && (answer.Confidence == "medium" || answer.Confidence == "high"):
+					answer.Confidence = "low"
+				}
+			}
 			if parseErr == nil && len(visibleTools) == 0 {
 				answer.Confidence = "unknown"
 			}
@@ -390,7 +445,8 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			if parseErr == nil {
 				parseErr = validateEvidenceIntegrity(visibleEvidence, visibleTools)
 			}
-			if parseErr == nil && len(visibleTools) == 0 && (len(attemptedTools) > 0 || budget.ToolCallsUsed > 0) {
+			evidenceAttempted := len(attemptedTools) > 0 || len(evidence) > 0 || (!progressive && budget.ToolCallsUsed > 0)
+			if parseErr == nil && len(visibleTools) == 0 && evidenceAttempted {
 				parseErr = validateCapabilityGapFinding(answer)
 			}
 			if parseErr == nil {
@@ -416,10 +472,10 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			cost, accounting := calculateCost(limits, budget.InputTokens, budget.OutputTokens)
 			budget.CostUSD, budget.CostAccounting = cost, accounting
 			budget.Outcome = "answered"
-			if len(toolsUsed) == 0 && budget.ToolCallsUsed == 0 {
+			if len(toolsUsed) == 0 && !evidenceAttempted {
 				budget.Outcome = "inconclusive"
 				budget.StopReason = "no_evidence"
-			} else if len(toolsUsed) == 0 && budget.ToolCallsUsed > 0 {
+			} else if len(toolsUsed) == 0 {
 				budget.Outcome = "execution_failed"
 				budget.StopReason = "no_usable_evidence"
 				for _, item := range evidence {
@@ -432,6 +488,9 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 			} else if synthesisLocked && len(synthesisEvidence) != len(evidence) {
 				budget.Outcome = "inconclusive"
 				budget.StopReason = "synthesis_evidence_omitted"
+			} else if progressive && !*answer.EvidenceSufficient {
+				budget.Outcome = "inconclusive"
+				budget.StopReason = "insufficient_evidence"
 			}
 			return Generation{
 				Answer:            answer.Answer,
@@ -454,9 +513,13 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 		if len(calls) > 0 && !toolsAvailable {
 			return stop("tool_call_after_tools_disabled"), nil
 		}
-		if len(calls) > 0 && toolStep == nil {
+		if len(calls) > 0 && toolStep == nil && !progressive {
 			return Generation{}, fmt.Errorf("tool step is required when the model requests tools")
 		}
+		nextActive := active
+		activationSeen := false
+		discoveryCalls := map[string]bool{}
+		inactiveCalls := map[string]bool{}
 		for base := 0; base < len(calls); base += max(limits.ToolConcurrency, 1) {
 			end := min(base+max(limits.ToolConcurrency, 1), len(calls))
 			type pending struct {
@@ -477,17 +540,46 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				}
 				budget.ToolCallsUsed++
 				ordinal := budget.ToolCallsUsed
-				rejection := validateToolCallEnvelope(call, seenCallIDs, seenCalls)
+				localActivation := progressive && call.Function.Name == discoveryToolName
+				available := (allowedTools[call.Function.Name] || localActivation) && hasToolDefinition(request.Tools, call.Function.Name)
+				duplicates := seenCalls
+				if progressive && !available {
+					// An inactive call did not execute; allow identical arguments
+					// once the tool is activated, with a new call ID.
+					duplicates = inactiveCalls
+				} else if localActivation {
+					duplicates = discoveryCalls
+				}
+				rejection := validateToolCallEnvelope(call, seenCallIDs, duplicates)
 				if rejection != "" {
 					result := toolCallError(call, rejection)
 					batch = append(batch, pending{call: call, result: &result})
 					continue
 				}
-				if !allowedTools[call.Function.Name] || !hasToolDefinition(request.Tools, call.Function.Name) {
+				if !available {
 					result := toolCallError(call, "unknown or unapproved tool rejected")
 					batch = append(batch, pending{call: call, result: &result})
 					continue
 				}
+				if localActivation {
+					result := toolCallError(call, "only one activation per turn is allowed")
+					if !activationSeen {
+						activationSeen = true
+						// The model response, definitions and bindings are already
+						// checkpointed. Local activation is deterministic on replay.
+						selected, reply := activateTools(call, definitions)
+						result = reply
+						if selected != nil {
+							nextActive = selected
+						}
+					}
+					batch = append(batch, pending{call: call, result: &result})
+					continue
+				}
+				if toolStep == nil {
+					return Generation{}, fmt.Errorf("tool step is required when the model requests tools")
+				}
+				executionAttempts++
 				if !seenAttempts[call.Function.Name] {
 					seenAttempts[call.Function.Name] = true
 					attemptedTools = append(attemptedTools, call.Function.Name)
@@ -522,6 +614,10 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				if result.Name == "" {
 					result.Name = item.call.Function.Name
 				}
+				if progressive && item.call.Function.Name == discoveryToolName {
+					messages = append(messages, AgentMessage{Role: "tool", ToolCallID: result.CallID, Name: result.Name, Content: result.Content})
+					continue // Activation is protocol state, never evidence.
+				}
 				inferredOutcome := inferToolOutcome(result)
 				if result.Outcome == "" || (result.Outcome == EvidenceSuccess && inferredOutcome != EvidenceSuccess) {
 					result.Outcome = inferredOutcome
@@ -544,6 +640,7 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				}
 			}
 		}
+		active = nextActive
 	}
 	return stop("round_limit"), nil
 }
