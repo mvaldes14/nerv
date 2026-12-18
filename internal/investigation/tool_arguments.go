@@ -181,6 +181,79 @@ func matchesArgumentSchema(value any, schema map[string]any) bool {
 	return true
 }
 
+// supportedToolSchema is a deliberately small, closed subset for added
+// providers. Unknown constraints are rejected at registration, not ignored
+// by the execution validator. It is not used for the native tool schemas.
+func supportedToolSchema(schema map[string]any, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	typ, _ := schema["type"].(string)
+	for key, value := range schema {
+		switch key {
+		case "type":
+		case "description":
+			if _, ok := value.(string); !ok {
+				return false
+			}
+		case "properties", "required", "additionalProperties":
+			if typ != "object" {
+				return false
+			}
+		case "items":
+			if typ != "array" {
+				return false
+			}
+		case "maxLength", "maxItems", "minimum", "maximum":
+			forType := map[string]string{"maxLength": "string", "maxItems": "array", "minimum": "integer", "maximum": "integer"}
+			n, ok := schemaNumber(value)
+			if !ok || typ != forType[key] || math.Trunc(n) != n || math.Abs(n) > (1<<53)-1 || (n < 0 && (key == "maxLength" || key == "maxItems")) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	switch typ {
+	case "object":
+		properties, ok := schema["properties"].(map[string]any)
+		if !ok || schema["additionalProperties"] != false {
+			return false
+		}
+		for _, value := range properties {
+			child, ok := value.(map[string]any)
+			if !ok || !supportedToolSchema(child, depth+1) {
+				return false
+			}
+		}
+		if value, exists := schema["required"]; exists {
+			required, ok := value.([]any)
+			if !ok {
+				return false
+			}
+			seen := make(map[string]bool, len(required))
+			for _, entry := range required {
+				key, ok := entry.(string)
+				if !ok || seen[key] || properties[key] == nil {
+					return false
+				}
+				seen[key] = true
+			}
+		}
+	case "array":
+		items, ok := schema["items"].(map[string]any)
+		return ok && supportedToolSchema(items, depth+1)
+	case "integer":
+		min, hasMin := schemaNumber(schema["minimum"])
+		max, hasMax := schemaNumber(schema["maximum"])
+		return !hasMin || !hasMax || min <= max
+	case "string", "boolean":
+	default:
+		return false
+	}
+	return true
+}
+
 func schemaStrings(value any) []string {
 	switch items := value.(type) {
 	case []string:

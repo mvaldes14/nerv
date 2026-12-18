@@ -24,15 +24,32 @@ NERV is a Go service that runs inside Kubernetes. It uses DBOS for durable execu
 2. Start the workflow with a stable DBOS workflow ID.
 3. Persist the incident in the `nerv` PostgreSQL schema.
 4. Persist normalized trigger evidence and apply local `investigate` policy to every supported intake source.
-5. Start bounded agent loop with question, trigger evidence, optional target, strict read-only tool definitions, and structured finding schema.
+5. Start the bounded agent loop with the question, trigger evidence, optional target, and approved read-only tool definitions. Use a structured finding schema in synthesis.
 6. The model chooses tools from the approved definitions.
-7. Run each model round as deterministic DBOS step and validate every tool call. Unknown, malformed, unsafe, duplicate, and over-budget calls return bounded error results and never reach Kubernetes.
+7. Run each model round as a named DBOS step and validate tool calls. Unknown, malformed, unsafe, duplicate, and over-budget calls return bounded errors without reaching a provider.
 8. Run independent tool calls as named DBOS steps with concurrency cap, append results as untrusted tool messages, and persist tool evidence.
 9. Validate final findings against retained observations and observed quoted `namespace/name` identities. NERV owns tool provenance rather than asking the model to generate citation strings. Valid bounded structured partial results support qualified observations and independently complete counts, while failed or generic truncation envelopes do not. An explicit reviewer request still requires successful evidence. With no external reviewer, a rejected finding with usable evidence gets at most one compact final-answer repair without tool schemas or prior rejected candidates. Reject empty required text, malformed or oversized structured responses, and provider output-limit finishes, then retry within budget. Final punctuation alone is not a reliable indication of truncation.
 10. Stop deterministically on grounded structured finding or round, tool, token, time, model-output, or known-cost budget boundary.
 11. Persist finding, conditionally notify event-driven sources through Gotify, and mark incident complete or inconclusive.
 
 Completed model and tool steps replay from DBOS state after recovery instead of repeating external calls. Before upgrading from a release with external first-tool routing, drain active investigations: removing that durable step changes the workflow execution sequence. Historical finding metadata remains readable.
+
+## Tool providers (M1)
+
+`investigation.ToolRegistry` implements the existing `ToolExecutor` contract. NERV registers only native Kubernetes tools at startup; the second provider is an in-process test fixture. The registry preserves all native names, schema bytes, order, typed validation, defaults, bounds, and Kubernetes RBAC checks. There is no native-only prompt or model payload overhead. Added providers get aliases of the form `ext_<namespace>_<tool>`; invalid names, reserved native aliases, and collisions fail registration. The same model/tool loop handles every alias. No question classifier or deterministic tool selection is involved.
+
+The loop checks the call envelope and investigation allowlist, and enforces round, concurrency, timeout, token, and aggregate evidence budgets. The registry validates added-provider arguments against a small closed JSON Schema subset and forwards the canonical object. Unknown schema keywords fail catalog registration; added schemas do not advertise the model API's strict mode. Native schemas continue to use existing typed validators. Added-provider executors must honor cancellation, enforce read-only authorization, and bound reads at their own boundary. Before DBOS checkpoints the result, the registry verifies reply identity, normalizes failures to fixed classes, and caps both raw and encoded output. A successful added-provider result carries bounded JSON as untrusted observation text, not as NERV status fields or verified Kubernetes identity. Failed, malformed, or discarded content does not count as grounding. Provider-specific partial evidence remains out of scope for M1.
+
+`agent-budget-start` checkpoints the ordered definitions, budgets, and a binding digest per alias. The digest pins the provider namespace, exact tool name, model-facing definition, and non-secret backend/policy revision. The owner must change that revision when backend identity or execution policy changes. Resolution runs *inside* the existing `execute-tool-NN` step: a previously committed step replays without consulting the registry, while a pending tool whose binding changed returns unavailable instead of routing elsewhere. Older snapshots without bindings can only resume through the native catalog by exact legacy name. No step was added, removed, or renumbered for this milestone. A PostgreSQL integration test interrupts a process before tool step 2 commits and verifies legacy resume and new-format route drift.
+
+The added-provider path uses the existing tool span helper with bounded alias and failure labels; native instrumentation is unchanged. Dashboard tool usage still reflects retained evidence and estimated evidence tokens, not model-provider usage.
+
+### M2: MCP client integration (planned, not enabled)
+
+1. Keep MCP optional and disabled by default. NERV uses the operator-configured `mcp.servers` HTTPS Streamable HTTP routes and exact per-server allowlists. NERV calls MCP separately from Agentgateway inference, including when Agentgateway fronts the MCP server. The model cannot select endpoints or credentials. Use read-only credentials and server-side policy; protocol read-only annotations are advisory.
+2. Add bounded initialization and paginated `tools/list`, with a small expiring in-process catalog cache. Approve exact names before exposing aliases, cap descriptions and catalog sizes, and reject unsupported schemas rather than dropping constraints. Unavailable or expired catalogs must not block startup, readiness, or native tools.
+3. Execute `tools/call` under the tighter server/global deadline and bound bytes while reading, not after buffering. Propagate cancellation. Reject cross-origin credential forwarding and never dereference provider links. Normalize `isError`, protocol errors and supported text/structured observations without disclosing tokens or granting Kubernetes identity authority.
+4. Derive the provider revision from approved non-secret route and policy identity; pin approved schemas in the existing workflow checkpoint. Do not checkpoint auth, session IDs, or live clients. Catalog refreshes apply to new runs. Completed steps replay; pending calls under incompatible drift fail closed. Validate with a mock Streamable HTTP peer and PostgreSQL recovery tests before deciding on any production rollout.
 
 ## Deployment verification
 

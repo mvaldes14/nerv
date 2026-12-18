@@ -153,13 +153,18 @@ func buildService(ctx context.Context, cfg config.Config, postgres *store.Postgr
 		provider = client
 	}
 
-	var toolExecutor investigation.ToolExecutor
+	var nativeTools investigation.ToolExecutor
 	kubeClient, err := k8stools.New(cfg.Kubeconfig)
 	if err != nil {
 		logger.Warn("Kubernetes tools disabled", "error", err)
 	} else {
 		kubeClient.ConfigureAgentTools(cfg.AgentMaxToolOutputBytes, 1000)
-		toolExecutor = kubeClient
+		nativeTools = kubeClient
+	}
+	toolExecutor, err := investigation.NewToolRegistry(nativeTools, cfg.AgentMaxToolOutputBytes)
+	if err != nil {
+		cleanup()
+		return nil, nil, nil, nil, fmt.Errorf("register investigation tools: %w", err)
 	}
 
 	var notifier investigation.Notifier

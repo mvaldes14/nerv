@@ -105,8 +105,8 @@ func TestAgentLoopRecordsUnavailableExecutorAsAttempted(t *testing.T) {
 		}
 		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Kubernetes tools are unavailable; current workload state was not collected.","confidence":"unknown","uncertainty":["Workload state could not be observed."],"recommended_action":"Restore Kubernetes tool access.","evidence_used":["http.ask"]}`}, Usage: TokenUsage{TotalTokens: 1}}, nil
 	}
-	toolStep := func(context.Context, int, time.Duration, ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
-		return nil, nil
+	toolStep := func(ctx context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+		return completedTool(executeCheckpointedTool(ctx, service.tools, nil, call)), nil
 	}
 	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "check workloads"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "check workloads"}, testAgentState(defaultTestBudget()), modelStep, toolStep)
 	if err != nil {
