@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -27,9 +28,9 @@ import (
 const (
 	refreshInterval = 30 * time.Second
 	catalogTTL      = 2 * time.Minute
-	discoveryLimit  = 64 << 10 // Per response, including JSON-RPC or SSE framing.
-	maxPages        = 4
-	maxToolsPerPage = 64
+	initializeLimit = 64 << 10 // Includes JSON-RPC or SSE framing.
+	catalogLimit    = 4 << 20  // Combined tools/list bytes across all pages.
+	maxPages        = 32
 	maxSchemaBytes  = 2048
 	maxDescription  = 512
 )
@@ -144,7 +145,7 @@ func (s *server) run(ctx context.Context, logger *slog.Logger) {
 			if ctx.Err() == nil {
 				logDiscoveryFailure(logger, s.name, err)
 			}
-		} else if published := s.current.Load(); previous == nil || previous.stats != published.stats {
+		} else if published := s.current.Load(); published != nil && (previous == nil || previous.stats != published.stats) {
 			stats := published.stats
 			level, msg := slog.LevelInfo, "MCP catalog ready"
 			if stats.usable == 0 {
@@ -168,14 +169,14 @@ func (s *server) initialize(ctx context.Context, token string) (*session, error)
 		if token == "" {
 			reason = "missing_token"
 		}
-		return nil, &failure{stage: "credentials", reason: reason, kind: errRemote}
+		return nil, &failure{stage: "credentials", reason: reason}
 	}
 	conn := &session{client: s.client, endpoint: s.settings.URL, token: token, allowInsecureHTTP: s.settings.AllowInsecureHTTP}
 	result, err := conn.post(ctx, "initialize", map[string]any{
 		"protocolVersion": protocolVersion,
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]string{"name": "nerv", "version": "1"},
-	}, discoveryLimit)
+	}, initializeLimit)
 	if err != nil {
 		return nil, atStage("initialize", 0, err)
 	}
@@ -217,40 +218,37 @@ func (s *server) refresh(ctx context.Context, conn *session) error {
 	executor := &executor{conn: conn, timeout: s.timeout, limit: s.outputLimit, names: approved}
 	cursor := ""
 	listed := 0
+	remaining := catalogLimit
 	for pageNumber := 1; pageNumber <= maxPages; pageNumber++ {
 		params := map[string]string{}
 		if cursor != "" {
 			params["cursor"] = cursor
 		}
-		result, err := conn.post(ctx, "tools/list", params, discoveryLimit)
+		budgetExceeded := func() *failure {
+			return &failure{stage: "list_tools", page: pageNumber, reason: "catalog_byte_limit", limit: catalogLimit, kind: errLimit}
+		}
+		if remaining == 0 {
+			return budgetExceeded()
+		}
+		result, err := conn.postBounded(ctx, "tools/list", params, &remaining)
+		if errors.Is(err, errLimit) {
+			return budgetExceeded()
+		}
 		if err != nil {
 			return atStage("list_tools", pageNumber, err)
 		}
 		var page struct {
-			Tools      []listedTool `json:"tools"`
-			NextCursor string       `json:"nextCursor"`
+			Tools      jsontext.Value `json:"tools"`
+			NextCursor string         `json:"nextCursor"`
 		}
-		if jsonv2.Unmarshal(result, &page) != nil || page.Tools == nil {
+		if jsonv2.Unmarshal(result, &page) != nil {
 			return atStage("list_tools", pageNumber, errProtocol)
 		}
-		if len(page.Tools) > maxToolsPerPage {
-			return &failure{stage: "list_tools", page: pageNumber, reason: "tools_per_page_limit", limit: maxToolsPerPage, kind: errLimit}
+		count, err := s.scanTools(ctx, page.Tools, executor)
+		if err != nil {
+			return atStage("list_tools", pageNumber, err)
 		}
-		listed += len(page.Tools)
-		for _, tool := range page.Tools {
-			if _, ok := slices.BinarySearch(s.settings.AllowedTools, tool.Name); !ok {
-				continue
-			}
-			if _, exists := approved[tool.Name]; exists {
-				return &failure{stage: "list_tools", page: pageNumber, reason: "duplicate_allowed_tool", kind: errProtocol}
-			}
-			approved[tool.Name] = false
-			def, ok := s.definition(conn, tool)
-			if ok {
-				approved[tool.Name] = true
-				executor.defs = append(executor.defs, def)
-			}
-		}
+		listed += count
 		if page.NextCursor == "" {
 			slices.SortFunc(executor.defs, func(a, b investigation.ToolDefinition) int {
 				return strings.Compare(a.Function.Name, b.Function.Name)
@@ -272,6 +270,8 @@ func (s *server) refresh(ctx context.Context, conn *session) error {
 			s.current.Store(&catalog{registry: registry, session: conn, expires: time.Now().Add(catalogTTL), stats: stats})
 			return nil
 		}
+		// Cursors are opaque UTF-8 strings. Bound their size and reject loops;
+		// pass them back only as JSON parameters, never as URLs or headers.
 		if len(page.NextCursor) > 512 || seenCursor[page.NextCursor] {
 			return &failure{stage: "list_tools", page: pageNumber, reason: "invalid_page_cursor", kind: errProtocol}
 		}
@@ -279,6 +279,43 @@ func (s *server) refresh(ctx context.Context, conn *session) error {
 		seenCursor[cursor] = true
 	}
 	return &failure{stage: "list_tools", page: maxPages, reason: "page_limit", limit: maxPages, kind: errLimit}
+}
+
+// Scan each record without allocating a slice or retaining unapproved tools.
+func (s *server) scanTools(ctx context.Context, raw jsontext.Value, executor *executor) (int, error) {
+	if raw.Kind() != '[' {
+		return 0, errProtocol
+	}
+	d := jsontext.NewDecoder(bytes.NewReader(raw))
+	if _, err := d.ReadToken(); err != nil {
+		return 0, errProtocol
+	}
+	count := 0
+	for d.PeekKind() != ']' {
+		if err := ctx.Err(); err != nil {
+			return 0, transportFailure(err)
+		}
+		var tool listedTool
+		if err := jsonv2.UnmarshalDecode(d, &tool); err != nil {
+			return 0, errProtocol
+		}
+		count++
+		if _, ok := slices.BinarySearch(s.settings.AllowedTools, tool.Name); !ok {
+			continue
+		}
+		if _, exists := executor.names[tool.Name]; exists {
+			return 0, &failure{reason: "duplicate_allowed_tool", kind: errProtocol}
+		}
+		def, ok := s.definition(executor.conn, tool)
+		executor.names[tool.Name] = ok
+		if ok {
+			executor.defs = append(executor.defs, def)
+		}
+	}
+	if _, err := d.ReadToken(); err != nil {
+		return 0, errProtocol
+	}
+	return count, nil
 }
 
 func (s *server) definition(conn *session, tool listedTool) (investigation.ToolDefinition, bool) {

@@ -59,6 +59,13 @@ type rpcResponse struct {
 }
 
 func (s *session) post(ctx context.Context, method string, params any, limit int) (jsontext.Value, error) {
+	return s.postBounded(ctx, method, params, &limit)
+}
+
+// postBounded charges bytes read (including JSON-RPC or SSE framing) to a
+// budget shared by all pages of one discovery sweep.
+func (s *session) postBounded(ctx context.Context, method string, params any, remaining *int) (jsontext.Value, error) {
+	limit := *remaining
 	msg := rpcRequest{Version: "2.0", Method: method, Params: params}
 	if method != "notifications/initialized" {
 		msg.ID = s.sequence.Add(1)
@@ -102,6 +109,7 @@ func (s *session) post(ctx context.Context, method string, params any, limit int
 	switch media {
 	case "application/json":
 		data, readErr := io.ReadAll(io.LimitReader(res.Body, int64(limit)+1))
+		*remaining -= min(len(data), limit)
 		if len(data) > limit {
 			return nil, &failure{reason: "response_byte_limit", limit: limit, kind: errLimit}
 		}
@@ -112,7 +120,7 @@ func (s *session) post(ctx context.Context, method string, params any, limit int
 			return nil, errProtocol
 		}
 	case "text/event-stream":
-		reply, err = readEventResponse(res.Body, limit, msg.ID)
+		reply, err = readEventResponse(res.Body, remaining, msg.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -137,8 +145,10 @@ func (s *session) post(ctx context.Context, method string, params any, limit int
 	return reply.Result, nil
 }
 
-func readEventResponse(body io.Reader, limit int, id uint64) (rpcResponse, error) {
+func readEventResponse(body io.Reader, remaining *int, id uint64) (rpcResponse, error) {
+	limit := *remaining
 	bounded := &io.LimitedReader{R: body, N: int64(limit)}
+	defer func() { *remaining = int(bounded.N) }()
 	reader := bufio.NewReader(bounded)
 	var data bytes.Buffer
 	for {

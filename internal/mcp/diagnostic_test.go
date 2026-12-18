@@ -111,12 +111,11 @@ func TestDiscoveryLogsUsefulMetadataWithoutPayloads(t *testing.T) {
 		{"page-limit", func(w http.ResponseWriter, req request) {
 			rpc(w, req.ID, fmt.Sprintf(`{"tools":[],"nextCursor":%q}`, fmt.Sprintf("%s-%d", remotePrivate, req.ID)))
 		}, map[string]any{"reason": "page_limit", "page": float64(maxPages), "limit": float64(maxPages)}},
-		{"tool-record-limit", func(w http.ResponseWriter, req request) {
-			rpc(w, req.ID, `{"tools":[`+strings.Repeat("{},", maxToolsPerPage)+`{}]}`)
-		}, map[string]any{"reason": "tools_per_page_limit", "limit": float64(maxToolsPerPage)}},
-		{"response-byte-limit", func(w http.ResponseWriter, req request) {
-			rpc(w, req.ID, `{"tools":[],"padding":"`+strings.Repeat("x", discoveryLimit)+`"}`)
-		}, map[string]any{"reason": "response_byte_limit", "limit": float64(discoveryLimit)}},
+		{"catalog-byte-limit-across-pages", func(w http.ResponseWriter, req request) {
+			// Both responses fit individually but together exceed one catalog budget.
+			rpc(w, req.ID, fmt.Sprintf(`{"tools":[],"nextCursor":%q,"padding":%q}`,
+				fmt.Sprint(req.ID), strings.Repeat("x", catalogLimit/2)))
+		}, map[string]any{"reason": "catalog_byte_limit", "limit": float64(catalogLimit), "page": float64(2)}},
 		{"empty-after-filtering", func(w http.ResponseWriter, req request) {
 			rpc(w, req.ID, toolList("other", testSchema))
 		}, map[string]any{"msg": "MCP catalog has no usable tools", "listed_tools": float64(1), "usable_tools": float64(0), "missing_allowed_tools": float64(1), "rejected_allowed_tools": float64(0)}},
