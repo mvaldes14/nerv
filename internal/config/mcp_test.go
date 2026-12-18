@@ -49,6 +49,28 @@ mcp:
 	}
 }
 
+func TestDisabledMCPRejectsURLQueryAndFragment(t *testing.T) {
+	for _, suffix := range []string{"?", "?key=value", "#", "#fragment"} {
+		t.Run(suffix, func(t *testing.T) {
+			const template = `version: 1
+mcp:
+  enabled: false
+  servers:
+    obs:
+      transport: streamable_http
+      url: %q
+`
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, fmt.Appendf(nil, template, "https://mock.example/mcp"+suffix), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadFile(path); err == nil || !strings.Contains(err.Error(), "must not contain a query or fragment") {
+				t.Fatalf("expected malformed URL to be rejected even when MCP is off, got %v", err)
+			}
+		})
+	}
+}
+
 func TestMCPOptInPolicy(t *testing.T) {
 	const yaml = `version: 1
 mcp:

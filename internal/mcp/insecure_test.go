@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -63,6 +64,40 @@ func TestInsecureHTTPRequiresOptInAndNeverSendsBearer(t *testing.T) {
 	got := s.current.Load().registry.Execute(t.Context(), query("search", `{"query":"test"}`))
 	if got.Outcome != investigation.EvidenceSuccess || requests.Load() != 4 {
 		t.Fatalf("plaintext discovery and call did not succeed: %+v, requests=%d", got, requests.Load())
+	}
+}
+
+func TestMCPHeadersAllowOnlyApprovedSchemes(t *testing.T) {
+	for _, tc := range []struct {
+		scheme, token  string
+		insecure, want bool
+	}{
+		{"https", testToken, false, true},
+		{"https", testToken, true, true},
+		{"http", "", false, false},
+		{"http", "", true, true},
+		{"http", testToken, true, false},
+		{"", "", true, false},
+		{"ftp", "", true, false},
+	} {
+		req := &http.Request{URL: &url.URL{Scheme: tc.scheme}, Header: make(http.Header)}
+		s := &session{allowInsecureHTTP: tc.insecure, token: tc.token}
+		if got := s.setHeaders(req, true); got != tc.want || !tc.want && len(req.Header) != 0 {
+			t.Errorf("scheme %q, insecure=%v, token set=%v: got allowed=%v, want %v", tc.scheme, tc.insecure, tc.token != "", got, tc.want)
+		}
+	}
+}
+
+func TestMCPCloseSkipsDisallowedTransport(t *testing.T) {
+	peer := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("sent session cleanup request on disallowed transport")
+	}))
+	defer peer.Close()
+	for _, s := range []*session{
+		{client: peer.Client(), endpoint: peer.URL, id: testSession},
+		{client: peer.Client(), endpoint: peer.URL, id: testSession, allowInsecureHTTP: true, token: testToken},
+	} {
+		s.close(t.Context())
 	}
 }
 

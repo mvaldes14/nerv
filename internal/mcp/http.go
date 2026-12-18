@@ -175,7 +175,14 @@ func readEventResponse(body io.Reader, limit int, id uint64) (rpcResponse, error
 func (s *session) setHeaders(req *http.Request, initialized bool) bool {
 	// Defense in depth: no bearer header on plaintext, even if an
 	// invalid Config was constructed without the YAML loader.
-	if req.URL.Scheme != "https" && (req.URL.Scheme != "http" || !s.allowInsecureHTTP || s.token != "") {
+	switch req.URL.Scheme {
+	case "https":
+		// TLS verification and redirect policy remain in the HTTP client.
+	case "http":
+		if !s.allowInsecureHTTP || s.token != "" {
+			return false
+		}
+	default:
 		return false
 	}
 	req.Header.Set("Accept", "application/json, text/event-stream")
@@ -196,7 +203,12 @@ func (s *session) close(ctx context.Context) {
 		return
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, s.endpoint, nil)
-	if err != nil || !s.setHeaders(req, true) {
+	if err != nil {
+		return
+	}
+	if !s.setHeaders(req, true) {
+		// Session deletion is best effort and may be unsupported by the
+		// peer. Never attempt cleanup over a disallowed transport.
 		return
 	}
 	if res, err := s.client.Do(req); err == nil {

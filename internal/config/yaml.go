@@ -189,7 +189,7 @@ func readConfigFile(path string) (*configFile, map[string]MCPServer, error) {
 				return nil, nil, fmt.Errorf("mcp.servers.%s.auth.token_env requires HTTPS", name)
 			}
 		}
-		if (enabled || parsedURL.Scheme == "http") && (parsedURL.RawQuery != "" || parsedURL.ForceQuery || parsedURL.Fragment != "") {
+		if parsedURL.RawQuery != "" || parsedURL.ForceQuery || strings.Contains(endpoint, "#") {
 			return nil, nil, fmt.Errorf("mcp server %q URL must not contain a query or fragment", name)
 		}
 		if enabled {
