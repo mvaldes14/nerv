@@ -115,8 +115,8 @@ func TestAgentLoopRecordsUnavailableExecutorAsAttempted(t *testing.T) {
 	if len(generation.AttemptedTools) != 1 || generation.AttemptedTools[0] != "list_workloads" || len(generation.ToolsUsed) != 0 {
 		t.Fatalf("attempted=%v successful=%v", generation.AttemptedTools, generation.ToolsUsed)
 	}
-	if len(generation.Evidence) != 1 || generation.Evidence[0].Outcome != EvidenceUnavailable {
-		t.Fatalf("failure outcome not retained: %#v", generation.Evidence)
+	if len(generation.Evidence) != 1 || generation.Evidence[0].Outcome != EvidenceUnavailable || generation.Evidence[0].ErrorClass != "tool_executor_unavailable" {
+		t.Fatalf("executor unavailability not retained: %#v", generation.Evidence)
 	}
 }
 

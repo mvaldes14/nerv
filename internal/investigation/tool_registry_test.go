@@ -45,6 +45,26 @@ func testRegistry(t *testing.T, native ToolExecutor, size int, providers ...Tool
 	return r
 }
 
+func TestToolRegistryAllowsNoAvailableTools(t *testing.T) {
+	r := testRegistry(t, nil, 1024)
+	if len(r.Definitions()) != 0 || len(r.bindings()) != 0 {
+		t.Fatal("empty registry advertised tools")
+	}
+	call := providerTestCall("1", "list_workloads", "{}")
+	for _, tc := range []struct {
+		executor ToolExecutor
+		class    string
+	}{
+		{nil, "tool_executor_unavailable"},
+		{r, "tool_binding_unavailable"},
+	} {
+		result := executeCheckpointedTool(t.Context(), tc.executor, map[string]toolBinding{"list_workloads": {Digest: "old"}}, call)
+		if result.Outcome != EvidenceUnavailable || result.ErrorClass != tc.class {
+			t.Fatalf("wrong dispatch diagnostic: %+v", result)
+		}
+	}
+}
+
 func TestToolRegistryRejectsInvalidCatalogs(t *testing.T) {
 	for _, tc := range []struct {
 		name, tool, keyword string

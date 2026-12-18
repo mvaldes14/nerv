@@ -110,7 +110,11 @@ func NewToolRegistry(native ToolExecutor, maxOutputBytes int, providers ...ToolP
 			return nil, err
 		}
 	}
-	r.definitions, _ = json.Marshal(catalog) // Every definition was already encoded successfully.
+	definitions, err := json.Marshal(catalog)
+	if err != nil {
+		return nil, fmt.Errorf("encode tool catalog: %w", err)
+	}
+	r.definitions = definitions
 	return r, nil
 }
 

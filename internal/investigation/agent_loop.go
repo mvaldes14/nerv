@@ -68,12 +68,15 @@ func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, c
 }
 
 func executeCheckpointedTool(ctx context.Context, tools ToolExecutor, bindings map[string]toolBinding, call ToolCall) ToolResult {
+	if tools == nil {
+		return failedProviderTool(call, EvidenceUnavailable, "dispatch", "tool_executor_unavailable")
+	}
 	if registry, ok := tools.(*ToolRegistry); ok {
 		return registry.executeBound(ctx, call, bindings[call.Function.Name], bindings == nil)
 	}
 	// Legacy executors are native-only and cannot satisfy snapshots with
 	// explicit registry bindings or serve names in the added-provider space.
-	if tools == nil || bindings != nil || strings.HasPrefix(call.Function.Name, addedToolPrefix) {
+	if bindings != nil || strings.HasPrefix(call.Function.Name, addedToolPrefix) {
 		return failedProviderTool(call, EvidenceUnavailable, "dispatch", "tool_binding_unavailable")
 	}
 	return tools.Execute(ctx, call)
