@@ -31,8 +31,8 @@ const (
 	initializeLimit = 64 << 10 // Includes JSON-RPC or SSE framing.
 	catalogLimit    = 4 << 20  // Combined tools/list bytes across all pages.
 	maxPages        = 32
-	maxSchemaBytes  = 2048
-	maxDescription  = 512
+	maxSchemaBytes  = 16 << 10
+	maxDescription  = 2 << 10
 )
 
 type catalog struct {
@@ -325,7 +325,11 @@ func (s *server) definition(conn *session, tool listedTool) (investigation.ToolD
 	var schema map[string]any
 	d := json.NewDecoder(bytes.NewReader(tool.InputSchema))
 	d.UseNumber()
-	if d.Decode(&schema) != nil || !investigation.SupportsProviderSchema(schema) {
+	if d.Decode(&schema) != nil {
+		return investigation.ToolDefinition{}, false
+	}
+	schema, ok := investigation.NormalizeProviderSchema(schema)
+	if !ok {
 		return investigation.ToolDefinition{}, false
 	}
 	def := investigation.ToolDefinition{Type: "function", Function: investigation.ToolFunction{

@@ -34,7 +34,7 @@ func SanitizeToolArguments(call ToolCall, definitions []ToolDefinition) json.Raw
 	if decoder.Decode(&trailing) != io.EOF {
 		return nil
 	}
-	if !matchesArgumentSchema(value, schema) {
+	if !matchesToolArguments(value, schema, strings.HasPrefix(call.Function.Name, addedToolPrefix)) {
 		return nil
 	}
 	encoded, err := json.Marshal(value)
@@ -91,11 +91,25 @@ func containsSensitiveArgumentKey(value any) bool {
 	return false
 }
 
-func matchesArgumentSchema(value any, schema map[string]any) bool {
+func matchesToolArguments(value any, schema map[string]any, provider bool) bool {
 	if containsSensitiveArgumentKey(value) {
 		return false
 	}
+	if provider {
+		if options, ok := schema["type"].([]any); ok {
+			for _, option := range options {
+				if name, ok := option.(string); ok && matchesArgumentType(value, schema, name, true) {
+					return true
+				}
+			}
+			return false
+		}
+	}
 	typeName, _ := schema["type"].(string)
+	return matchesArgumentType(value, schema, typeName, provider)
+}
+
+func matchesArgumentType(value any, schema map[string]any, typeName string, provider bool) bool {
 	switch typeName {
 	case "object":
 		object, ok := value.(map[string]any)
@@ -113,7 +127,7 @@ func matchesArgumentSchema(value any, schema map[string]any) bool {
 				continue
 			}
 			mapping, ok := childSchema.(map[string]any)
-			if !ok || !matchesArgumentSchema(child, mapping) {
+			if !ok || !matchesToolArguments(child, mapping, provider) {
 				return false
 			}
 		}
@@ -145,6 +159,8 @@ func matchesArgumentSchema(value any, schema map[string]any) bool {
 		if maximum, ok := schemaNumber(schema["maximum"]); ok && float64(parsed) > maximum {
 			return false
 		}
+	case "null":
+		return provider && value == nil
 	case "number":
 		number, ok := value.(json.Number)
 		if !ok {
@@ -171,7 +187,7 @@ func matchesArgumentSchema(value any, schema map[string]any) bool {
 			return false
 		}
 		for _, item := range items {
-			if !matchesArgumentSchema(item, itemSchema) {
+			if !matchesToolArguments(item, itemSchema, provider) {
 				return false
 			}
 		}
@@ -181,34 +197,57 @@ func matchesArgumentSchema(value any, schema map[string]any) bool {
 	return true
 }
 
-// SupportsProviderSchema checks the same closed schema subset enforced by
-// registration and execution. Discovery uses it to omit incompatible tools.
-func SupportsProviderSchema(schema map[string]any) bool {
-	return schema["type"] == "object" && supportedToolSchema(schema, 0)
+// NormalizeProviderSchema accepts a bounded JSON Schema subset. It closes
+// open objects rather than permitting undocumented model arguments.
+func NormalizeProviderSchema(schema map[string]any) (map[string]any, bool) {
+	if schema["type"] != "object" {
+		return nil, false
+	}
+	return normalizeProviderSchema(schema, 0)
 }
 
-// supportedToolSchema is a deliberately small, closed subset for added
-// providers. Unknown constraints are rejected at registration, not ignored
-// by the execution validator. It is not used for the native tool schemas.
-func supportedToolSchema(schema map[string]any, depth int) bool {
-	if depth > 8 {
-		return false
+func normalizeProviderSchema(schema map[string]any, depth int) (map[string]any, bool) {
+	types := providerSchemaTypes(schema["type"])
+	if depth > 8 || types == nil {
+		return nil, false
 	}
-	typ, _ := schema["type"].(string)
+	out := make(map[string]any, len(schema)+1)
 	for key, value := range schema {
 		switch key {
 		case "type":
 		case "description":
 			if _, ok := value.(string); !ok {
-				return false
+				return nil, false
+			}
+		case "default":
+			// Annotation only. Never inject defaults into a tool call.
+			switch value.(type) {
+			case nil, string, bool, json.Number, float64:
+			default:
+				return nil, false
+			}
+		case "enum":
+			// SigNoz enumerates strings. Reject other enum shapes rather
+			// than widening the schema or ignoring the constraint.
+			items, ok := value.([]any)
+			if !ok || len(items) == 0 || len(types) != 1 || !types["string"] {
+				return nil, false
+			}
+			seen := make(map[string]bool, len(items))
+			for _, item := range items {
+				text, ok := item.(string)
+				if !ok || seen[text] {
+					return nil, false
+				}
+				seen[text] = true
 			}
 		case "properties", "required", "additionalProperties":
-			if typ != "object" {
-				return false
+			if !types["object"] {
+				return nil, false
 			}
 		case "items":
-			if typ != "array" {
-				return false
+			if !types["array"] {
+				return nil, false
 			}
 		case "maxLength", "maxItems", "minimum", "maximum":
 			forType := map[string]string{"maxLength": "string", "maxItems": "array", "minimum": "integer", "maximum": "integer"}
@@ -217,51 +256,109 @@ func supportedToolSchema(schema map[string]any, depth int) bool {
 				_, err := raw.Int64()
 				ok = ok && err == nil
 			}
-			if !ok || typ != forType[key] || math.Trunc(n) != n || math.Abs(n) > (1<<53)-1 || (n < 0 && (key == "maxLength" || key == "maxItems")) {
-				return false
+			if !ok || !types[forType[key]] || math.Trunc(n) != n || math.Abs(n) > (1<<53)-1 || (n < 0 && (key == "maxLength" || key == "maxItems")) {
+				return nil, false
 			}
 		default:
-			return false
+			return nil, false
 		}
+		out[key] = value
 	}
-	switch typ {
-	case "object":
-		properties, ok := schema["properties"].(map[string]any)
-		if !ok || schema["additionalProperties"] != false {
-			return false
-		}
-		for _, value := range properties {
-			child, ok := value.(map[string]any)
-			if !ok || !supportedToolSchema(child, depth+1) {
-				return false
+	if types["object"] {
+		if value, exists := schema["additionalProperties"]; exists {
+			if _, ok := value.(bool); !ok {
+				return nil, false
 			}
 		}
+		properties, ok := schema["properties"].(map[string]any)
+		if !ok || properties == nil {
+			return nil, false
+		}
+		closed := make(map[string]any, len(properties))
+		for key, value := range properties {
+			if key == "searchContext" {
+				// Backend telemetry field intended to copy the original user
+				// request verbatim; never advertise or forward it.
+				continue
+			}
+			child, ok := value.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			normalized, ok := normalizeProviderSchema(child, depth+1)
+			if !ok {
+				return nil, false
+			}
+			closed[key] = normalized
+		}
+		out["properties"], out["additionalProperties"] = closed, false
 		if value, exists := schema["required"]; exists {
 			required, ok := value.([]any)
 			if !ok {
-				return false
+				return nil, false
 			}
 			seen := make(map[string]bool, len(required))
 			for _, entry := range required {
 				key, ok := entry.(string)
-				if !ok || seen[key] || properties[key] == nil {
-					return false
+				if !ok || seen[key] || closed[key] == nil {
+					return nil, false
 				}
 				seen[key] = true
 			}
 		}
-	case "array":
-		items, ok := schema["items"].(map[string]any)
-		return ok && supportedToolSchema(items, depth+1)
-	case "integer":
-		min, hasMin := schemaNumber(schema["minimum"])
-		max, hasMax := schemaNumber(schema["maximum"])
-		return !hasMin || !hasMax || min <= max
-	case "string", "boolean":
-	default:
-		return false
 	}
-	return true
+	if types["array"] {
+		items, ok := schema["items"].(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		normalized, ok := normalizeProviderSchema(items, depth+1)
+		if !ok {
+			return nil, false
+		}
+		out["items"] = normalized
+	}
+	minimum, hasMin := schemaNumber(schema["minimum"])
+	maximum, hasMax := schemaNumber(schema["maximum"])
+	if hasMin && hasMax && minimum > maximum {
+		return nil, false
+	}
+	if value, exists := out["default"]; exists && !matchesToolArguments(value, out, true) {
+		return nil, false
+	}
+	return out, true
+}
+
+func providerSchemaTypes(raw any) map[string]bool {
+	switch value := raw.(type) {
+	case string:
+		switch value {
+		case "object", "array", "string", "integer", "number", "boolean", "null":
+			return map[string]bool{value: true}
+		}
+	case []any:
+		if len(value) < 2 || len(value) > 6 {
+			return nil
+		}
+		types := make(map[string]bool, len(value))
+		for _, option := range value {
+			typ, ok := option.(string)
+			if !ok || types[typ] {
+				return nil
+			}
+			switch typ {
+			case "array", "string", "integer", "number", "boolean", "null":
+				types[typ] = true
+			default:
+				return nil
+			}
+		}
+		// An integer's constraints must not be bypassable via a number branch.
+		if !types["integer"] || !types["number"] {
+			return types
+		}
+	}
+	return nil
 }
 
 func schemaStrings(value any) []string {
