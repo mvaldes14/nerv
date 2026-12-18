@@ -194,7 +194,7 @@ func readConfigFile(path string) (*configFile, map[string]MCPServer, error) {
 		}
 		if enabled {
 			if !validMCPPolicy(name, item.Revision, item.Tools.Allow) {
-				return nil, nil, fmt.Errorf("mcp server %q requires a valid namespace, policy revision and 1–4 unique tool names", name)
+				return nil, nil, fmt.Errorf("mcp server %q requires a valid namespace, policy revision and a non-empty list of unique tool names", name)
 			}
 		}
 		timeoutSeconds := 0
@@ -221,7 +221,7 @@ var (
 )
 
 func validMCPPolicy(namespace, revision string, allowed []string) bool {
-	if !mcpNamespace.MatchString(namespace) || !mcpRevision.MatchString(revision) || len(allowed) == 0 || len(allowed) > 4 {
+	if !mcpNamespace.MatchString(namespace) || !mcpRevision.MatchString(revision) || len(allowed) == 0 {
 		return false
 	}
 	seen := make(map[string]bool, len(allowed))

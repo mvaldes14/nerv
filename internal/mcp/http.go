@@ -59,6 +59,13 @@ type rpcResponse struct {
 }
 
 func (s *session) post(ctx context.Context, method string, params any, limit int) (jsontext.Value, error) {
+	return s.postBounded(ctx, method, params, &limit)
+}
+
+// postBounded charges bytes read (including JSON-RPC or SSE framing) to a
+// budget shared by all pages of one discovery sweep.
+func (s *session) postBounded(ctx context.Context, method string, params any, remaining *int) (jsontext.Value, error) {
+	limit := *remaining
 	msg := rpcRequest{Version: "2.0", Method: method, Params: params}
 	if method != "notifications/initialized" {
 		msg.ID = s.sequence.Add(1)
@@ -72,59 +79,64 @@ func (s *session) post(ctx context.Context, method string, params any, limit int
 		return nil, errProtocol
 	}
 	if !s.setHeaders(req, method != "initialize") {
-		return nil, errProtocol
+		return nil, &failure{reason: "transport_not_allowed", kind: errProtocol}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	res, err := s.client.Do(req)
 	if err != nil {
-		return nil, errRemote
+		return nil, transportFailure(err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusNotFound && s.id != "" {
 		s.expired.Store(true)
-		return nil, errExpired
+		return nil, &failure{reason: "session_expired", httpStatus: res.StatusCode, kind: errExpired}
+	}
+	expectedStatus := http.StatusOK
+	if msg.ID == 0 {
+		expectedStatus = http.StatusAccepted
+	}
+	if res.StatusCode != expectedStatus {
+		return nil, &failure{reason: "unexpected_http_status", httpStatus: res.StatusCode, kind: errRemote}
 	}
 	if msg.ID == 0 {
-		if res.StatusCode != http.StatusAccepted {
-			return nil, errRemote
-		}
 		return nil, nil
-	}
-	if res.StatusCode != http.StatusOK {
-		return nil, errRemote
 	}
 	media, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	if err != nil {
-		return nil, errProtocol
+		return nil, &failure{reason: "unsupported_content_type", kind: errProtocol}
 	}
 	var reply rpcResponse
 	switch media {
 	case "application/json":
 		data, readErr := io.ReadAll(io.LimitReader(res.Body, int64(limit)+1))
+		*remaining -= min(len(data), limit)
 		if len(data) > limit {
-			return nil, errLimit
+			return nil, &failure{reason: "response_byte_limit", limit: limit, kind: errLimit}
 		}
-		if readErr != nil || jsonv2.Unmarshal(data, &reply) != nil {
+		if readErr != nil {
+			return nil, transportFailure(readErr)
+		}
+		if jsonv2.Unmarshal(data, &reply) != nil {
 			return nil, errProtocol
 		}
 	case "text/event-stream":
-		reply, err = readEventResponse(res.Body, limit, msg.ID)
+		reply, err = readEventResponse(res.Body, remaining, msg.ID)
 		if err != nil {
 			return nil, err
 		}
 	default:
-		return nil, errProtocol
+		return nil, &failure{reason: "unsupported_content_type", kind: errProtocol}
 	}
 	if reply.Version != "2.0" || reply.ID != msg.ID || reply.Method != "" || (reply.Error == nil) == (reply.Result == nil) {
 		return nil, errProtocol
 	}
 	if reply.Error != nil {
-		return nil, errRemote
+		return nil, &failure{reason: "json_rpc_error", kind: errRemote}
 	}
 	if method == "initialize" {
 		ids := res.Header.Values("Mcp-Session-Id")
 		if len(ids) > 1 || len(ids) == 1 && !visibleASCII(ids[0], 512) {
-			return nil, errProtocol
+			return nil, &failure{reason: "invalid_session_header", kind: errProtocol}
 		}
 		if len(ids) == 1 {
 			s.id = ids[0]
@@ -133,15 +145,20 @@ func (s *session) post(ctx context.Context, method string, params any, limit int
 	return reply.Result, nil
 }
 
-func readEventResponse(body io.Reader, limit int, id uint64) (rpcResponse, error) {
+func readEventResponse(body io.Reader, remaining *int, id uint64) (rpcResponse, error) {
+	limit := *remaining
 	bounded := &io.LimitedReader{R: body, N: int64(limit)}
+	defer func() { *remaining = int(bounded.N) }()
 	reader := bufio.NewReader(bounded)
 	var data bytes.Buffer
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			if bounded.N == 0 {
-				return rpcResponse{}, errLimit
+				return rpcResponse{}, &failure{reason: "response_byte_limit", limit: limit, kind: errLimit}
+			}
+			if !errors.Is(err, io.EOF) {
+				return rpcResponse{}, transportFailure(err)
 			}
 			return rpcResponse{}, errProtocol
 		}
