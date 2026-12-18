@@ -105,8 +105,8 @@ func TestAgentLoopRecordsUnavailableExecutorAsAttempted(t *testing.T) {
 		}
 		return AgentResponse{Message: AgentMessage{Role: "assistant", Content: `{"answer":"Kubernetes tools are unavailable; current workload state was not collected.","confidence":"unknown","uncertainty":["Workload state could not be observed."],"recommended_action":"Restore Kubernetes tool access.","evidence_used":["http.ask"]}`}, Usage: TokenUsage{TotalTokens: 1}}, nil
 	}
-	toolStep := func(context.Context, int, time.Duration, ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
-		return nil, nil
+	toolStep := func(ctx context.Context, _ int, _ time.Duration, call ToolCall) (<-chan dbos.StepOutcome[ToolResult], error) {
+		return completedTool(executeCheckpointedTool(ctx, service.tools, nil, call)), nil
 	}
 	generation, err := service.runAgentLoopWithSteps(context.Background(), Request{Question: "check workloads"}, Decision{Action: "investigate"}, Evidence{Source: SourceHTTPAsk, Summary: "check workloads"}, testAgentState(defaultTestBudget()), modelStep, toolStep)
 	if err != nil {
@@ -115,8 +115,8 @@ func TestAgentLoopRecordsUnavailableExecutorAsAttempted(t *testing.T) {
 	if len(generation.AttemptedTools) != 1 || generation.AttemptedTools[0] != "list_workloads" || len(generation.ToolsUsed) != 0 {
 		t.Fatalf("attempted=%v successful=%v", generation.AttemptedTools, generation.ToolsUsed)
 	}
-	if len(generation.Evidence) != 1 || generation.Evidence[0].Outcome != EvidenceUnavailable {
-		t.Fatalf("failure outcome not retained: %#v", generation.Evidence)
+	if len(generation.Evidence) != 1 || generation.Evidence[0].Outcome != EvidenceUnavailable || generation.Evidence[0].ErrorClass != "tool_executor_unavailable" {
+		t.Fatalf("executor unavailability not retained: %#v", generation.Evidence)
 	}
 }
 

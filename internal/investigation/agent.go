@@ -416,7 +416,9 @@ func validateGroundedResourceReferences(answer, recommendation string, evidence 
 		observed[strings.ToLower(target.Namespace+"/"+target.Name)] = true
 	}
 	for _, item := range evidence {
-		if !strings.HasPrefix(item.Source, "tool.") {
+		// Added-provider evidence can inform a finding but cannot verify an
+		// observed Kubernetes identity, even if it contains Kubernetes-like JSON.
+		if !strings.HasPrefix(item.Source, "tool.") || strings.HasPrefix(item.Source, "tool."+addedToolPrefix) {
 			continue
 		}
 		outcome := item.Outcome

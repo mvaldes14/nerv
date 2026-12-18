@@ -13,23 +13,25 @@ import (
 )
 
 type agentLoopStart struct {
-	StartedAt   time.Time        `json:"started_at"`
-	Budget      AgentBudget      `json:"budget"`
-	Definitions []ToolDefinition `json:"definitions"`
+	StartedAt   time.Time              `json:"started_at"`
+	Budget      AgentBudget            `json:"budget"`
+	Definitions []ToolDefinition       `json:"definitions"`
+	Bindings    map[string]toolBinding `json:"tool_bindings,omitempty"`
 }
 
 type agentModelStep func(context.Context, int, time.Duration, AgentRequest) (AgentResponse, error)
 type agentToolStep func(context.Context, int, time.Duration, ToolCall) (<-chan dbos.StepOutcome[ToolResult], error)
 
 func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, client AgentLLM, req Request, decision Decision, trigger Evidence) (Generation, error) {
-	configuredDefinitions := []ToolDefinition(nil)
-	if s.tools != nil {
-		configuredDefinitions = s.tools.Definitions()
-	}
 	state, err := dbos.RunAsStep(ctx, func(context.Context) (agentLoopStart, error) {
-		return agentLoopStart{
-			StartedAt: time.Now().UTC(), Budget: s.agentBudget, Definitions: configuredDefinitions,
-		}, nil
+		state := agentLoopStart{StartedAt: time.Now().UTC(), Budget: s.agentBudget}
+		if s.tools != nil {
+			state.Definitions = s.tools.Definitions()
+		}
+		if registry, ok := s.tools.(*ToolRegistry); ok {
+			state.Bindings = registry.bindings()
+		}
+		return state, nil
 	}, dbos.WithStepName("agent-budget-start"))
 	if err != nil {
 		return Generation{}, err
@@ -57,10 +59,27 @@ func (s *Service) runAgentLoop(ctx dbos.Context, workflowSpan context.Context, c
 		return dbos.Go(ctx, func(stepCtx context.Context) (ToolResult, error) {
 			toolCtx, cancel := context.WithTimeout(telemetry.WithSpan(stepCtx, parent), timeout)
 			defer cancel()
-			return s.tools.Execute(toolCtx, call), nil
+			// Resolve only inside the durable step. Completed results must replay
+			// even when their provider binding no longer exists in this process.
+			return executeCheckpointedTool(toolCtx, s.tools, state.Bindings, call), nil
 		}, dbos.WithStepName(fmt.Sprintf("execute-tool-%02d", ordinal)))
 	}
 	return s.runAgentLoopWithSteps(workflowSpan, req, decision, trigger, state, modelStep, toolStep)
+}
+
+func executeCheckpointedTool(ctx context.Context, tools ToolExecutor, bindings map[string]toolBinding, call ToolCall) ToolResult {
+	if tools == nil {
+		return failedProviderTool(call, EvidenceUnavailable, "dispatch", "tool_executor_unavailable")
+	}
+	if registry, ok := tools.(*ToolRegistry); ok {
+		return registry.executeBound(ctx, call, bindings[call.Function.Name], bindings == nil)
+	}
+	// Legacy executors are native-only and cannot satisfy snapshots with
+	// explicit registry bindings or serve names in the added-provider space.
+	if bindings != nil || strings.HasPrefix(call.Function.Name, addedToolPrefix) {
+		return failedProviderTool(call, EvidenceUnavailable, "dispatch", "tool_binding_unavailable")
+	}
+	return tools.Execute(ctx, call)
 }
 
 func requestByteSize(value any) int {
@@ -466,11 +485,6 @@ func (s *Service) runAgentLoopWithSteps(workflowSpan context.Context, req Reques
 				if !seenAttempts[call.Function.Name] {
 					seenAttempts[call.Function.Name] = true
 					attemptedTools = append(attemptedTools, call.Function.Name)
-				}
-				if s.tools == nil {
-					result := ToolResult{CallID: call.ID, Name: call.Function.Name, Error: "Kubernetes tools unavailable", Content: `{"ok":false,"error_class":"unavailable"}`, Outcome: EvidenceUnavailable, FailureStage: "execute", ErrorClass: "unavailable"}
-					batch = append(batch, pending{call: call, result: &result})
-					continue
 				}
 				toolCall := call
 				toolTimeout := min(limits.ToolTimeout, limits.Timeout-time.Since(startedAt))

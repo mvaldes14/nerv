@@ -83,6 +83,26 @@ func TestAgentToolDefinitionsAreStrict(t *testing.T) {
 	}
 }
 
+func TestRegistryPreservesNativeCatalogWireFormat(t *testing.T) {
+	client := NewWithClient(fake.NewClientset())
+	client.ConfigureAgentTools(32768, 1000)
+	registry, err := investigation.NewToolRegistry(client, 32768)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(registry.Definitions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := json.Marshal(client.Definitions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Fatal("registered Kubernetes catalog differs from the native wire format")
+	}
+}
+
 func TestResourceAndRestartDescriptionsPreserveMeasurementSemantics(t *testing.T) {
 	want := map[string][]string{
 		"get_resource_utilization": {"Current Pod CPU/memory usage", "top five measured memory-limit ratios", "Not a ranking", "Missing limits are not zero usage"},
