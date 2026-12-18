@@ -22,7 +22,7 @@ tasks:
       - docker run --rm -v "${PWD}:/src" {{.GO_DOCKER_CACHE_MOUNTS}} -w /src golang:1.27-alpine go test ./evals/ ./cmd/nerv-eval/...
 
   evals:live:
-    desc: Run opt-in Agent Gateway evaluations against synthetic Kubernetes fixtures
+    desc: Run opt-in evaluations against an OpenAI-compatible endpoint and synthetic Kubernetes fixtures
     cmds:
       - |
         set -eu
@@ -40,7 +40,8 @@ tasks:
         done
         docker run --rm --network "$network" -v "${PWD}:/src" {{.GO_DOCKER_CACHE_MOUNTS}} -w /src \
           -e NERV_EVAL_DATABASE_URL='postgres://nerv:nerv@postgres:5432/nerv_eval?sslmode=disable' \
-          -e NERV_AGENTGATEWAY_URL -e NERV_AGENTGATEWAY_TOKEN -e NERV_LLM_PROVIDER -e NERV_LLM_MODEL -e NERV_LLM_FALLBACK_MODEL -e NERV_EVAL_OUTPUT \
+          -e NERV_LLM_ENDPOINT -e NERV_LLM_TOKEN -e NERV_AGENTGATEWAY_URL -e NERV_AGENTGATEWAY_TOKEN \
+          -e NERV_LLM_PROVIDER -e NERV_LLM_MODEL -e NERV_LLM_FALLBACK_MODEL -e NERV_EVAL_OUTPUT \
           -e NERV_AGENT_MAX_ROUNDS -e NERV_AGENT_MAX_TOOL_CALLS -e NERV_AGENT_MAX_TOKENS -e NERV_AGENT_FINAL_ANSWER_RESERVE_TOKENS -e NERV_AGENT_TIMEOUT -e NERV_AGENT_MODEL_TIMEOUT -e NERV_AGENT_TOOL_TIMEOUT -e NERV_AGENT_TOOL_CONCURRENCY -e NERV_AGENT_MAX_EVIDENCE_BYTES -e NERV_AGENT_MAX_TOOL_OUTPUT_BYTES \
           golang:1.27-alpine go run ./cmd/nerv-eval
 

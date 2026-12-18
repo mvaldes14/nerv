@@ -149,7 +149,7 @@ func buildService(ctx context.Context, cfg config.Config, postgres *store.Postgr
 	if cfg.LLMProvider == "echo" {
 		provider = llm.NewEchoProvider("echo", cfg.LLMModel)
 	} else {
-		client := llm.NewOpenAICompatible(cfg.AgentgatewayURL, cfg.AgentgatewayToken, cfg.LLMProvider, cfg.LLMModel, cfg.AgentModelTimeout)
+		client := llm.NewOpenAICompatible(cfg.LLMEndpoint, cfg.LLMToken, cfg.LLMProvider, cfg.LLMModel, cfg.AgentModelTimeout)
 		client.SetFallbackModel(cfg.LLMFallbackModel)
 		provider = client
 	}
@@ -349,7 +349,7 @@ func runServe(ctx context.Context, args []string, cfg config.Config, svc *invest
 	}
 
 	privateExportValues := []string{
-		cfg.DatabaseURL, cfg.Kubeconfig, cfg.AgentgatewayURL, cfg.AgentgatewayToken,
+		cfg.DatabaseURL, cfg.Kubeconfig, cfg.LLMEndpoint, cfg.LLMToken,
 		cfg.GotifyURL, cfg.GotifyToken, cfg.UIURL, cfg.OTLPEndpoint,
 		cfg.GitHubApp.APIURL, cfg.GitHubApp.PrivateKey,
 	}

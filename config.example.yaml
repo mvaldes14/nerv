@@ -11,10 +11,13 @@ database:
   kubeconfig: ""
 
 llm:
-  provider: agentgateway
-  endpoint: http://agentgateway-proxy.agentgateway.svc.cluster.local
-  model: openai/gpt-5-mini
+  provider: openai-compatible
+  endpoint: https://llm.example.com # NERV appends /v1/chat/completions
+  model: your-model
   fallback_model: ""
+  # Optional for authenticated routes; reference a secret, never inline it.
+  # auth:
+  #   token_env: NERV_LLM_TOKEN
 
 agent:
   max_rounds: 4

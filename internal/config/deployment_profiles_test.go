@@ -5,9 +5,9 @@ import (
 	"testing"
 )
 
-func TestKubernetesDeploymentProfilesLoadWithoutOptionalAgentgatewayToken(t *testing.T) {
+func TestKubernetesDeploymentProfilesLoadWithoutOptionalLLMToken(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://nerv:nerv@localhost:5432/nerv?sslmode=disable")
-	t.Setenv("NERV_AGENTGATEWAY_TOKEN", "")
+	clearLLMConnectionEnv(t)
 	t.Setenv("NERV_GOTIFY_TOKEN", "")
 
 	profiles := []struct {
@@ -29,8 +29,8 @@ func TestKubernetesDeploymentProfilesLoadWithoutOptionalAgentgatewayToken(t *tes
 			if err != nil {
 				t.Fatalf("LoadFile(%q): %v", path, err)
 			}
-			if cfg.AgentgatewayToken != "" {
-				t.Fatalf("optional Agentgateway token unexpectedly set")
+			if cfg.LLMToken != "" {
+				t.Fatalf("optional LLM token unexpectedly set")
 			}
 		})
 	}

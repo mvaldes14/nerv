@@ -8,8 +8,8 @@ import (
 
 func TestOperationalSettingsRedactSecretsAndURLs(t *testing.T) {
 	cfg := Config{
-		AuthToken: "auth-secret", DatabaseURL: "database-secret", AgentgatewayToken: "gateway-secret",
-		AgentgatewayURL: "https://user:password@internal.example", GotifyToken: "gotify-secret",
+		AuthToken: "auth-secret", DatabaseURL: "database-secret", LLMToken: "gateway-secret",
+		LLMEndpoint: "https://user:password@internal.example", GotifyToken: "gotify-secret",
 		GotifyURL: "https://gotify.internal",
 		LLMModel:  "test-model", AdmissionDailyMaxTokens: 1000000,
 	}

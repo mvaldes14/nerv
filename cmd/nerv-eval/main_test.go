@@ -1,10 +1,33 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/mvaldes14/nerv/evals"
+	"github.com/mvaldes14/nerv/internal/config"
 )
+
+func TestValidateLiveLLM(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cfg       config.Config
+		wantError string
+	}{
+		{"OpenAI-compatible provider", config.Config{LLMProvider: "openai-compatible", LLMEndpoint: "https://llm.example", LLMToken: "test"}, ""},
+		{"legacy provider", config.Config{LLMProvider: "agentgateway", LLMEndpoint: "https://llm.example", LLMToken: "test"}, ""},
+		{"missing endpoint", config.Config{LLMToken: "test"}, "NERV_LLM_ENDPOINT"},
+		{"missing token", config.Config{LLMEndpoint: "https://llm.example"}, "NERV_LLM_TOKEN"},
+		{"echo is not live", config.Config{LLMProvider: "echo", LLMEndpoint: "https://llm.example", LLMToken: "test"}, "echo"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateLiveLLM(tc.cfg)
+			if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("validateLiveLLM() = %v, want %q", err, tc.wantError)
+			}
+		})
+	}
+}
 
 func TestDeterministicScoringRejectsIncorrectGrounding(t *testing.T) {
 	count := evals.Scenario{Assert: evals.Assertions{ExactNumbers: []int{4}, ExpectedCounts: map[string]int{"pod": 4}}}

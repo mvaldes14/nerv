@@ -119,7 +119,7 @@ func providerErrorType(body []byte) string {
 
 func (p *OpenAICompatible) Complete(ctx context.Context, request investigation.AgentRequest) (investigation.AgentResponse, error) {
 	if p.baseURL == "" || p.model == "" {
-		return investigation.AgentResponse{}, fmt.Errorf("Agentgateway URL and model are required")
+		return investigation.AgentResponse{}, fmt.Errorf("LLM endpoint and model are required")
 	}
 	var last error
 	for attempt := 0; attempt < primaryAttempts; attempt++ {
@@ -205,7 +205,7 @@ func (p *OpenAICompatible) completeModel(ctx context.Context, request investigat
 				category = "deadline"
 			}
 		}
-		return fail(fmt.Errorf("call Agentgateway: %w", err), category, 0, "", true)
+		return fail(fmt.Errorf("call LLM endpoint: %w", err), category, 0, "", true)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -223,11 +223,11 @@ func (p *OpenAICompatible) completeModel(ctx context.Context, request investigat
 			category = "provider_server"
 		}
 		retryable := resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
-		return fail(fmt.Errorf("Agentgateway returned HTTP %d", resp.StatusCode), category, resp.StatusCode, providerRequestID(resp), retryable)
+		return fail(fmt.Errorf("LLM endpoint returned HTTP %d", resp.StatusCode), category, resp.StatusCode, providerRequestID(resp), retryable)
 	}
 	var result chatResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&result); err != nil {
-		return fail(fmt.Errorf("decode Agentgateway response: %w", err), "malformed_response", resp.StatusCode, providerRequestID(resp), false)
+		return fail(fmt.Errorf("decode LLM response: %w", err), "malformed_response", resp.StatusCode, providerRequestID(resp), false)
 	}
 	if result.Error != nil {
 		requestFailure.ProviderErrorType = safeProviderErrorType(result.Error.Code)
@@ -238,14 +238,14 @@ func (p *OpenAICompatible) completeModel(ctx context.Context, request investigat
 		if requestFailure.ProviderErrorType != "" {
 			category = "provider_validation"
 		}
-		return fail(fmt.Errorf("Agentgateway returned provider error"), category, resp.StatusCode, providerRequestID(resp), category == "provider_error")
+		return fail(fmt.Errorf("LLM endpoint returned provider error"), category, resp.StatusCode, providerRequestID(resp), category == "provider_error")
 	}
 	if len(result.Choices) == 0 {
-		return fail(fmt.Errorf("Agentgateway returned no completion"), "malformed_response", resp.StatusCode, providerRequestID(resp), false)
+		return fail(fmt.Errorf("LLM endpoint returned no completion"), "malformed_response", resp.StatusCode, providerRequestID(resp), false)
 	}
 	message := result.Choices[0].Message
 	if strings.TrimSpace(message.Content) == "" && len(message.ToolCalls) == 0 {
-		return fail(fmt.Errorf("Agentgateway returned empty completion"), "malformed_response", resp.StatusCode, providerRequestID(resp), false)
+		return fail(fmt.Errorf("LLM endpoint returned empty completion"), "malformed_response", resp.StatusCode, providerRequestID(resp), false)
 	}
 	responseModel := result.Model
 	if responseModel == "" {
