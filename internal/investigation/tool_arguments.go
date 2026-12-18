@@ -109,6 +109,9 @@ func matchesToolArguments(value any, schema map[string]any, provider bool) bool 
 	return matchesArgumentType(value, schema, typeName, provider)
 }
 
+// Keep native evidence argument filtering unchanged. The new minLength and
+// minItems checks apply only to added providers; native dispatch still uses
+// the Kubernetes tools' typed validators.
 func matchesArgumentType(value any, schema map[string]any, typeName string, provider bool) bool {
 	switch typeName {
 	case "object":

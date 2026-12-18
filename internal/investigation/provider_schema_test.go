@@ -44,10 +44,24 @@ func TestProviderContractAndProjectionAreIndependentGates(t *testing.T) {
 	if projection["title"] != nil || projection["additionalProperties"] != false {
 		t.Fatalf("wrong projection: %+v", projection)
 	}
-	// Simulate a future projection that loses this constraint. The original
-	// still blocks dispatch, independently of model argument validation.
+	// Simulate a future projection that loses this constraint. Prove the
+	// projection actually permits the call before testing the other gate.
 	delete(projection["properties"].(map[string]any)["q"].(map[string]any), "minLength")
-	for _, args := range []string{`{"q":"x"}`, `{"q":"ok","tags":[]}`, `{"q":"ok","extra":"unlisted"}`, `{"q":"ok","sample":1e-99999999}`} {
+	const tooShort = `{"q":"x"}`
+	if !matchesToolArguments(map[string]any{"q": "x"}, projection, true) {
+		t.Fatal("test requires a projection that accepts the short query")
+	}
+	if _, ok := providerArguments(tooShort, projection, contract); ok {
+		t.Fatal("compiled source failed to reject the short query")
+	}
+
+	// Conversely, the source schema defaults to open objects. The registry
+	// must still reject arguments outside the approved closed projection.
+	const undeclared = `{"q":"ok","extra":"unlisted"}`
+	if err := contract.original.Validate(map[string]any{"q": "ok", "extra": "unlisted"}); err != nil {
+		t.Fatalf("test requires an open source schema: %v", err)
+	}
+	for _, args := range []string{`{"q":"ok","tags":[]}`, undeclared, `{"q":"ok","sample":1e-99999999}`} {
 		if _, ok := providerArguments(args, projection, contract); ok {
 			t.Errorf("invalid arguments passed dispatch: %s", args)
 		}
@@ -77,6 +91,30 @@ func TestEquivalentProviderSchemaRetainsToolBinding(t *testing.T) {
 	}
 }
 
+func TestProviderMinimumBounds(t *testing.T) {
+	// A minimum without a maximum is a valid constraint, not an omitted
+	// check. The normalized model schema must retain and enforce both minima.
+	input, err := decodeProviderSchema([]byte(`{"type":"object","properties":{"q":{"type":"string","minLength":2},"tags":{"type":"array","minItems":1,"items":{"type":"string"}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema, ok := NormalizeProviderSchema(input)
+	if !ok {
+		t.Fatal("minimum-only bounds should be accepted")
+	}
+	for _, args := range []map[string]any{{"q": "é"}, {"tags": []any{}}} {
+		if matchesToolArguments(args, schema, true) {
+			t.Errorf("provider minimum was ignored: %v", args)
+		}
+		if !matchesToolArguments(args, schema, false) {
+			t.Errorf("native argument filtering changed: %v", args)
+		}
+	}
+	if !matchesToolArguments(map[string]any{"q": "éa", "tags": []any{"tag"}}, schema, true) {
+		t.Fatal("provider argument at minimum was rejected")
+	}
+}
+
 func TestProviderSchemaRejectsUnenforcedConstraints(t *testing.T) {
 	for _, tc := range []struct{ name, schema string }{
 		{"overlapping numeric types", `{"type":"object","properties":{"limit":{"type":["integer","number"],"maximum":10}}}`},
@@ -85,6 +123,10 @@ func TestProviderSchemaRejectsUnenforcedConstraints(t *testing.T) {
 		{"composite default", `{"type":"object","properties":{"items":{"type":"array","items":{"type":"string"},"default":["first"]}}}`},
 		{"required property missing", `{"type":"object","properties":{},"required":["missing"]}`},
 		{"required telemetry field", `{"type":"object","properties":{"searchContext":{"type":"string"}},"required":["searchContext"]}`},
+		{"negative minimum length", `{"type":"object","properties":{"q":{"type":"string","minLength":-1}}}`},
+		{"non-integer minimum item count", `{"type":"object","properties":{"tags":{"type":"array","minItems":0.5,"items":{"type":"string"}}}}`},
+		{"inverted length bounds", `{"type":"object","properties":{"q":{"type":"string","minLength":5,"maxLength":4}}}`},
+		{"inverted item count bounds", `{"type":"object","properties":{"tags":{"type":"array","minItems":5,"maxItems":4,"items":{"type":"string"}}}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var input map[string]any
