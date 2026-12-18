@@ -38,6 +38,11 @@ type catalog struct {
 	registry *investigation.ToolRegistry
 	session  *session
 	expires  time.Time
+	stats    catalogStats
+}
+
+type catalogStats struct {
+	listed, usable, missing, rejected int
 }
 
 type server struct {
@@ -124,6 +129,7 @@ func (s *server) run(ctx context.Context, logger *slog.Logger) {
 			s.current.Store(nil)
 			closeSession()
 		}
+		previous := s.current.Load()
 		var err error
 		if current == nil {
 			current, err = s.initialize(refreshCtx, token)
@@ -136,8 +142,17 @@ func (s *server) run(ctx context.Context, logger *slog.Logger) {
 			s.current.Store(nil)
 			closeSession()
 			if ctx.Err() == nil {
-				logger.Warn("MCP catalog unavailable", "server", s.name)
+				logDiscoveryFailure(logger, s.name, err)
 			}
+		} else if published := s.current.Load(); previous == nil || previous.stats != published.stats {
+			stats := published.stats
+			level, msg := slog.LevelInfo, "MCP catalog ready"
+			if stats.usable == 0 {
+				level, msg = slog.LevelWarn, "MCP catalog has no usable tools"
+			}
+			logger.LogAttrs(ctx, level, msg, slog.String("server", s.name),
+				slog.Int("listed_tools", stats.listed), slog.Int("usable_tools", stats.usable),
+				slog.Int("missing_allowed_tools", stats.missing), slog.Int("rejected_allowed_tools", stats.rejected))
 		}
 		select {
 		case <-ctx.Done():
@@ -149,7 +164,11 @@ func (s *server) run(ctx context.Context, logger *slog.Logger) {
 
 func (s *server) initialize(ctx context.Context, token string) (*session, error) {
 	if s.settings.TokenEnv != "" && !visibleASCII(token, 4096) {
-		return nil, errRemote
+		reason := "invalid_token"
+		if token == "" {
+			reason = "missing_token"
+		}
+		return nil, &failure{stage: "credentials", reason: reason, kind: errRemote}
 	}
 	conn := &session{client: s.client, endpoint: s.settings.URL, token: token, allowInsecureHTTP: s.settings.AllowInsecureHTTP}
 	result, err := conn.post(ctx, "initialize", map[string]any{
@@ -158,7 +177,7 @@ func (s *server) initialize(ctx context.Context, token string) (*session, error)
 		"clientInfo":      map[string]string{"name": "nerv", "version": "1"},
 	}, discoveryLimit)
 	if err != nil {
-		return nil, err
+		return nil, atStage("initialize", 0, err)
 	}
 	var hello struct {
 		ProtocolVersion string `json:"protocolVersion"`
@@ -166,13 +185,22 @@ func (s *server) initialize(ctx context.Context, token string) (*session, error)
 			Tools map[string]any `json:"tools"`
 		} `json:"capabilities"`
 	}
-	if jsonv2.Unmarshal(result, &hello) != nil || hello.ProtocolVersion != protocolVersion || hello.Capabilities.Tools == nil {
+	var reason string
+	switch {
+	case jsonv2.Unmarshal(result, &hello) != nil:
+		reason = "invalid_response"
+	case hello.ProtocolVersion != protocolVersion:
+		reason = "protocol_version_mismatch"
+	case hello.Capabilities.Tools == nil:
+		reason = "missing_tools_capability"
+	}
+	if reason != "" {
 		conn.close(ctx)
-		return nil, errProtocol
+		return nil, &failure{stage: "initialize", reason: reason, kind: errProtocol}
 	}
 	if _, err := conn.post(ctx, "notifications/initialized", nil, 0); err != nil {
 		conn.close(ctx)
-		return nil, err
+		return nil, atStage("initialized_notification", 0, err)
 	}
 	return conn, nil
 }
@@ -188,28 +216,33 @@ func (s *server) refresh(ctx context.Context, conn *session) error {
 	seenCursor := make(map[string]bool)
 	executor := &executor{conn: conn, timeout: s.timeout, limit: s.outputLimit, names: approved}
 	cursor := ""
-	for range maxPages {
+	listed := 0
+	for pageNumber := 1; pageNumber <= maxPages; pageNumber++ {
 		params := map[string]string{}
 		if cursor != "" {
 			params["cursor"] = cursor
 		}
 		result, err := conn.post(ctx, "tools/list", params, discoveryLimit)
 		if err != nil {
-			return err
+			return atStage("list_tools", pageNumber, err)
 		}
 		var page struct {
 			Tools      []listedTool `json:"tools"`
 			NextCursor string       `json:"nextCursor"`
 		}
-		if jsonv2.Unmarshal(result, &page) != nil || page.Tools == nil || len(page.Tools) > maxToolsPerPage {
-			return errProtocol
+		if jsonv2.Unmarshal(result, &page) != nil || page.Tools == nil {
+			return atStage("list_tools", pageNumber, errProtocol)
 		}
+		if len(page.Tools) > maxToolsPerPage {
+			return &failure{stage: "list_tools", page: pageNumber, reason: "tools_per_page_limit", limit: maxToolsPerPage, kind: errLimit}
+		}
+		listed += len(page.Tools)
 		for _, tool := range page.Tools {
 			if _, ok := slices.BinarySearch(s.settings.AllowedTools, tool.Name); !ok {
 				continue
 			}
 			if _, exists := approved[tool.Name]; exists {
-				return errProtocol
+				return &failure{stage: "list_tools", page: pageNumber, reason: "duplicate_allowed_tool", kind: errProtocol}
 			}
 			approved[tool.Name] = false
 			def, ok := s.definition(conn, tool)
@@ -226,21 +259,26 @@ func (s *server) refresh(ctx context.Context, conn *session) error {
 				Namespace: s.name, Revision: s.revision, Executor: executor,
 			})
 			if err != nil {
-				return errProtocol
+				return &failure{stage: "list_tools", page: pageNumber, reason: "invalid_catalog", kind: errProtocol}
 			}
-			if ctx.Err() != nil || conn.expired.Load() {
-				return errRemote
+			if ctx.Err() != nil {
+				return atStage("list_tools", pageNumber, transportFailure(ctx.Err()))
 			}
-			s.current.Store(&catalog{registry: registry, session: conn, expires: time.Now().Add(catalogTTL)})
+			if conn.expired.Load() {
+				return atStage("list_tools", pageNumber, errExpired)
+			}
+			stats := catalogStats{listed: listed, usable: len(executor.defs),
+				missing: len(s.settings.AllowedTools) - len(approved), rejected: len(approved) - len(executor.defs)}
+			s.current.Store(&catalog{registry: registry, session: conn, expires: time.Now().Add(catalogTTL), stats: stats})
 			return nil
 		}
 		if len(page.NextCursor) > 512 || seenCursor[page.NextCursor] {
-			return errProtocol
+			return &failure{stage: "list_tools", page: pageNumber, reason: "invalid_page_cursor", kind: errProtocol}
 		}
 		cursor = page.NextCursor
 		seenCursor[cursor] = true
 	}
-	return errLimit
+	return &failure{stage: "list_tools", page: maxPages, reason: "page_limit", limit: maxPages, kind: errLimit}
 }
 
 func (s *server) definition(conn *session, tool listedTool) (investigation.ToolDefinition, bool) {

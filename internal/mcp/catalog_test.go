@@ -33,6 +33,11 @@ type request struct {
 func peer(t *testing.T, next func(http.ResponseWriter, *http.Request, request)) *httptest.Server {
 	t.Helper()
 	p := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && r.URL.Path == "/mcp" && r.Header.Get("Authorization") == "Bearer "+testToken &&
+			r.Header.Get("Mcp-Session-Id") == testSession && r.Header.Get("MCP-Protocol-Version") == protocolVersion {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
 		if r.Method != http.MethodPost || r.URL.Path != "/mcp" || r.Header.Get("Authorization") != "Bearer "+testToken ||
 			r.Header.Get("Accept") != "application/json, text/event-stream" {
 			t.Errorf("unexpected MCP route or headers: %s %s", r.Method, r.URL.Path)
