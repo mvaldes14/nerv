@@ -73,9 +73,11 @@ func (c Config) OperationalSettings() []OperationalSetting {
 	add("remediation", "remediation.github_app.private_key_env", c.GitHubApp.PrivateKey != "")
 	add("telemetry", "telemetry.otlp_endpoint", c.OTLPEndpoint != "")
 	add("telemetry", "telemetry.otlp_insecure", c.OTLPInsecure)
+	add("mcp", "mcp.enabled", c.MCPEnabled)
 	for name, server := range c.MCPServers {
 		prefix := "mcp.servers." + name
 		add("mcp", prefix+".transport", server.Transport)
+		add("mcp", prefix+".revision", server.Revision)
 		add("mcp", prefix+".url", server.URL != "")
 		add("mcp", prefix+".auth.token_env", server.TokenEnv != "")
 		add("mcp", prefix+".tools.allow", append([]string(nil), server.AllowedTools...))

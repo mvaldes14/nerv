@@ -82,4 +82,5 @@ telemetry:
   otlp_insecure: true
 
 mcp:
+  enabled: false
   servers: {}

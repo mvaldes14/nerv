@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 const configFileEnv = "NERV_CONFIG_FILE"
 
 type MCPServer struct {
+	Revision       string
 	Transport      string
 	URL            string
 	TokenEnv       string
@@ -28,6 +30,7 @@ type yamlAuth struct {
 	TokenEnv *string `yaml:"token_env"`
 }
 type yamlMCPServer struct {
+	Revision  string   `yaml:"revision"`
 	Transport *string  `yaml:"transport"`
 	URL       *string  `yaml:"url"`
 	Auth      yamlAuth `yaml:"auth"`
@@ -131,6 +134,7 @@ type configFile struct {
 		Timeout *string `yaml:"timeout"`
 	} `yaml:"http"` // v1 compatibility alias
 	MCP struct {
+		Enabled *bool                    `yaml:"enabled"`
 		Servers map[string]yamlMCPServer `yaml:"servers"`
 	} `yaml:"mcp"`
 }
@@ -159,6 +163,10 @@ func readConfigFile(path string) (*configFile, map[string]MCPServer, error) {
 	if file.Version == nil || *file.Version != 1 {
 		return nil, nil, fmt.Errorf("config.version must be 1")
 	}
+	enabled := valueOr(file.MCP.Enabled, false)
+	if enabled && (len(file.MCP.Servers) == 0 || len(file.MCP.Servers) > 4) {
+		return nil, nil, fmt.Errorf("mcp.enabled requires 1–4 configured servers")
+	}
 	servers := make(map[string]MCPServer, len(file.MCP.Servers))
 	for name, item := range file.MCP.Servers {
 		transport, endpoint := valueOr(item.Transport, ""), valueOr(item.URL, "")
@@ -169,6 +177,14 @@ func readConfigFile(path string) (*configFile, map[string]MCPServer, error) {
 		if err != nil || parsedURL.Scheme != "https" || parsedURL.Host == "" || parsedURL.User != nil {
 			return nil, nil, fmt.Errorf("mcp.servers.%s.url must be an HTTPS URL without credentials", name)
 		}
+		if enabled {
+			if parsedURL.Hostname() == "" || parsedURL.RawQuery != "" || parsedURL.ForceQuery || parsedURL.Fragment != "" {
+				return nil, nil, fmt.Errorf("mcp server %q URL must not contain a query or fragment", name)
+			}
+			if !validMCPPolicy(name, item.Revision, item.Tools.Allow) {
+				return nil, nil, fmt.Errorf("mcp server %q requires a valid namespace, policy revision and 1–4 unique tool names", name)
+			}
+		}
 		timeoutSeconds := 0
 		if item.Timeout != nil {
 			duration, err := time.ParseDuration(*item.Timeout)
@@ -178,18 +194,33 @@ func readConfigFile(path string) (*configFile, map[string]MCPServer, error) {
 			timeoutSeconds = int(duration / time.Second)
 		}
 		tokenEnv := valueOr(item.Auth.TokenEnv, "")
-		if tokenEnv != "" {
-			if os.Getenv(tokenEnv) == "" {
-				return nil, nil, fmt.Errorf("secret reference %q is not set", tokenEnv)
-			}
-		}
 		maxOutputBytes := valueOr(item.MaxOutputBytes, 0)
-		if maxOutputBytes < 0 {
-			return nil, nil, fmt.Errorf("mcp.servers.%s.max_output_bytes must not be negative", name)
+		if maxOutputBytes < 0 || enabled && maxOutputBytes > 0 && maxOutputBytes < 256 {
+			return nil, nil, fmt.Errorf("mcp.servers.%s.max_output_bytes must be zero (inherit) or at least 256 bytes when enabled", name)
 		}
-		servers[name] = MCPServer{Transport: transport, URL: endpoint, TokenEnv: tokenEnv, AllowedTools: append([]string(nil), item.Tools.Allow...), TimeoutSeconds: timeoutSeconds, MaxOutputBytes: maxOutputBytes}
+		servers[name] = MCPServer{Revision: item.Revision, Transport: transport, URL: endpoint, TokenEnv: tokenEnv, AllowedTools: append([]string(nil), item.Tools.Allow...), TimeoutSeconds: timeoutSeconds, MaxOutputBytes: maxOutputBytes}
 	}
 	return &file, servers, nil
+}
+
+var (
+	mcpNamespace = regexp.MustCompile("^[a-z][a-z0-9]{0,23}$")
+	mcpRevision  = regexp.MustCompile("^[A-Za-z0-9_-]{1,96}$")
+	mcpToolName  = regexp.MustCompile("^[A-Za-z0-9_-]+$")
+)
+
+func validMCPPolicy(namespace, revision string, allowed []string) bool {
+	if !mcpNamespace.MatchString(namespace) || !mcpRevision.MatchString(revision) || len(allowed) == 0 || len(allowed) > 4 {
+		return false
+	}
+	seen := make(map[string]bool, len(allowed))
+	for _, name := range allowed {
+		if !mcpToolName.MatchString(name) || len("ext_"+namespace+"_"+name) > 64 || seen[name] {
+			return false
+		}
+		seen[name] = true
+	}
+	return true
 }
 
 func applyConfigFile(cfg *Config, file *configFile, mcp map[string]MCPServer) error {
@@ -331,6 +362,9 @@ func applyConfigFile(cfg *Config, file *configFile, mcp map[string]MCPServer) er
 	setString(&cfg.GitHubApp.AppID, file.Remediation.GitHubApp.AppID, "NERV_GITHUB_APP_ID")
 	setString(&cfg.GitHubApp.InstallationID, file.Remediation.GitHubApp.InstallationID, "NERV_GITHUB_APP_INSTALLATION_ID")
 	cfg.GitHubApp.Timeout = cfg.HTTPTimeout
+	if file.MCP.Enabled != nil {
+		cfg.MCPEnabled = *file.MCP.Enabled
+	}
 	cfg.MCPServers = mcp
 	return nil
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/mvaldes14/nerv/internal/investigation"
 	k8stools "github.com/mvaldes14/nerv/internal/kubernetes"
 	"github.com/mvaldes14/nerv/internal/llm"
+	"github.com/mvaldes14/nerv/internal/mcp"
 	"github.com/mvaldes14/nerv/internal/notify"
 	"github.com/mvaldes14/nerv/internal/remediation"
 	"github.com/mvaldes14/nerv/internal/store"
@@ -165,6 +166,12 @@ func buildService(ctx context.Context, cfg config.Config, postgres *store.Postgr
 	if err != nil {
 		cleanup()
 		return nil, nil, nil, nil, fmt.Errorf("register investigation tools: %w", err)
+	}
+
+	toolExecutor, stopMCP := mcp.Start(ctx, cfg, toolExecutor, logger)
+	cleanup = func() {
+		dbos.Shutdown(dbosCtx, 10*time.Second)
+		stopMCP()
 	}
 
 	var notifier investigation.Notifier

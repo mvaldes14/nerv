@@ -71,13 +71,37 @@ nerv --config /etc/nerv/config.yaml serve
 nerv --config /etc/nerv/config.yaml ask "why is deployment unhealthy?"
 ```
 
-`NERV_CONFIG_FILE` remains supported when `--config` is omitted. Command-line path takes precedence. Unknown keys, duplicate keys, multiple YAML documents, unsupported versions, invalid values, and unresolved secret references fail startup. Explicit `0`, `false`, and empty lists are retained as supplied, then validated against the same runtime constraints as legacy values.
+`NERV_CONFIG_FILE` remains supported when `--config` is omitted. Command-line path takes precedence. Unknown keys, duplicate keys, multiple YAML documents, unsupported versions, invalid values, and unresolved required secret references fail startup. Missing MCP credentials only disable the affected optional catalog. Explicit `0`, `false`, and empty lists are retained as supplied, then validated against the same runtime constraints as legacy values.
 
 Secret values are never accepted inline. `database.url_env`, `notifications.gotify_token_env`, and each MCP server's `auth.token_env` name environment variables holding secret values. `llm.auth.token_env` may be used when an Agent Gateway token is required; omit it when authentication is optional. The `NERV_AGENTGATEWAY_TOKEN` environment variable remains supported directly for deployments that supply a token. The GitHub App private key, API auth token, and other secret credentials remain environment-supplied. Non-secret GitHub App ID and installation ID can be configured under `remediation.github_app` or kept in legacy environment variables. Loading YAML does not set, unset, or rewrite process environment variables.
 
 For compatibility with the initial YAML loader, `notification.debounce` and `http.timeout` remain accepted aliases. New files should use `notifications.debounce` and `server.http_timeout`.
 
-MCP configuration remains declarative; this change does not add or alter MCP tool execution.
+### Optional MCP tools
+
+MCP is off unless `mcp.enabled: true` is set. Existing server definitions do not activate on upgrade. Example (replace route, tool and secret reference with reviewed values):
+
+```yaml
+mcp:
+  enabled: true
+  servers:
+    observability:
+      transport: streamable_http
+      url: https://gateway.example.net/mcp/observability
+      revision: read-only-v1
+      auth:
+        token_env: NERV_OBSERVABILITY_MCP_TOKEN
+      tools:
+        allow: [query_metrics]
+      timeout: 5s
+      max_output_bytes: 8192
+```
+
+- Configure up to four servers and four exact tool names per server. Namespaces use 1–24 lowercase letters/digits and begin with a letter. Tool names use ASCII letters, digits, underscores or hyphens and must fit the 64-character alias `ext_<namespace>_<name>`. Use only trusted endpoints and server-enforced read-only credentials; allowlisting a name does not make its backend read-only.
+- Use HTTPS URLs without userinfo, query or fragment. MCP credentials are separate from inference credentials. Omit `auth.token_env` only for a backend that does not require a token. Bump the non-secret `revision` when the backend identity, permission scope or tool semantics change without a route/config change. Rotate token values without changing revision when permission scope is unchanged.
+- `timeout` (whole seconds) and `max_output_bytes` (minimum 256) can lower the global limits; omit them to inherit (zero bytes also inherits). The byte limit covers tool responses including protocol framing and the retained evidence envelope.
+- Compatible servers negotiate MCP `2025-06-18` and serve Streamable HTTP POST (JSON or SSE). Unsupported schemas are omitted, never weakened: objects must declare `properties` and `additionalProperties: false`; supported child types are objects, arrays, strings, integers and booleans with the registry's limited constraints. References, unions, enums and unknown keywords are not supported. Tool descriptions and schemas are capped at 512 and 2,048 bytes respectively.
+- Discovery is asynchronous. A cold-start investigation (including a one-shot `nerv ask`) may see only native tools. Prefer the running server for requests that need MCP. Missing credentials, unreachable endpoints and failed discovery never block native investigations. No manifests enable MCP.
 
 `get_resource_utilization` uses the optional `metrics.k8s.io/v1beta1` Pod Metrics API. `get_node_metrics` and `list_node_metrics` use the Node Metrics API for exact-node details and cluster-wide rankings, respectively. Base manifests grant read-only `get`/`list` on `pods` and `nodes` in that API group. On custom RBAC, grant these verbs explicitly; node metrics and inventory are cluster-scoped. If Metrics API is absent or denied, native node status and inventory, workload discovery, events, logs, and health tools continue working. See [node observability](node-observability.md) for sample semantics and deferred telemetry.
 
