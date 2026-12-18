@@ -151,7 +151,7 @@ func (s *server) initialize(ctx context.Context, token string) (*session, error)
 	if s.settings.TokenEnv != "" && !visibleASCII(token, 4096) {
 		return nil, errRemote
 	}
-	conn := &session{client: s.client, endpoint: s.settings.URL, token: token}
+	conn := &session{client: s.client, endpoint: s.settings.URL, token: token, allowInsecureHTTP: s.settings.AllowInsecureHTTP}
 	result, err := conn.post(ctx, "initialize", map[string]any{
 		"protocolVersion": protocolVersion,
 		"capabilities":    map[string]any{},

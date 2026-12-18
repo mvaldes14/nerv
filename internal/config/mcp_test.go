@@ -1,11 +1,53 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestMCPPlainHTTPRequiresOptInAndNoAuth(t *testing.T) {
+	const yaml = `version: 1
+mcp:
+  enabled: true
+  servers:
+    obs:
+      transport: streamable_http
+      url: %s
+      revision: read-only-v1
+      tools:
+        allow: [query]
+%s`
+	for _, tc := range []struct {
+		name, endpoint, extra, wantErr string
+		wantInsecure                   bool
+	}{
+		{"plain HTTP defaults to off", "http://mock.example/mcp", "", "requires HTTPS unless insecure is true", false},
+		{"explicit opt-out", "http://mock.example/mcp", "      insecure: false\n", "requires HTTPS unless insecure is true", false},
+		{"plain HTTP opt-in", "http://mock.example/mcp", "      insecure: true\n", "", true},
+		{"reject bearer config on HTTP", "http://mock.example/mcp", "      insecure: true\n      auth:\n        token_env: MOCK_MCP_TOKEN\n", "auth.token_env requires HTTPS", false},
+		{"reject userinfo on HTTP", "http://user:secret@mock.example/mcp", "      insecure: true\n", "URL without credentials", false},
+		{"reject query on HTTP", "http://mock.example/mcp?token=secret", "      insecure: true\n", "must not contain a query", false},
+		{"keep HTTPS with bearer auth", "https://mock.example/mcp", "      auth:\n        token_env: MOCK_MCP_TOKEN\n", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, fmt.Appendf(nil, yaml, tc.endpoint, tc.extra), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadFile(path)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("want %q, got %v", tc.wantErr, err)
+				}
+			} else if err != nil || cfg.MCPServers["obs"].AllowInsecureHTTP != tc.wantInsecure {
+				t.Fatalf("unexpected config: allow HTTP=%v, err=%v", cfg.MCPServers["obs"].AllowInsecureHTTP, err)
+			}
+		})
+	}
+}
 
 func TestMCPOptInPolicy(t *testing.T) {
 	const yaml = `version: 1

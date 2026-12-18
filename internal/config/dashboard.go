@@ -77,6 +77,7 @@ func (c Config) OperationalSettings() []OperationalSetting {
 	for name, server := range c.MCPServers {
 		prefix := "mcp.servers." + name
 		add("mcp", prefix+".transport", server.Transport)
+		add("mcp", prefix+".insecure", server.AllowInsecureHTTP)
 		add("mcp", prefix+".revision", server.Revision)
 		add("mcp", prefix+".url", server.URL != "")
 		add("mcp", prefix+".auth.token_env", server.TokenEnv != "")

@@ -34,12 +34,13 @@ func newHTTPClient(transport http.RoundTripper) *http.Client {
 }
 
 type session struct {
-	client   *http.Client
-	endpoint string
-	token    string
-	id       string
-	sequence atomic.Uint64
-	expired  atomic.Bool
+	client            *http.Client
+	allowInsecureHTTP bool
+	endpoint          string
+	token             string
+	id                string
+	sequence          atomic.Uint64
+	expired           atomic.Bool
 }
 
 type rpcRequest struct {
@@ -70,7 +71,9 @@ func (s *session) post(ctx context.Context, method string, params any, limit int
 	if err != nil {
 		return nil, errProtocol
 	}
-	s.headers(req, method != "initialize")
+	if !s.setHeaders(req, method != "initialize") {
+		return nil, errProtocol
+	}
 	req.Header.Set("Content-Type", "application/json")
 	res, err := s.client.Do(req)
 	if err != nil {
@@ -169,7 +172,12 @@ func readEventResponse(body io.Reader, limit int, id uint64) (rpcResponse, error
 	}
 }
 
-func (s *session) headers(req *http.Request, initialized bool) {
+func (s *session) setHeaders(req *http.Request, initialized bool) bool {
+	// Defense in depth: no bearer header on plaintext, even if an
+	// invalid Config was constructed without the YAML loader.
+	if req.URL.Scheme != "https" && (req.URL.Scheme != "http" || !s.allowInsecureHTTP || s.token != "") {
+		return false
+	}
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	if s.token != "" {
 		req.Header.Set("Authorization", "Bearer "+s.token)
@@ -180,6 +188,7 @@ func (s *session) headers(req *http.Request, initialized bool) {
 			req.Header.Set("Mcp-Session-Id", s.id)
 		}
 	}
+	return true
 }
 
 func (s *session) close(ctx context.Context) {
@@ -187,10 +196,9 @@ func (s *session) close(ctx context.Context) {
 		return
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, s.endpoint, nil)
-	if err != nil {
+	if err != nil || !s.setHeaders(req, true) {
 		return
 	}
-	s.headers(req, true)
 	if res, err := s.client.Do(req); err == nil {
 		res.Body.Close()
 	}

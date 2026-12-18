@@ -17,24 +17,26 @@ import (
 const configFileEnv = "NERV_CONFIG_FILE"
 
 type MCPServer struct {
-	Revision       string
-	Transport      string
-	URL            string
-	TokenEnv       string
-	AllowedTools   []string
-	TimeoutSeconds int
-	MaxOutputBytes int
+	AllowInsecureHTTP bool `json:",omitempty"`
+	Revision          string
+	Transport         string
+	URL               string
+	TokenEnv          string
+	AllowedTools      []string
+	TimeoutSeconds    int
+	MaxOutputBytes    int
 }
 
 type yamlAuth struct {
 	TokenEnv *string `yaml:"token_env"`
 }
 type yamlMCPServer struct {
-	Revision  string   `yaml:"revision"`
-	Transport *string  `yaml:"transport"`
-	URL       *string  `yaml:"url"`
-	Auth      yamlAuth `yaml:"auth"`
-	Tools     struct {
+	AllowInsecureHTTP bool     `yaml:"insecure"`
+	Revision          string   `yaml:"revision"`
+	Transport         *string  `yaml:"transport"`
+	URL               *string  `yaml:"url"`
+	Auth              yamlAuth `yaml:"auth"`
+	Tools             struct {
 		Allow []string `yaml:"allow"`
 	} `yaml:"tools"`
 	Timeout        *string `yaml:"timeout"`
@@ -174,13 +176,23 @@ func readConfigFile(path string) (*configFile, map[string]MCPServer, error) {
 			return nil, nil, fmt.Errorf("mcp.servers.%s.transport must be streamable_http", name)
 		}
 		parsedURL, err := url.Parse(endpoint)
-		if err != nil || parsedURL.Scheme != "https" || parsedURL.Host == "" || parsedURL.User != nil {
-			return nil, nil, fmt.Errorf("mcp.servers.%s.url must be an HTTPS URL without credentials", name)
+		if err != nil || parsedURL.Hostname() == "" || parsedURL.User != nil ||
+			(parsedURL.Scheme != "https" && parsedURL.Scheme != "http") {
+			return nil, nil, fmt.Errorf("mcp.servers.%s.url must be an HTTP(S) URL without credentials", name)
+		}
+		tokenEnv := valueOr(item.Auth.TokenEnv, "")
+		if parsedURL.Scheme == "http" {
+			if !item.AllowInsecureHTTP {
+				return nil, nil, fmt.Errorf("mcp.servers.%s.url requires HTTPS unless insecure is true", name)
+			}
+			if tokenEnv != "" {
+				return nil, nil, fmt.Errorf("mcp.servers.%s.auth.token_env requires HTTPS", name)
+			}
+		}
+		if (enabled || parsedURL.Scheme == "http") && (parsedURL.RawQuery != "" || parsedURL.ForceQuery || parsedURL.Fragment != "") {
+			return nil, nil, fmt.Errorf("mcp server %q URL must not contain a query or fragment", name)
 		}
 		if enabled {
-			if parsedURL.Hostname() == "" || parsedURL.RawQuery != "" || parsedURL.ForceQuery || parsedURL.Fragment != "" {
-				return nil, nil, fmt.Errorf("mcp server %q URL must not contain a query or fragment", name)
-			}
 			if !validMCPPolicy(name, item.Revision, item.Tools.Allow) {
 				return nil, nil, fmt.Errorf("mcp server %q requires a valid namespace, policy revision and 1–4 unique tool names", name)
 			}
@@ -193,12 +205,11 @@ func readConfigFile(path string) (*configFile, map[string]MCPServer, error) {
 			}
 			timeoutSeconds = int(duration / time.Second)
 		}
-		tokenEnv := valueOr(item.Auth.TokenEnv, "")
 		maxOutputBytes := valueOr(item.MaxOutputBytes, 0)
 		if maxOutputBytes < 0 || enabled && maxOutputBytes > 0 && maxOutputBytes < 256 {
 			return nil, nil, fmt.Errorf("mcp.servers.%s.max_output_bytes must be zero (inherit) or at least 256 bytes when enabled", name)
 		}
-		servers[name] = MCPServer{Revision: item.Revision, Transport: transport, URL: endpoint, TokenEnv: tokenEnv, AllowedTools: append([]string(nil), item.Tools.Allow...), TimeoutSeconds: timeoutSeconds, MaxOutputBytes: maxOutputBytes}
+		servers[name] = MCPServer{AllowInsecureHTTP: item.AllowInsecureHTTP, Revision: item.Revision, Transport: transport, URL: endpoint, TokenEnv: tokenEnv, AllowedTools: append([]string(nil), item.Tools.Allow...), TimeoutSeconds: timeoutSeconds, MaxOutputBytes: maxOutputBytes}
 	}
 	return &file, servers, nil
 }
