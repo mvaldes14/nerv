@@ -124,7 +124,7 @@ PostgreSQL housekeeping is opt-in. Use `nerv retention status` to inspect the po
 
 Request examples and response fields: [docs/api.md](docs/api.md).
 
-Environment variables and service addresses: [docs/configuration.md](docs/configuration.md).
+Environment variables and service addresses: [docs/configuration.md](docs/configuration.md). For optional MCP onboarding and troubleshooting, see the [MCP operator runbook](docs/mcp-operations.md).
 
 ## Deployment
 
@@ -174,7 +174,7 @@ docs/                 architecture, API, and testing notes
 
 - Kubernetes access is read-only.
 - Tools use `client-go`; NERV does not execute shell commands.
-- Core investigation uses native Kubernetes API reads. Optional Metrics API and future MCP integrations may deepen research but are not required for baseline answers.
+- Core investigation uses native Kubernetes API reads. Optional Metrics API and MCP tools can add evidence but are not required for baseline answers.
 - Agent rounds, tool calls, tokens, time, concurrency, logs, evidence, and tool output have validated limits.
 - Logs, events, status messages, and annotations are treated as untrusted input.
 - Agentgateway fallback is disabled unless `NERV_LLM_FALLBACK_MODEL` is explicitly configured, and only retryable primary provider/transport failures qualify.

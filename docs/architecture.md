@@ -46,6 +46,8 @@ The added-provider path uses the existing tool span helper with bounded alias an
 
 ### M2: Optional MCP client
 
+For route checks and operational troubleshooting, see the [MCP operator runbook](mcp-operations.md).
+
 - MCP stays disabled by default. NERV makes separate Streamable HTTP requests even when Agentgateway fronts both inference and MCP. HTTPS is required by default; trusted development backends can opt into plaintext and cannot use bearer credentials. Only operator-configured routes and exact allowlist names participate. NERV requests no client capabilities (such as sampling) and uses only tool discovery and calls. Use read-only backend policy and credentials; MCP annotations do not authorize tools.
 - Discovery initializes a session asynchronously and scans up to 32 `tools/list` pages and 4 MiB of combined list responses per server every 30 seconds. It retains only supported allowlist matches. Catalogs expire after two minutes and are withdrawn on a failed refresh or expired session. Each successful sweep replaces that server's catalog atomically. It never blocks startup, readiness, or native investigations.
 - A tool call uses the tighter server/workflow deadline and byte limit. NERV accepts bounded JSON and SSE POST responses, never follows redirects or provider links, and exposes only bounded text or structured observations. Protocol errors, `isError`, unsupported content, and discarded output cannot ground findings. MCP observations cannot establish Kubernetes resource identity.

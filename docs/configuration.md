@@ -79,7 +79,7 @@ For compatibility with the initial YAML loader, `notification.debounce` and `htt
 
 ### Optional MCP tools
 
-MCP is off unless `mcp.enabled: true` is set. Existing server definitions do not activate on upgrade. Example (replace route, tool and secret reference with reviewed values):
+MCP is off unless `mcp.enabled: true` is set. Existing server definitions do not activate on upgrade. For route checks, rollout, and interpreting discovery logs, see the [MCP operator runbook](mcp-operations.md). Example (replace route, tool and secret reference with reviewed values):
 
 ```yaml
 mcp:
