@@ -109,6 +109,9 @@ func matchesToolArguments(value any, schema map[string]any, provider bool) bool 
 	return matchesArgumentType(value, schema, typeName, provider)
 }
 
+// Keep native evidence argument filtering unchanged. The new minLength and
+// minItems checks apply only to added providers; native dispatch still uses
+// the Kubernetes tools' typed validators.
 func matchesArgumentType(value any, schema map[string]any, typeName string, provider bool) bool {
 	switch typeName {
 	case "object":
@@ -139,6 +142,9 @@ func matchesArgumentType(value any, schema map[string]any, typeName string, prov
 	case "string":
 		text, ok := value.(string)
 		if !ok || !enumAllows(value, schema["enum"]) {
+			return false
+		}
+		if minimum, ok := schemaNumber(schema["minLength"]); provider && ok && float64(len([]rune(text))) < minimum {
 			return false
 		}
 		if maximum, ok := schemaNumber(schema["maxLength"]); ok && float64(len([]rune(text))) > maximum {
@@ -177,6 +183,9 @@ func matchesArgumentType(value any, schema map[string]any, typeName string, prov
 	case "array":
 		items, ok := value.([]any)
 		if !ok {
+			return false
+		}
+		if minimum, ok := schemaNumber(schema["minItems"]); provider && ok && float64(len(items)) < minimum {
 			return false
 		}
 		if maximum, ok := schemaNumber(schema["maxItems"]); ok && float64(len(items)) > maximum {
@@ -249,14 +258,14 @@ func normalizeProviderSchema(schema map[string]any, depth int) (map[string]any, 
 			if !types["array"] {
 				return nil, false
 			}
-		case "maxLength", "maxItems", "minimum", "maximum":
-			forType := map[string]string{"maxLength": "string", "maxItems": "array", "minimum": "integer", "maximum": "integer"}
+		case "minLength", "maxLength", "minItems", "maxItems", "minimum", "maximum":
+			forType := map[string]string{"minLength": "string", "maxLength": "string", "minItems": "array", "maxItems": "array", "minimum": "integer", "maximum": "integer"}
 			n, ok := schemaNumber(value)
 			if raw, exact := value.(json.Number); exact {
 				_, err := raw.Int64()
 				ok = ok && err == nil
 			}
-			if !ok || !types[forType[key]] || math.Trunc(n) != n || math.Abs(n) > (1<<53)-1 || (n < 0 && (key == "maxLength" || key == "maxItems")) {
+			if !ok || !types[forType[key]] || math.Trunc(n) != n || math.Abs(n) > (1<<53)-1 || (n < 0 && key != "minimum" && key != "maximum") {
 				return nil, false
 			}
 		default:
@@ -318,10 +327,12 @@ func normalizeProviderSchema(schema map[string]any, depth int) (map[string]any, 
 		}
 		out["items"] = normalized
 	}
-	minimum, hasMin := schemaNumber(schema["minimum"])
-	maximum, hasMax := schemaNumber(schema["maximum"])
-	if hasMin && hasMax && minimum > maximum {
-		return nil, false
+	for _, bounds := range [][2]string{{"minimum", "maximum"}, {"minLength", "maxLength"}, {"minItems", "maxItems"}} {
+		minimum, hasMin := schemaNumber(schema[bounds[0]])
+		maximum, hasMax := schemaNumber(schema[bounds[1]])
+		if hasMin && hasMax && minimum > maximum {
+			return nil, false
+		}
 	}
 	if value, exists := out["default"]; exists && !matchesToolArguments(value, out, true) {
 		return nil, false

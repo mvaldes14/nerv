@@ -21,6 +21,8 @@ type ToolFunction struct {
 type ToolDefinition struct {
 	Type     string       `json:"type"`
 	Function ToolFunction `json:"function"`
+
+	providerContract *providerContract // Never serialized into prompts or checkpoints.
 }
 
 type ToolCallFunction struct {

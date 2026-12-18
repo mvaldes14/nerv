@@ -26,13 +26,14 @@ import (
 )
 
 const (
-	refreshInterval = 30 * time.Second
-	catalogTTL      = 2 * time.Minute
-	initializeLimit = 64 << 10 // Includes JSON-RPC or SSE framing.
-	catalogLimit    = 4 << 20  // Combined tools/list bytes across all pages.
-	maxPages        = 32
-	maxSchemaBytes  = 16 << 10
-	maxDescription  = 2 << 10
+	refreshInterval  = 30 * time.Second
+	catalogTTL       = 2 * time.Minute
+	initializeLimit  = 64 << 10 // Includes JSON-RPC or SSE framing.
+	catalogLimit     = 4 << 20  // Combined tools/list bytes across all pages.
+	maxPages         = 32
+	maxSchemaBytes   = 16 << 10
+	maxDescription   = 2 << 10
+	maxRejectionLogs = 16
 )
 
 type catalog struct {
@@ -40,6 +41,11 @@ type catalog struct {
 	session  *session
 	expires  time.Time
 	stats    catalogStats
+	rejected []toolRejection
+}
+
+type toolRejection struct {
+	name, reason, keyword string
 }
 
 type catalogStats struct {
@@ -155,6 +161,15 @@ func (s *server) run(ctx context.Context, logger *slog.Logger) {
 				slog.Int("listed_tools", stats.listed), slog.Int("usable_tools", stats.usable),
 				slog.Int("missing_allowed_tools", stats.missing), slog.Int("rejected_allowed_tools", stats.rejected))
 		}
+		if published := s.current.Load(); err == nil && published != nil && (previous == nil || !slices.Equal(previous.rejected, published.rejected)) {
+			for _, rejected := range published.rejected {
+				attrs := []slog.Attr{slog.String("server", s.name), slog.String("tool", rejected.name), slog.String("reason", rejected.reason)}
+				if rejected.keyword != "" {
+					attrs = append(attrs, slog.String("keyword", rejected.keyword))
+				}
+				logger.LogAttrs(ctx, slog.LevelWarn, "MCP tool definition rejected", attrs...)
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -267,7 +282,7 @@ func (s *server) refresh(ctx context.Context, conn *session) error {
 			}
 			stats := catalogStats{listed: listed, usable: len(executor.defs),
 				missing: len(s.settings.AllowedTools) - len(approved), rejected: len(approved) - len(executor.defs)}
-			s.current.Store(&catalog{registry: registry, session: conn, expires: time.Now().Add(catalogTTL), stats: stats})
+			s.current.Store(&catalog{registry: registry, session: conn, expires: time.Now().Add(catalogTTL), stats: stats, rejected: executor.rejected})
 			return nil
 		}
 		// Cursors are opaque UTF-8 strings. Bound their size and reject loops;
@@ -306,10 +321,12 @@ func (s *server) scanTools(ctx context.Context, raw jsontext.Value, executor *ex
 		if _, exists := executor.names[tool.Name]; exists {
 			return 0, &failure{reason: "duplicate_allowed_tool", kind: errProtocol}
 		}
-		def, ok := s.definition(executor.conn, tool)
-		executor.names[tool.Name] = ok
-		if ok {
+		def, rejection := s.definition(executor.conn, tool)
+		executor.names[tool.Name] = rejection == nil
+		if rejection == nil {
 			executor.defs = append(executor.defs, def)
+		} else if len(executor.rejected) < maxRejectionLogs {
+			executor.rejected = append(executor.rejected, toolRejection{tool.Name, rejection.Reason, rejection.Keyword})
 		}
 	}
 	if _, err := d.ReadToken(); err != nil {
@@ -318,25 +335,38 @@ func (s *server) scanTools(ctx context.Context, raw jsontext.Value, executor *ex
 	return count, nil
 }
 
-func (s *server) definition(conn *session, tool listedTool) (investigation.ToolDefinition, bool) {
-	if len(tool.InputSchema) == 0 || len(tool.InputSchema) > maxSchemaBytes || len(tool.Description) > maxDescription {
-		return investigation.ToolDefinition{}, false
+func (s *server) definition(conn *session, tool listedTool) (investigation.ToolDefinition, *investigation.ProviderSchemaError) {
+	reject := func(reason string) (investigation.ToolDefinition, *investigation.ProviderSchemaError) {
+		return investigation.ToolDefinition{}, &investigation.ProviderSchemaError{Reason: reason}
+	}
+	if len(tool.InputSchema) == 0 {
+		return reject("missing_input_schema")
+	}
+	if len(tool.InputSchema) > maxSchemaBytes {
+		return reject("input_schema_byte_limit")
+	}
+	if len(tool.Description) > maxDescription {
+		return reject("description_byte_limit")
 	}
 	var schema map[string]any
 	d := json.NewDecoder(bytes.NewReader(tool.InputSchema))
 	d.UseNumber()
-	if d.Decode(&schema) != nil {
-		return investigation.ToolDefinition{}, false
+	if d.Decode(&schema) != nil || schema == nil {
+		return reject("invalid_json_schema")
 	}
-	schema, ok := investigation.NormalizeProviderSchema(schema)
-	if !ok {
-		return investigation.ToolDefinition{}, false
+	def, err := investigation.NewProviderToolDefinition(tool.Name, tool.Description, schema)
+	if err != nil {
+		var diagnostic *investigation.ProviderSchemaError
+		if errors.As(err, &diagnostic) {
+			return investigation.ToolDefinition{}, diagnostic
+		}
+		return reject("invalid_json_schema")
 	}
-	def := investigation.ToolDefinition{Type: "function", Function: investigation.ToolFunction{
-		Name: tool.Name, Description: tool.Description, Parameters: schema,
-	}}
 	encoded, _ := json.Marshal(def)
-	return def, !conn.containsCredential(encoded)
+	if conn.containsCredential(encoded) {
+		return reject("credential_in_definition")
+	}
+	return def, nil
 }
 
 func (s *session) containsCredential(encoded []byte) bool {
