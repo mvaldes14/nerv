@@ -99,8 +99,7 @@ mcp:
 		{"fragment", "/mcp", "/mcp#something", false, true},
 		{"empty allowlist", "[query]", "[]", false, true},
 		{"duplicate name", "[query]", "[query, query]", false, true},
-		{"five tool names", "[query]", "[query, first, second, third, fourth]", true, false},
-		{"too many names", "[query]", "[query, first, second, third, fourth, fifth, sixth, seventh, eighth]", false, true},
+		{"operator-defined allowlist length", "[query]", "[query, first, second, third, fourth, fifth, sixth, seventh, eighth]", true, false},
 		{"small output", "      tools:", "      max_output_bytes: 42\n      tools:", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
