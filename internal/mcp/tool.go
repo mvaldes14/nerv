@@ -13,11 +13,12 @@ import (
 )
 
 type executor struct {
-	conn    *session
-	timeout time.Duration
-	limit   int
-	defs    []investigation.ToolDefinition
-	names   map[string]bool
+	conn     *session
+	timeout  time.Duration
+	limit    int
+	defs     []investigation.ToolDefinition
+	names    map[string]bool
+	rejected []toolRejection
 }
 
 func (e *executor) Definitions() []investigation.ToolDefinition { return e.defs }

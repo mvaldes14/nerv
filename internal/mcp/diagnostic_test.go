@@ -135,9 +135,19 @@ func TestDiscoveryLogsUsefulMetadataWithoutPayloads(t *testing.T) {
 			var logs stopAfterLog
 			logs.stop = cancel
 			s.run(ctx, slog.New(slog.NewJSONHandler(&logs, nil)))
+			dec := json.NewDecoder(strings.NewReader(logs.String()))
 			var got map[string]any
-			if err := json.Unmarshal(logs.Bytes(), &got); err != nil {
-				t.Fatalf("expected one catalog log: %v", err)
+			if err := dec.Decode(&got); err != nil {
+				t.Fatalf("expected catalog log: %v", err)
+			}
+			if tc.name == "approved-schema-rejected" {
+				var rejected map[string]any
+				if err := dec.Decode(&rejected); err != nil || rejected["msg"] != "MCP tool definition rejected" || rejected["tool"] != "search" || rejected["reason"] != "unsupported_schema_reference" || rejected["keyword"] != "$ref" {
+					t.Fatalf("expected safe per-tool rejection: %v %v", rejected, err)
+				}
+			}
+			if dec.More() {
+				t.Fatal("unexpected additional diagnostic logs")
 			}
 			for k, want := range tc.want {
 				if got[k] != want {

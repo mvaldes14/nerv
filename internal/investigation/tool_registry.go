@@ -49,6 +49,7 @@ type registeredTool struct {
 	localName   string
 	binding     toolBinding
 	schema      map[string]any
+	contract    *providerContract
 	native      bool
 	outputLimit int
 }
@@ -81,6 +82,7 @@ func NewToolRegistry(native ToolExecutor, maxOutputBytes int, providers ...ToolP
 			}
 			// Clone maps before validation and publication; caller-owned catalog
 			// mutations must not change either the schema or its binding.
+			contract := def.providerContract
 			def = ToolDefinition{}
 			decoder := json.NewDecoder(bytes.NewReader(encoded))
 			if !native {
@@ -90,20 +92,26 @@ func NewToolRegistry(native ToolExecutor, maxOutputBytes int, providers ...ToolP
 				return fmt.Errorf("decode definition for %q: %w", alias, err)
 			}
 			if !native {
-				schema, ok := NormalizeProviderSchema(def.Function.Parameters)
-				if !ok {
-					return fmt.Errorf("unsupported input schema for %q", alias)
+				if contract == nil {
+					contract, _, err = prepareProviderContract(def.Function.Parameters)
+					if err != nil {
+						return fmt.Errorf("unsupported input schema for %q: %w", alias, err)
+					}
 				}
-				def.Function.Parameters = schema
+				def.Function.Parameters, err = decodeProviderSchema(contract.projection)
+				if err != nil {
+					return fmt.Errorf("decode prepared definition for %q: %w", alias, err)
+				}
 				encoded, err = json.Marshal(def)
 				if err != nil {
 					return fmt.Errorf("encode normalized definition for %q: %w", alias, err)
 				}
 			}
-			// Include the alias, exact provider-local identity, schema, and
-			// operator-owned backend revision in a non-secret checkpoint digest.
+			// The projection preserves all source constraints on permitted
+			// arguments. Keep its original binding format so unchanged tools
+			// from older checkpoints can still dispatch after an upgrade.
 			identity := fmt.Sprintf("%s\x00%s\x00%s\x00%s", namespace, revision, local, encoded)
-			r.entries[alias] = registeredTool{executor: executor, localName: local, binding: toolBinding{Digest: fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))}, schema: def.Function.Parameters, native: native, outputLimit: maxOutputBytes}
+			r.entries[alias] = registeredTool{executor: executor, localName: local, binding: toolBinding{Digest: fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))}, schema: def.Function.Parameters, contract: contract, native: native, outputLimit: maxOutputBytes}
 			catalog = append(catalog, def)
 		}
 		return nil
@@ -225,7 +233,7 @@ func (r *ToolRegistry) executeAdded(ctx context.Context, call ToolCall, entry re
 	if outcome := toolContextFailure(ctx); outcome != "" {
 		return failedProviderTool(call, outcome, "execute", "tool_context_done")
 	}
-	args, ok := providerArguments(call.Function.Arguments, entry.schema)
+	args, ok := providerArguments(call.Function.Arguments, entry.schema, entry.contract)
 	if !ok || call.Type != "function" || call.ID == "" {
 		return failedProviderTool(call, EvidenceInvalidArguments, "validate", "tool_arguments_invalid")
 	}
@@ -280,10 +288,9 @@ func failedProviderTool(call ToolCall, outcome EvidenceOutcome, stage, class str
 	return ToolResult{CallID: call.ID, Name: call.Function.Name, Content: string(content), Error: string(outcome), Outcome: outcome, FailureStage: stage, ErrorClass: class}
 }
 
-// providerArguments validates the supported schema against the exact object
-// passed to the provider. Canonical re-encoding prevents the backend parsing
-// a different argument value (for example, from duplicate object keys).
-func providerArguments(raw string, schema map[string]any) (string, bool) {
+// Validate both against NERV's closed argument policy and against the compiled
+// upstream contract. Canonical re-encoding forwards the exact validated values.
+func providerArguments(raw string, schema map[string]any, contract *providerContract) (string, bool) {
 	if raw == "" || len(raw) > maxPersistedToolArguments {
 		return "", false
 	}
@@ -291,7 +298,10 @@ func providerArguments(raw string, schema map[string]any) (string, bool) {
 	d.UseNumber()
 	var args map[string]any
 	var trailing any
-	if d.Decode(&args) != nil || args == nil || d.Decode(&trailing) != io.EOF || !matchesToolArguments(args, schema, true) {
+	if d.Decode(&args) != nil || args == nil || d.Decode(&trailing) != io.EOF || !boundedSchemaJSON(args, 0) {
+		return "", false
+	}
+	if !matchesToolArguments(args, schema, true) || contract == nil || contract.original.Validate(args) != nil {
 		return "", false
 	}
 	canonical, err := json.Marshal(args)
