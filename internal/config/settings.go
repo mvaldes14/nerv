@@ -15,12 +15,13 @@ type SecretStatus struct {
 }
 
 type MCPServerSettings struct {
-	Transport      string       `json:"transport"`
-	URL            string       `json:"url"`
-	Token          SecretStatus `json:"token"`
-	AllowedTools   []string     `json:"allowed_tools"`
-	TimeoutSeconds int          `json:"timeout_seconds"`
-	MaxOutputBytes int          `json:"max_output_bytes"`
+	AllowInsecureHTTP bool         `json:"insecure"`
+	Transport         string       `json:"transport"`
+	URL               string       `json:"url"`
+	Token             SecretStatus `json:"token"`
+	AllowedTools      []string     `json:"allowed_tools"`
+	TimeoutSeconds    int          `json:"timeout_seconds"`
+	MaxOutputBytes    int          `json:"max_output_bytes"`
 }
 
 type Settings struct {
@@ -43,12 +44,13 @@ func (c Config) SanitizedSettings() Settings {
 	servers := make(map[string]MCPServerSettings, len(c.MCPServers))
 	for name, server := range c.MCPServers {
 		servers[name] = MCPServerSettings{
-			Transport:      server.Transport,
-			URL:            server.URL,
-			Token:          SecretStatus{Configured: server.TokenEnv != ""},
-			AllowedTools:   append([]string(nil), server.AllowedTools...),
-			TimeoutSeconds: server.TimeoutSeconds,
-			MaxOutputBytes: server.MaxOutputBytes,
+			AllowInsecureHTTP: server.AllowInsecureHTTP,
+			Transport:         server.Transport,
+			URL:               server.URL,
+			Token:             SecretStatus{Configured: server.TokenEnv != ""},
+			AllowedTools:      append([]string(nil), server.AllowedTools...),
+			TimeoutSeconds:    server.TimeoutSeconds,
+			MaxOutputBytes:    server.MaxOutputBytes,
 		}
 	}
 	return Settings{

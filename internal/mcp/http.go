@@ -34,12 +34,13 @@ func newHTTPClient(transport http.RoundTripper) *http.Client {
 }
 
 type session struct {
-	client   *http.Client
-	endpoint string
-	token    string
-	id       string
-	sequence atomic.Uint64
-	expired  atomic.Bool
+	client            *http.Client
+	allowInsecureHTTP bool
+	endpoint          string
+	token             string
+	id                string
+	sequence          atomic.Uint64
+	expired           atomic.Bool
 }
 
 type rpcRequest struct {
@@ -70,7 +71,9 @@ func (s *session) post(ctx context.Context, method string, params any, limit int
 	if err != nil {
 		return nil, errProtocol
 	}
-	s.headers(req, method != "initialize")
+	if !s.setHeaders(req, method != "initialize") {
+		return nil, errProtocol
+	}
 	req.Header.Set("Content-Type", "application/json")
 	res, err := s.client.Do(req)
 	if err != nil {
@@ -169,7 +172,19 @@ func readEventResponse(body io.Reader, limit int, id uint64) (rpcResponse, error
 	}
 }
 
-func (s *session) headers(req *http.Request, initialized bool) {
+func (s *session) setHeaders(req *http.Request, initialized bool) bool {
+	// Defense in depth: no bearer header on plaintext, even if an
+	// invalid Config was constructed without the YAML loader.
+	switch req.URL.Scheme {
+	case "https":
+		// TLS verification and redirect policy remain in the HTTP client.
+	case "http":
+		if !s.allowInsecureHTTP || s.token != "" {
+			return false
+		}
+	default:
+		return false
+	}
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	if s.token != "" {
 		req.Header.Set("Authorization", "Bearer "+s.token)
@@ -180,6 +195,7 @@ func (s *session) headers(req *http.Request, initialized bool) {
 			req.Header.Set("Mcp-Session-Id", s.id)
 		}
 	}
+	return true
 }
 
 func (s *session) close(ctx context.Context) {
@@ -190,7 +206,11 @@ func (s *session) close(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	s.headers(req, true)
+	if !s.setHeaders(req, true) {
+		// Session deletion is best effort and may be unsupported by the
+		// peer. Never attempt cleanup over a disallowed transport.
+		return
+	}
 	if res, err := s.client.Do(req); err == nil {
 		res.Body.Close()
 	}
