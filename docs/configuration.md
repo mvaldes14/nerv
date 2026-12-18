@@ -32,7 +32,7 @@ NERV loads non-secret settings from a typed, versioned YAML file. Pass `--config
 | `NERV_AGENT_MAX_TOOL_CALLS` | `6` | Maximum requested tool calls; rejected calls consume budget |
 | `NERV_AGENT_TIMEOUT` | `75s` | Total agent-loop wall-clock budget |
 | `NERV_AGENT_MAX_TOKENS` | `12000` | Aggregate known input and output token budget across rounds/fallback |
-| `NERV_AGENT_FINAL_ANSWER_RESERVE_TOKENS` | `2048` | Global token reserve for final finding; `0` disables reserve |
+| `NERV_AGENT_FINAL_ANSWER_RESERVE_TOKENS` | `2048` | Total token headroom for synthesis. `0` disables the configured reserve; progressive discovery still leaves minimum room for compact synthesis. |
 | `NERV_AGENT_TOOL_CONCURRENCY` | `2` | Maximum concurrent durable tool steps |
 | `NERV_AGENT_MODEL_TIMEOUT` | `30s` | Per model-attempt timeout |
 | `NERV_AGENT_TOOL_TIMEOUT` | `30s` | Per tool-execution timeout |

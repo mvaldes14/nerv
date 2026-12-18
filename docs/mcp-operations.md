@@ -41,7 +41,7 @@ NERV does not hot-reload config. Confirm the image from the intended source revi
 
    Replace the service and alias with real values. The alias is `ext_<configured-server-namespace>_<exact-tool-name>`, so the example legitimately contains `signoz` twice.
 
-3. Check the investigation's evidence for `tool.ext_signoz_signoz_search_logs` with outcome `success`. If tracing is enabled, look for `execute_tool ext_signoz_signoz_search_logs`. Successful individual calls are not written to pod stdout; catalog-ready logs are about discovery only.
+3. Check the investigation's evidence for `tool.ext_signoz_signoz_search_logs` with outcome `success`. In mixed investigations, the model first selects capabilities with `nerv_activate_tools`; activation consumes a call but does not appear as evidence. If tracing is enabled, look for `execute_tool ext_signoz_signoz_search_logs`. Successful individual calls are not written to pod stdout; catalog-ready logs are about discovery only.
 
 ## Read the discovery logs
 

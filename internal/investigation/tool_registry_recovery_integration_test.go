@@ -44,7 +44,8 @@ func TestToolRegistryResumesInvestigationCheckpoints(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 			defer cancel()
 			// A process exit, not a completed workflow or a synthetic DB row:
-			// model rounds 1 and 2 and tool 1 are durable; tool 2 is not.
+			// Activation (mixed mode), first execution and both model tool
+			// requests are durable; second execution is not.
 			child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestToolRegistryResumesInvestigationCheckpoints$")
 			child.Env = append(os.Environ(), toolRecoveryChild+"="+mode, toolRecoveryID+"="+workflowID)
 			output, err := child.CombinedOutput()
@@ -79,7 +80,11 @@ func TestToolRegistryResumesInvestigationCheckpoints(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(got.Evidence) != 2 || !strings.Contains(got.Evidence[0].Summary, "checkpointed") || remoteCalls.Load() != 0 || modelCalls.Load() != 1 || got.Budget.ToolCallsUsed != 2 || got.Budget.Outcome != "answered" {
+			wantCalls := 2
+			if mode == "provider-drift" {
+				wantCalls++ // Local activation has no execute-tool checkpoint.
+			}
+			if len(got.Evidence) != 2 || !strings.Contains(got.Evidence[0].Summary, "checkpointed") || remoteCalls.Load() != 0 || modelCalls.Load() != 1 || got.Budget.ToolCallsUsed != wantCalls || got.Budget.Outcome != "answered" {
 				t.Fatalf("unexpected replay output: %+v; native/remote/model calls=%d/%d/%d", got, nativeCalls.Load(), remoteCalls.Load(), modelCalls.Load())
 			}
 			pending := got.Evidence[1]
@@ -103,12 +108,18 @@ func TestToolRegistryResumesInvestigationCheckpoints(t *testing.T) {
 					if !ok || json.Unmarshal([]byte(encoded), &fields) != nil || len(fields["definitions"]) == 0 {
 						t.Fatalf("could not inspect start checkpoint: %v", step.Output)
 					}
-					if _, bound := fields["tool_bindings"]; bound != (mode == "provider-drift") {
+					_, bound := fields["tool_bindings"]
+					_, progressive := fields["progressive_discovery"]
+					if bound != (mode == "provider-drift") || progressive != bound {
 						t.Fatalf("wrong checkpoint format for %s: %s", mode, encoded)
 					}
 				}
 			}
-			if !slices.Equal(names, []string{"agent-budget-start", "agent-model-round-01", "execute-tool-01", "agent-model-round-02", "execute-tool-02", "agent-model-round-03"}) {
+			wantSteps := []string{"agent-budget-start", "agent-model-round-01", "execute-tool-01", "agent-model-round-02", "execute-tool-02", "agent-model-round-03"}
+			if mode == "provider-drift" {
+				wantSteps = []string{"agent-budget-start", "agent-model-round-01", "agent-model-round-02", "execute-tool-02", "agent-model-round-03", "execute-tool-03", "agent-model-round-04"}
+			}
+			if !slices.Equal(names, wantSteps) {
 				t.Fatalf("wrong checkpoint sequence: %v", names)
 			}
 		})
@@ -167,11 +178,22 @@ func toolRecoveryReply(mode string, request AgentRequest) AgentResponse {
 	if mode == "provider-drift" {
 		prefix = "ext_obs_"
 	}
+	if mode == "provider-drift" && len(request.Tools) == 0 {
+		reply := testProviderModelReply(4, "")
+		reply.Message.Content = `{"answer":"An observation was collected.","confidence":"medium","uncertainty":[],"recommended_action":"Review observations.","evidence_sufficient":true}`
+		return reply
+	}
 	toolMessages := 0
 	for _, msg := range request.Messages {
-		if msg.Role == "tool" {
+		if msg.Role == "tool" && msg.Name != discoveryToolName {
 			toolMessages++
 		}
+	}
+	if mode == "provider-drift" && !hasToolDefinition(request.Tools, prefix+"complete") {
+		reply := testProviderModelReply(1, discoveryToolName)
+		reply.Message.ToolCalls[0].ID = "activate"
+		reply.Message.ToolCalls[0].Function.Arguments = `{"names":["ext_obs_complete","ext_obs_pending"]}`
+		return reply
 	}
 	switch toolMessages {
 	case 0:
