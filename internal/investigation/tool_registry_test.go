@@ -74,7 +74,7 @@ func TestToolRegistryRejectsInvalidCatalogs(t *testing.T) {
 		{"too long", strings.Repeat("x", 64), "", false},
 		{"duplicate alias", "check", "", true},
 		{"unsupported keyword", "check", "allOf", false},
-		{"open object", "check", "additionalProperties", false},
+		{"unsupported reference", "check", "$ref", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := providerTestDefinition(tc.tool)

@@ -82,11 +82,23 @@ func NewToolRegistry(native ToolExecutor, maxOutputBytes int, providers ...ToolP
 			// Clone maps before validation and publication; caller-owned catalog
 			// mutations must not change either the schema or its binding.
 			def = ToolDefinition{}
-			if err := json.Unmarshal(encoded, &def); err != nil {
+			decoder := json.NewDecoder(bytes.NewReader(encoded))
+			if !native {
+				decoder.UseNumber()
+			}
+			if err := decoder.Decode(&def); err != nil {
 				return fmt.Errorf("decode definition for %q: %w", alias, err)
 			}
-			if !native && !SupportsProviderSchema(def.Function.Parameters) {
-				return fmt.Errorf("unsupported input schema for %q", alias)
+			if !native {
+				schema, ok := NormalizeProviderSchema(def.Function.Parameters)
+				if !ok {
+					return fmt.Errorf("unsupported input schema for %q", alias)
+				}
+				def.Function.Parameters = schema
+				encoded, err = json.Marshal(def)
+				if err != nil {
+					return fmt.Errorf("encode normalized definition for %q: %w", alias, err)
+				}
 			}
 			// Include the alias, exact provider-local identity, schema, and
 			// operator-owned backend revision in a non-secret checkpoint digest.
@@ -279,7 +291,7 @@ func providerArguments(raw string, schema map[string]any) (string, bool) {
 	d.UseNumber()
 	var args map[string]any
 	var trailing any
-	if d.Decode(&args) != nil || args == nil || d.Decode(&trailing) != io.EOF || !matchesArgumentSchema(args, schema) {
+	if d.Decode(&args) != nil || args == nil || d.Decode(&trailing) != io.EOF || !matchesToolArguments(args, schema, true) {
 		return "", false
 	}
 	canonical, err := json.Marshal(args)
