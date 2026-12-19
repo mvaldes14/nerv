@@ -83,14 +83,17 @@ func main() {
 	}
 }
 func validateLiveLLM(cfg config.Config) error {
+	if cfg.LLMProvider == "echo" {
+		return errors.New("the echo provider is for local smoke tests only; live eval requires an OpenAI-compatible endpoint; no request sent")
+	}
 	if strings.TrimSpace(cfg.LLMEndpoint) == "" {
 		return errors.New("live eval requires an LLM endpoint (NERV_LLM_ENDPOINT or llm.endpoint); no request sent")
 	}
 	if strings.TrimSpace(cfg.LLMToken) == "" {
 		return errors.New("live eval requires an LLM token (NERV_LLM_TOKEN or llm.auth.token_env); no request sent")
 	}
-	if cfg.LLMProvider == "echo" {
-		return errors.New("live eval requires an OpenAI-compatible endpoint, not the echo provider; no request sent")
+	if strings.TrimSpace(cfg.LLMModel) == "" {
+		return errors.New("live eval requires a primary LLM model (NERV_LLM_MODEL or llm.model); no request sent")
 	}
 	return nil
 }

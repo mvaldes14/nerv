@@ -14,11 +14,13 @@ func TestValidateLiveLLM(t *testing.T) {
 		cfg       config.Config
 		wantError string
 	}{
-		{"OpenAI-compatible provider", config.Config{LLMProvider: "openai-compatible", LLMEndpoint: "https://llm.example", LLMToken: "test"}, ""},
-		{"legacy provider", config.Config{LLMProvider: "agentgateway", LLMEndpoint: "https://llm.example", LLMToken: "test"}, ""},
-		{"missing endpoint", config.Config{LLMToken: "test"}, "NERV_LLM_ENDPOINT"},
-		{"missing token", config.Config{LLMEndpoint: "https://llm.example"}, "NERV_LLM_TOKEN"},
-		{"echo is not live", config.Config{LLMProvider: "echo", LLMEndpoint: "https://llm.example", LLMToken: "test"}, "echo"},
+		{"OpenAI-compatible provider without fallback", config.Config{LLMProvider: "openai-compatible", LLMEndpoint: "https://llm.example", LLMToken: "test", LLMModel: "primary"}, ""},
+		{"legacy provider", config.Config{LLMProvider: "agentgateway", LLMEndpoint: "https://llm.example", LLMToken: "test", LLMModel: "primary"}, ""},
+		{"missing endpoint", config.Config{LLMToken: "test", LLMModel: "primary"}, "NERV_LLM_ENDPOINT"},
+		{"missing token", config.Config{LLMEndpoint: "https://llm.example", LLMModel: "primary"}, "NERV_LLM_TOKEN"},
+		{"blank primary model", config.Config{LLMEndpoint: "https://llm.example", LLMToken: "test"}, "NERV_LLM_MODEL"},
+		{"fallback cannot replace primary", config.Config{LLMEndpoint: "https://llm.example", LLMToken: "test", LLMModel: " ", LLMFallbackModel: "fallback"}, "NERV_LLM_MODEL"},
+		{"echo is not live", config.Config{LLMProvider: "echo"}, "local smoke tests only"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := validateLiveLLM(tc.cfg)
