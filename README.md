@@ -160,7 +160,7 @@ cmd/nerv/             CLI and HTTP server
 internal/api/         HTTP routes and authentication
 internal/investigation/ DBOS workflow
 internal/kubernetes/  read-only Kubernetes tools
-internal/llm/         Agentgateway and echo providers
+internal/llm/         OpenAI-compatible and echo providers
 internal/notify/      Gotify client
 internal/remediation/ Proposal, approval, GitOps, and Kubernetes-native execution policy
 internal/githubapp/   GitHub App authentication and PR client
@@ -177,7 +177,7 @@ docs/                 architecture, API, and testing notes
 - Core investigation uses native Kubernetes API reads. Optional Metrics API and MCP tools can add evidence but are not required for baseline answers.
 - Agent rounds, tool calls, tokens, time, concurrency, logs, evidence, and tool output have validated limits.
 - Logs, events, status messages, and annotations are treated as untrusted input.
-- Agentgateway fallback is disabled unless `NERV_LLM_FALLBACK_MODEL` is explicitly configured, and only retryable primary provider/transport failures qualify.
+- LLM fallback is disabled unless `NERV_LLM_FALLBACK_MODEL` is explicitly configured, and only retryable primary provider/transport failures qualify.
 - GenAI telemetry records operation, tool, budget, model, finish, and token metadata—not prompts, evidence, model output, or tool payloads.
 - API routes require bearer authentication when `NERV_AUTH_TOKEN` is set. Configure it for every private or shared deployment.
 - Operator UI stores bearer token in per-tab `sessionStorage` with a 30-minute expiry; token is never embedded in served HTML or JavaScript.

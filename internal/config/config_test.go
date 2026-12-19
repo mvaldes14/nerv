@@ -129,7 +129,60 @@ func TestLoadRejectsPartialGitOpsConfiguration(t *testing.T) {
 	}
 }
 
+func clearLLMConnectionEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{"NERV_LLM_ENDPOINT", "NERV_LLM_TOKEN", "NERV_AGENTGATEWAY_URL", "NERV_AGENTGATEWAY_TOKEN"} {
+		t.Setenv(key, "")
+	}
+}
+
+func TestLLMConnectionEnvAliasPrecedence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nerv.yaml")
+	if err := os.WriteFile(path, []byte(`version: 1
+llm:
+  endpoint: https://yaml.example
+  auth:
+    token_env: TEST_LLM_TOKEN_REF
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                        string
+		legacyEndpoint, legacyToken string
+		endpoint, token             string
+		wantEndpoint, wantToken     string
+	}{
+		{name: "YAML fallback", wantEndpoint: "https://yaml.example", wantToken: "yaml-token"},
+		{name: "legacy overrides YAML", legacyEndpoint: "https://legacy.example", legacyToken: "legacy-token", wantEndpoint: "https://legacy.example", wantToken: "legacy-token"},
+		{name: "canonical overrides YAML", endpoint: "https://llm.example", token: "llm-token", wantEndpoint: "https://llm.example", wantToken: "llm-token"},
+		{name: "canonical wins over legacy", legacyEndpoint: "https://legacy.example", legacyToken: "legacy-token", endpoint: "https://llm.example", token: "llm-token", wantEndpoint: "https://llm.example", wantToken: "llm-token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NERV_AGENTGATEWAY_URL", tc.legacyEndpoint)
+			t.Setenv("NERV_AGENTGATEWAY_TOKEN", tc.legacyToken)
+			t.Setenv("NERV_LLM_ENDPOINT", tc.endpoint)
+			t.Setenv("NERV_LLM_TOKEN", tc.token)
+			// An overridden YAML reference must not be required or resolved.
+			t.Setenv("TEST_LLM_TOKEN_REF", "")
+			if tc.token == "" && tc.legacyToken == "" {
+				t.Setenv("TEST_LLM_TOKEN_REF", "yaml-token")
+			}
+			cfg, err := LoadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.LLMEndpoint != tc.wantEndpoint || cfg.LLMToken != tc.wantToken {
+				t.Fatal("incorrect endpoint or token precedence")
+			}
+			if os.Getenv("NERV_LLM_TOKEN") != tc.token || os.Getenv("NERV_AGENTGATEWAY_TOKEN") != tc.legacyToken {
+				t.Fatal("configuration load modified token environment variables")
+			}
+		})
+	}
+}
+
 func TestLoadYAMLPrecedenceAndSecretReferences(t *testing.T) {
+	clearLLMConnectionEnv(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "nerv.yaml")
 	if err := os.WriteFile(path, []byte(`version: 1
@@ -160,17 +213,16 @@ mcp:
 	t.Setenv("NERV_CONFIG_FILE", path)
 	t.Setenv("YAML_TOKEN", "yaml-secret")
 	t.Setenv("MCP_TOKEN", "mcp-secret")
-	t.Setenv("NERV_AGENTGATEWAY_TOKEN", "")
 	t.Setenv("NERV_LLM_MODEL", "env-model")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.LLMModel != "env-model" || cfg.AgentgatewayURL != "http://yaml-agentgateway" || cfg.AgentMaxRounds != 9 || cfg.NotificationDebounce.String() != "5m0s" {
+	if cfg.LLMModel != "env-model" || cfg.LLMEndpoint != "http://yaml-agentgateway" || cfg.AgentMaxRounds != 9 || cfg.NotificationDebounce.String() != "5m0s" {
 		t.Fatalf("unexpected merged config: %#v", cfg)
 	}
-	if cfg.AgentgatewayToken != "yaml-secret" {
-		t.Fatalf("llm token = %q", cfg.AgentgatewayToken)
+	if cfg.LLMToken != "yaml-secret" {
+		t.Fatalf("llm token = %q", cfg.LLMToken)
 	}
 	if got := os.Getenv("NERV_AGENTGATEWAY_TOKEN"); got != "" {
 		t.Fatalf("configuration loading mutated NERV_AGENTGATEWAY_TOKEN: %q", got)
@@ -185,13 +237,14 @@ mcp:
 }
 
 func TestExampleConfigLoads(t *testing.T) {
+	clearLLMConnectionEnv(t)
 	for _, key := range []string{
 		"NERV_ADDR", "NERV_HTTP_TIMEOUT", "KUBECONFIG", "NERV_LLM_PROVIDER", "NERV_AGENTGATEWAY_URL", "NERV_LLM_MODEL", "NERV_LLM_FALLBACK_MODEL", "NERV_AGENT_MAX_ROUNDS", "NERV_AGENT_MAX_TOOL_CALLS", "NERV_AGENT_TIMEOUT", "NERV_AGENT_MAX_TOKENS", "NERV_AGENT_FINAL_ANSWER_RESERVE_TOKENS", "NERV_AGENT_TOOL_CONCURRENCY", "NERV_AGENT_MODEL_TIMEOUT", "NERV_AGENT_TOOL_TIMEOUT", "NERV_AGENT_MAX_EVIDENCE_BYTES", "NERV_AGENT_MAX_TOOL_OUTPUT_BYTES", "NERV_AGENT_MAX_COST_USD", "NERV_AGENT_INPUT_PRICE_PER_MILLION_TOKENS_USD", "NERV_AGENT_OUTPUT_PRICE_PER_MILLION_TOKENS_USD", "NERV_ADMISSION_MAX_CONCURRENT", "NERV_ADMISSION_LEASE_TTL", "NERV_ADMISSION_ASK_PER_MINUTE", "NERV_ADMISSION_ALERT_PER_MINUTE", "NERV_ADMISSION_DETECTOR_PER_MINUTE", "NERV_ADMISSION_DAILY_MAX_TOKENS", "NERV_ADMISSION_DAILY_MAX_COST_USD", "NERV_DETECTION_ENABLED", "NERV_DETECTION_FLUX_ENABLED", "NERV_DETECTION_PERSISTENCE", "NERV_DETECTION_COOLDOWN", "NERV_DETECTION_RESYNC", "NERV_DETECTION_WORKERS", "NERV_DETECTION_QUEUE_CAPACITY", "NERV_DETECTION_RESTART_THRESHOLD", "NERV_DETECTION_RESTART_WINDOW", "NERV_DETECTION_NAMESPACES", "NERV_DETECTION_MAINTENANCE_ANNOTATION", "NERV_GOTIFY_URL", "NERV_UI_URL", "NERV_NOTIFICATION_DEBOUNCE", "NERV_REMEDIATION_EXECUTOR", "NERV_REMEDIATION_TARGETS_JSON", "NERV_GITOPS_TARGETS_JSON", "NERV_GITOPS_REPOSITORY", "NERV_GITHUB_APP_ID", "NERV_GITHUB_APP_INSTALLATION_ID", "NERV_GITHUB_APP_PRIVATE_KEY", "NERV_GITHUB_BASE_BRANCH", "NERV_GITHUB_API_URL", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_INSECURE",
 	} {
 		t.Setenv(key, "")
 	}
 	t.Setenv("DATABASE_URL", "postgres://nerv:secret@db/nerv")
-	t.Setenv("NERV_AGENTGATEWAY_TOKEN", "test-token")
+	t.Setenv("NERV_LLM_TOKEN", "test-token")
 	t.Setenv("NERV_GOTIFY_TOKEN", "test-gotify-token")
 	if _, err := LoadFile(filepath.Join("..", "..", "config.example.yaml")); err != nil {
 		t.Fatal(err)
@@ -199,6 +252,7 @@ func TestExampleConfigLoads(t *testing.T) {
 }
 
 func TestLoadFileAppliesTypedSectionsAndExplicitZeroValues(t *testing.T) {
+	clearLLMConnectionEnv(t)
 	path := filepath.Join(t.TempDir(), "nerv.yaml")
 	body := `version: 1
 server:
@@ -270,7 +324,7 @@ mcp:
 	if cfg.Addr != ":9090" || cfg.HTTPTimeout != 45*time.Second || cfg.DatabaseURL != "postgres://user:password@db/nerv" || cfg.Kubeconfig != "/tmp/kubeconfig" {
 		t.Fatalf("server/database config = %#v", cfg)
 	}
-	if cfg.LLMProvider != "echo" || cfg.LLMModel != "test-model" || cfg.AgentgatewayToken != "llm-secret" || cfg.AgentFinalAnswerReserveTokens != 0 {
+	if cfg.LLMProvider != "echo" || cfg.LLMModel != "test-model" || cfg.LLMToken != "llm-secret" || cfg.AgentFinalAnswerReserveTokens != 0 {
 		t.Fatalf("LLM/agent config = %#v", cfg)
 	}
 	if cfg.AdmissionMaxConcurrent != 3 || cfg.AdmissionAskPerMinute != 7 || cfg.DetectionEnabled || !cfg.DetectionFluxEnabled || !reflect.DeepEqual(cfg.DetectionNamespaces, []string{"apps", "jobs"}) {
@@ -424,7 +478,7 @@ func TestLoadRejectsUnknownAndDuplicateYAMLKeys(t *testing.T) {
 
 func TestSanitizedSettingsNeverContainsSecrets(t *testing.T) {
 	secret := "do-not-expose"
-	cfg := Config{LLMModel: "model", AgentMaxRounds: 4, AgentgatewayToken: secret, MCPServers: map[string]MCPServer{
+	cfg := Config{LLMModel: "model", AgentMaxRounds: 4, LLMToken: secret, MCPServers: map[string]MCPServer{
 		"docs": {URL: "https://mcp.example.com", TokenEnv: "DOCS_TOKEN"},
 	}}
 	settings := cfg.SanitizedSettings()

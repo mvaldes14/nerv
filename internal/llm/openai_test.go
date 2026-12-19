@@ -304,7 +304,7 @@ func TestOpenAICompatibleGenerateRecordsHTTPError(t *testing.T) {
 	client := NewOpenAICompatible(server.URL, "", "agentgateway", "virtual/nerv", time.Second)
 	_, _, _, err := client.Generate(context.Background(), "investigate", nil)
 	if err == nil {
-		t.Fatal("expected Agentgateway error")
+		t.Fatal("expected LLM endpoint error")
 	}
 
 	for _, span := range recorder.Ended() {

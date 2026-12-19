@@ -1,10 +1,35 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/mvaldes14/nerv/evals"
+	"github.com/mvaldes14/nerv/internal/config"
 )
+
+func TestValidateLiveLLM(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cfg       config.Config
+		wantError string
+	}{
+		{"OpenAI-compatible provider without fallback", config.Config{LLMProvider: "openai-compatible", LLMEndpoint: "https://llm.example", LLMToken: "test", LLMModel: "primary"}, ""},
+		{"legacy provider", config.Config{LLMProvider: "agentgateway", LLMEndpoint: "https://llm.example", LLMToken: "test", LLMModel: "primary"}, ""},
+		{"missing endpoint", config.Config{LLMToken: "test", LLMModel: "primary"}, "NERV_LLM_ENDPOINT"},
+		{"missing token", config.Config{LLMEndpoint: "https://llm.example", LLMModel: "primary"}, "NERV_LLM_TOKEN"},
+		{"blank primary model", config.Config{LLMEndpoint: "https://llm.example", LLMToken: "test"}, "NERV_LLM_MODEL"},
+		{"fallback cannot replace primary", config.Config{LLMEndpoint: "https://llm.example", LLMToken: "test", LLMModel: " ", LLMFallbackModel: "fallback"}, "NERV_LLM_MODEL"},
+		{"echo is not live", config.Config{LLMProvider: "echo"}, "local smoke tests only"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateLiveLLM(tc.cfg)
+			if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("validateLiveLLM() = %v, want %q", err, tc.wantError)
+			}
+		})
+	}
+}
 
 func TestDeterministicScoringRejectsIncorrectGrounding(t *testing.T) {
 	count := evals.Scenario{Assert: evals.Assertions{ExactNumbers: []int{4}, ExpectedCounts: map[string]int{"pod": 4}}}

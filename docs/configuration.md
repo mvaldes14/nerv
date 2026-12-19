@@ -9,11 +9,11 @@ NERV loads non-secret settings from a typed, versioned YAML file. Pass `--config
 | `NERV_AUTH_TOKEN` | empty | Bearer token for protected API routes and operator UI data calls; set it in private/shared deployments |
 | `DATABASE_URL` | required | PostgreSQL URL used by DBOS and NERV tables |
 | `KUBECONFIG` | standard client-go lookup | Local Kubernetes configuration; in-cluster auth is preferred |
-| `NERV_LLM_PROVIDER` | `agentgateway` | LLM provider name; use `echo` for local tests |
-| `NERV_LLM_MODEL` | `openai/gpt-5-mini` | Primary model sent to Agentgateway |
+| `NERV_LLM_PROVIDER` | `agentgateway` | Provider label for OpenAI-compatible inference; use `echo` for local tests |
+| `NERV_LLM_MODEL` | `openai/gpt-5-mini` | Primary model identifier sent to the configured LLM endpoint |
 | `NERV_LLM_FALLBACK_MODEL` | empty | Optional fallback model; disabled by default and used only after retryable primary provider/transport failures |
-| `NERV_AGENTGATEWAY_URL` | empty | OpenAI-compatible Agentgateway base URL |
-| `NERV_AGENTGATEWAY_TOKEN` | empty | Optional Agentgateway caller token |
+| `NERV_LLM_ENDPOINT` | empty | OpenAI-compatible base URL; NERV appends `/v1/chat/completions` |
+| `NERV_LLM_TOKEN` | empty | Optional bearer token for the configured LLM endpoint |
 | `NERV_GOTIFY_URL` | empty | Gotify base URL; empty disables delivery |
 | `NERV_GOTIFY_TOKEN` | empty | Gotify application token |
 | `NERV_UI_URL` | empty | Public operator-console URL added as a Markdown link and Gotify notification click target |
@@ -73,7 +73,9 @@ nerv --config /etc/nerv/config.yaml ask "why is deployment unhealthy?"
 
 `NERV_CONFIG_FILE` remains supported when `--config` is omitted. Command-line path takes precedence. Unknown keys, duplicate keys, multiple YAML documents, unsupported versions, invalid values, and unresolved required secret references fail startup. Missing MCP credentials only disable the affected optional catalog. Explicit `0`, `false`, and empty lists are retained as supplied, then validated against the same runtime constraints as legacy values.
 
-Secret values are never accepted inline. `database.url_env`, `notifications.gotify_token_env`, and each MCP server's `auth.token_env` name environment variables holding secret values. `llm.auth.token_env` may be used when an Agent Gateway token is required; omit it when authentication is optional. The `NERV_AGENTGATEWAY_TOKEN` environment variable remains supported directly for deployments that supply a token. The GitHub App private key, API auth token, and other secret credentials remain environment-supplied. Non-secret GitHub App ID and installation ID can be configured under `remediation.github_app` or kept in legacy environment variables. Loading YAML does not set, unset, or rewrite process environment variables.
+Secret values are never accepted inline. `database.url_env`, `notifications.gotify_token_env`, and each MCP server's `auth.token_env` name environment variables holding secret values. `llm.auth.token_env` may be used when the LLM endpoint requires a bearer token; omit it when authentication is not needed. The GitHub App private key, API auth token, and other secret credentials remain environment-supplied. Non-secret GitHub App ID and installation ID can be configured under `remediation.github_app` or kept in legacy environment variables. Loading YAML does not set, unset, or rewrite process environment variables.
+
+For each LLM connection setting, a nonempty `NERV_LLM_ENDPOINT` or `NERV_LLM_TOKEN` takes precedence over its legacy alias (`NERV_AGENTGATEWAY_URL` or `NERV_AGENTGATEWAY_TOKEN`), which takes precedence over YAML (`llm.endpoint` or `llm.auth.token_env`). Existing Agentgateway deployments can retain their old settings. When switching endpoints, review token variables too so credentials from the previous endpoint do not carry over.
 
 For compatibility with the initial YAML loader, `notification.debounce` and `http.timeout` remain accepted aliases. New files should use `notifications.debounce` and `server.http_timeout`.
 
@@ -235,7 +237,7 @@ DATABASE_URL
 NERV_GOTIFY_TOKEN
 ```
 
-Agentgateway token is optional when its internal route does not authenticate callers.
+`NERV_LLM_TOKEN` is optional when the LLM endpoint does not authenticate callers.
 
 ## Current homelab service addresses
 
@@ -268,6 +270,6 @@ There is no automatic conversion tool and no live reload. The baseline Kubernete
 
 ## Upgrade notes
 
-Decision Gateway and quality-review integration are removed. Delete these obsolete environment variables from manifests, Secret/ConfigMap resources, Helm values, and external secret definitions: `NERV_DECISION_GATEWAY_URL`, `NERV_DECISION_GATEWAY_TOKEN`, `NERV_DECISION_NAME`, `NERV_DECISION_VERSION`, `NERV_QUALITY_DECISION_NAME`, and `NERV_QUALITY_DECISION_VERSION`. NERV ignores these variables if they remain set, but they have no effect and should be removed. All accepted requests now use local `investigate` policy; remove Decision Gateway service addresses and contracts from deployment automation. Agent Gateway remains the LLM provider interface.
+Decision Gateway and quality-review integration are removed. Delete these obsolete environment variables from manifests, Secret/ConfigMap resources, Helm values, and external secret definitions: `NERV_DECISION_GATEWAY_URL`, `NERV_DECISION_GATEWAY_TOKEN`, `NERV_DECISION_NAME`, `NERV_DECISION_VERSION`, `NERV_QUALITY_DECISION_NAME`, and `NERV_QUALITY_DECISION_VERSION`. NERV ignores these variables if they remain set, but they have no effect and should be removed. All accepted requests now use local `investigate` policy; remove Decision Gateway service addresses and contracts from deployment automation. The OpenAI-compatible Chat Completions endpoint remains the LLM provider interface.
 
 No database schema migration is required. Existing investigation findings, including historical decision and quality-review metadata, remain readable. DBOS continues to use the existing `decision-gateway` checkpoint name, so recovered workflows reuse recorded decision outputs rather than calling a removed service. Drain in-flight workflows before upgrading when outstanding quality-review steps may still be running; those optional external reviews are no longer performed.

@@ -23,8 +23,8 @@ type Config struct {
 	LLMProvider                    string
 	LLMModel                       string
 	LLMFallbackModel               string
-	AgentgatewayURL                string
-	AgentgatewayToken              string
+	LLMEndpoint                    string
+	LLMToken                       string
 	GotifyURL                      string
 	GotifyToken                    string
 	UIURL                          string
@@ -97,8 +97,8 @@ func LoadFile(path string) (Config, error) {
 		LLMProvider:                    envOr("NERV_LLM_PROVIDER", "agentgateway"),
 		LLMModel:                       envOr("NERV_LLM_MODEL", "openai/gpt-5-mini"),
 		LLMFallbackModel:               strings.TrimSpace(os.Getenv("NERV_LLM_FALLBACK_MODEL")),
-		AgentgatewayURL:                os.Getenv("NERV_AGENTGATEWAY_URL"),
-		AgentgatewayToken:              os.Getenv("NERV_AGENTGATEWAY_TOKEN"),
+		LLMEndpoint:                    envOr("NERV_LLM_ENDPOINT", os.Getenv("NERV_AGENTGATEWAY_URL")),
+		LLMToken:                       envOr("NERV_LLM_TOKEN", os.Getenv("NERV_AGENTGATEWAY_TOKEN")),
 		GotifyURL:                      os.Getenv("NERV_GOTIFY_URL"),
 		GotifyToken:                    os.Getenv("NERV_GOTIFY_TOKEN"),
 		UIURL:                          strings.TrimSpace(os.Getenv("NERV_UI_URL")),

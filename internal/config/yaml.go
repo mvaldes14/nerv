@@ -272,15 +272,19 @@ func applyConfigFile(cfg *Config, file *configFile, mcp map[string]MCPServer) er
 	setString(&cfg.Addr, file.Server.Addr, "NERV_ADDR")
 	setString(&cfg.Kubeconfig, file.Database.Kubeconfig, "KUBECONFIG")
 	setString(&cfg.LLMProvider, file.LLM.Provider, "NERV_LLM_PROVIDER")
-	setString(&cfg.AgentgatewayURL, file.LLM.Endpoint, "NERV_AGENTGATEWAY_URL")
+	// LoadFile already resolved the canonical and legacy environment aliases.
+	// Either nonempty value overrides the corresponding YAML setting.
+	if cfg.LLMEndpoint == "" {
+		cfg.LLMEndpoint = valueOr(file.LLM.Endpoint, "")
+	}
 	setString(&cfg.LLMModel, file.LLM.Model, "NERV_LLM_MODEL")
 	setTrimmedString(&cfg.LLMFallbackModel, file.LLM.FallbackModel, "NERV_LLM_FALLBACK_MODEL")
-	if tokenEnv := valueOr(file.LLM.Auth.TokenEnv, ""); tokenEnv != "" && !legacySet("NERV_AGENTGATEWAY_TOKEN") {
+	if tokenEnv := valueOr(file.LLM.Auth.TokenEnv, ""); tokenEnv != "" && cfg.LLMToken == "" {
 		token := os.Getenv(tokenEnv)
 		if token == "" {
 			return fmt.Errorf("secret reference %q is not set", tokenEnv)
 		}
-		cfg.AgentgatewayToken = token
+		cfg.LLMToken = token
 	}
 	setInt(&cfg.AgentMaxRounds, file.Agent.MaxRounds, "NERV_AGENT_MAX_ROUNDS")
 	setInt(&cfg.AgentMaxToolCalls, file.Agent.MaxToolCalls, "NERV_AGENT_MAX_TOOL_CALLS")

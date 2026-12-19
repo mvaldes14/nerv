@@ -82,25 +82,35 @@ func main() {
 		os.Exit(1)
 	}
 }
+func validateLiveLLM(cfg config.Config) error {
+	if cfg.LLMProvider == "echo" {
+		return errors.New("the echo provider is for local smoke tests only; live eval requires an OpenAI-compatible endpoint; no request sent")
+	}
+	if strings.TrimSpace(cfg.LLMEndpoint) == "" {
+		return errors.New("live eval requires an LLM endpoint (NERV_LLM_ENDPOINT or llm.endpoint); no request sent")
+	}
+	if strings.TrimSpace(cfg.LLMToken) == "" {
+		return errors.New("live eval requires an LLM token (NERV_LLM_TOKEN or llm.auth.token_env); no request sent")
+	}
+	if strings.TrimSpace(cfg.LLMModel) == "" {
+		return errors.New("live eval requires a primary LLM model (NERV_LLM_MODEL or llm.model); no request sent")
+	}
+	return nil
+}
+
 func run() error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(cfg.AgentgatewayURL) == "" {
-		return errors.New("live eval requires NERV_AGENTGATEWAY_URL; no request sent")
-	}
-	if strings.TrimSpace(cfg.AgentgatewayToken) == "" {
-		return errors.New("live eval requires NERV_AGENTGATEWAY_TOKEN; no request sent")
-	}
-	if cfg.LLMProvider != "agentgateway" {
-		return fmt.Errorf("live eval only supports configured Agent Gateway provider, got %q", cfg.LLMProvider)
+	if err := validateLiveLLM(cfg); err != nil {
+		return err
 	}
 	s, err := evals.LoadSuite()
 	if err != nil {
 		return err
 	}
-	client := llm.NewOpenAICompatible(cfg.AgentgatewayURL, cfg.AgentgatewayToken, cfg.LLMProvider, cfg.LLMModel, cfg.AgentModelTimeout)
+	client := llm.NewOpenAICompatible(cfg.LLMEndpoint, cfg.LLMToken, cfg.LLMProvider, cfg.LLMModel, cfg.AgentModelTimeout)
 	if cfg.LLMFallbackModel != "" {
 		client.SetFallbackModel(cfg.LLMFallbackModel)
 	}
