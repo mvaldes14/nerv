@@ -231,14 +231,14 @@ func TestInvestigationHistoryRequiresBearerAuthentication(t *testing.T) {
 func TestInvestigationHistoryPassesFilters(t *testing.T) {
 	service := &fakeInvestigationService{page: investigation.IncidentPage{Items: []investigation.IncidentSummary{}}}
 	handler := NewHandler(Dependencies{Service: service, AuthToken: "secret"})
-	req := httptest.NewRequest(http.MethodGet, "/investigations?limit=12&offset=4&category=operational&source=http.alert&status=completed&namespace=apps&workload=checkout", nil)
+	req := httptest.NewRequest(http.MethodGet, "/investigations?limit=12&offset=4&category=operational&source=http.alert&status=completed&namespace=apps&workload=checkout&date=2026-12-13", nil)
 	req.Header.Set("Authorization", "Bearer secret")
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, req)
 	if response.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusOK, response.Body.String())
 	}
-	want := investigation.IncidentFilter{Category: investigation.IncidentCategoryOperational, Limit: 12, Offset: 4, Source: "http.alert", Status: "completed", Namespace: "apps", Workload: "checkout"}
+	want := investigation.IncidentFilter{Category: investigation.IncidentCategoryOperational, Limit: 12, Offset: 4, Source: "http.alert", Status: "completed", Namespace: "apps", Workload: "checkout", Date: "2026-12-13"}
 	if service.listFilter != want {
 		t.Fatalf("filter = %#v, want %#v", service.listFilter, want)
 	}
@@ -257,6 +257,7 @@ func TestInvestigationHistoryRejectsInvalidFilters(t *testing.T) {
 		"offset=-1",
 		"offset=10001",
 		"category=invalid",
+		"date=not-a-date",
 	} {
 		t.Run(query, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/investigations?"+query, nil)
