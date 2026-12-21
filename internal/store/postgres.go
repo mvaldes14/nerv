@@ -946,6 +946,12 @@ WHERE true`)
 	if filter.Workload != "" {
 		add(" AND i.target->>'name' = ", filter.Workload)
 	}
+	if filter.Date != "" {
+		add(" AND i.created_at >= ", filter.Date)
+		query.WriteString("::date AND i.created_at < $")
+		query.WriteString(strconv.Itoa(len(args)))
+		query.WriteString("::date + INTERVAL '1 day'")
+	}
 	args = append(args, filter.Limit+1)
 	query.WriteString(" ORDER BY i.created_at DESC, i.id DESC LIMIT $")
 	query.WriteString(strconv.Itoa(len(args)))

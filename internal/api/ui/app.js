@@ -592,7 +592,7 @@
   function currentFilters(tab) {
     const data = new FormData($('#filters'));
     const params = new URLSearchParams({limit: String(pageSize), offset: String(offset), category: tab === 'history' ? 'manual' : 'operational'});
-    const names = ['status', 'namespace', 'workload'];
+    const names = ['date', 'status', 'namespace', 'workload'];
     if (tab === 'incidents') names.push('source');
     for (const name of names) {
       const value = String(data.get(name) || '').trim();

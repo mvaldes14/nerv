@@ -211,6 +211,13 @@ func (h *Handler) listInvestigations(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "category must be manual or operational")
 		return
 	}
+	date := r.URL.Query().Get("date")
+	if date != "" {
+		if _, err := time.Parse("2006-01-02", date); err != nil {
+			writeError(w, http.StatusBadRequest, "date must use YYYY-MM-DD format")
+			return
+		}
+	}
 	page, err := h.service.List(r.Context(), investigation.IncidentFilter{
 		Category:  category,
 		Limit:     limit,
@@ -219,6 +226,7 @@ func (h *Handler) listInvestigations(w http.ResponseWriter, r *http.Request) {
 		Status:    r.URL.Query().Get("status"),
 		Namespace: r.URL.Query().Get("namespace"),
 		Workload:  r.URL.Query().Get("workload"),
+		Date:      date,
 	})
 	if err != nil {
 		h.logger.Warn("list investigations failed", "error", err)

@@ -114,6 +114,7 @@ type IncidentFilter struct {
 	Status    string
 	Namespace string
 	Workload  string
+	Date      string
 }
 
 type IncidentSummary struct {
@@ -437,6 +438,7 @@ func (s *Service) List(ctx context.Context, filter IncidentFilter) (IncidentPage
 	filter.Status = strings.TrimSpace(filter.Status)
 	filter.Namespace = strings.TrimSpace(filter.Namespace)
 	filter.Workload = strings.TrimSpace(filter.Workload)
+	filter.Date = strings.TrimSpace(filter.Date)
 	if filter.Limit <= 0 {
 		filter.Limit = DefaultIncidentLimit
 	} else if filter.Limit > MaxIncidentLimit {
