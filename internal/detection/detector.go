@@ -326,7 +326,7 @@ func (d *Detector) trigger(ctx context.Context, failure Failure) {
 			Name:      failure.Name,
 			Container: failure.Container,
 		}, failure.Identity),
-		Question: fmt.Sprintf("Investigate autonomous %s: %s. %s", failureType, failure.Reason, failure.Summary),
+		Question: boundedFailureText(fmt.Sprintf("Investigate autonomous %s: %s. %s", failureType, failure.Reason, failure.Summary), 299),
 		Source:   investigation.SourceKubernetesDetector,
 		Target: &investigation.Target{
 			Namespace: failure.Namespace,
