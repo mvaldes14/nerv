@@ -36,6 +36,32 @@ func (a *recordingAcceptor) Accept(_ context.Context, req investigation.Request)
 	return investigation.Accepted{ID: "incident", WorkflowID: "workflow", Status: "accepted"}, nil
 }
 
+func TestDetectorTrimsLongFailureTitles(t *testing.T) {
+	acceptor := &recordingAcceptor{accepted: make(chan struct{})}
+	detector := &Detector{
+		tracker:  NewTracker(0, 0),
+		acceptor: acceptor,
+		clock:    realClock{},
+		cfg:      Config{AcceptTimeout: time.Second},
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	failure := Failure{
+		Identity: FailureFluxKustomization, Kind: "Kustomization", Namespace: "clickhouse", Name: "schema",
+		Reason: "ReconciliationFailed", Summary: "Flux Kustomization reconciliation is not ready: " + strings.Repeat("verbose Kubernetes validation detail ", 20),
+	}
+	detector.trigger(context.Background(), failure)
+
+	acceptor.mu.Lock()
+	question := acceptor.requests[0].Question
+	acceptor.mu.Unlock()
+	if got := len([]rune(question)); got > 300 {
+		t.Fatalf("title length = %d, want at most 300 including ellipsis", got)
+	}
+	if !strings.HasSuffix(question, "…") {
+		t.Fatalf("title missing truncation marker: %q", question)
+	}
+}
+
 func TestDetectorRequiresDynamicClientForFluxDetection(t *testing.T) {
 	_, err := New(fake.NewSimpleClientset(), nil, &recordingAcceptor{accepted: make(chan struct{})}, Config{FluxEnabled: true}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err == nil || !strings.Contains(err.Error(), "dynamic Kubernetes client is required") {
