@@ -2,6 +2,7 @@ package detection
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -43,6 +44,9 @@ type Config struct {
 	MaintenanceAnnotation string
 	AcceptTimeout         time.Duration
 	FluxEnabled           bool
+	// Silence is checked before acceptance; admission also enforces it to
+	// cover a maintenance change racing with this preliminary check.
+	Silence func(context.Context) (investigation.DetectorSilence, error)
 }
 
 type Detector struct {
@@ -338,10 +342,26 @@ func (d *Detector) trigger(ctx context.Context, failure Failure) {
 	}
 	acceptCtx, cancel := context.WithTimeout(ctx, d.cfg.AcceptTimeout)
 	defer cancel()
+	if d.cfg.Silence != nil {
+		silence, err := d.cfg.Silence(acceptCtx)
+		if err != nil || silence.Active {
+			// Do not mark the condition triggered: informer resync will
+			// reconsider still-present failures when maintenance ends.
+			d.tracker.Complete(failure, false, d.clock.Now())
+			if err != nil {
+				d.logger.Warn("detector silence lookup failed; deferring investigation", "error", err, "kind", failure.Kind, "namespace", failure.Namespace, "name", failure.Name, "failure", failure.Identity)
+			}
+			return
+		}
+	}
 	accepted, err := d.acceptor.Accept(acceptCtx, request)
 	now := d.clock.Now()
 	if err != nil {
 		d.tracker.Complete(failure, false, now)
+		var denied *investigation.AdmissionError
+		if errors.As(err, &denied) && denied.Reason == investigation.DetectorSilencedReason {
+			return
+		}
 		d.logger.Warn("autonomous investigation acceptance failed; next resync will retry", "kind", failure.Kind, "namespace", failure.Namespace, "name", failure.Name, "failure", failure.Identity, "error", err)
 		return
 	}

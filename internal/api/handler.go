@@ -49,6 +49,7 @@ type Dependencies struct {
 	Service             investigationService
 	Remediation         remediationService
 	Notes               noteStore
+	DetectorSilence     detectorSilenceStore
 	AuthToken           string
 	ExportPrivateValues []string
 	AskTimeout          time.Duration
@@ -62,6 +63,7 @@ type Handler struct {
 	service           investigationService
 	remediation       remediationService
 	notes             noteStore
+	detectorSilence   detectorSilenceStore
 	authToken         string
 	exportRedactor    exportRedactor
 	logger            *slog.Logger
@@ -77,7 +79,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	if askTimeout <= 0 {
 		askTimeout = 90 * time.Second
 	}
-	h := &Handler{mux: http.NewServeMux(), service: deps.Service, remediation: deps.Remediation, notes: deps.Notes, authToken: deps.AuthToken, logger: logger, askTimeout: askTimeout, dashboard: deps.Dashboard, dashboardSettings: deps.DashboardSettings}
+	h := &Handler{mux: http.NewServeMux(), service: deps.Service, remediation: deps.Remediation, notes: deps.Notes, detectorSilence: deps.DetectorSilence, authToken: deps.AuthToken, logger: logger, askTimeout: askTimeout, dashboard: deps.Dashboard, dashboardSettings: deps.DashboardSettings}
 	h.exportRedactor = newExportRedactor(append([]string{deps.AuthToken}, deps.ExportPrivateValues...))
 	h.routes()
 	return otelhttp.NewHandler(h, "nerv.http")
@@ -90,6 +92,9 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /readyz", h.ready)
 	h.mux.Handle("GET /auth/check", h.requireAuth(http.HandlerFunc(h.authCheck)))
 	h.mux.Handle("GET /api/stats", h.requireAuth(http.HandlerFunc(h.getDashboard)))
+	h.mux.Handle("GET /api/detector-silence", h.requireAuth(http.HandlerFunc(h.handleDetectorSilence)))
+	h.mux.Handle("PUT /api/detector-silence", h.requireAuth(http.HandlerFunc(h.handleDetectorSilence)))
+	h.mux.Handle("DELETE /api/detector-silence", h.requireAuth(http.HandlerFunc(h.handleDetectorSilence)))
 	h.mux.Handle("GET /", h.uiHandler())
 	h.mux.Handle("POST /ask", h.requireAuth(http.HandlerFunc(h.ask)))
 	h.mux.Handle("POST /alert", h.requireAuth(http.HandlerFunc(h.alert)))

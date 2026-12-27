@@ -2,6 +2,7 @@ package detection
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -189,5 +190,62 @@ func TestDetectorStartupReconciliationTriggersOneCrashLoopInvestigation(t *testi
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("Detector.Run() error = %v", err)
+	}
+}
+
+func TestDetectorSilenceReconcilesWithoutAcceptingUntilResumed(t *testing.T) {
+	ctx := context.Background()
+	acceptor := &recordingAcceptor{accepted: make(chan struct{})}
+	silenced := true
+	var lookupErr error
+	d, err := New(fake.NewSimpleClientset(), nil, acceptor, Config{
+		Silence: func(context.Context) (investigation.DetectorSilence, error) {
+			return investigation.DetectorSilence{Active: silenced}, lookupErr
+		},
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "persistent", Namespace: "default"},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "app", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+		}}},
+	}
+	recovered := pod.DeepCopy()
+	recovered.Name = "recovered"
+	cache := d.pods.GetStore()
+	if err := cache.Add(pod); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.Add(recovered); err != nil {
+		t.Fatal(err)
+	}
+	d.process(ctx, "pod:default/persistent")
+	d.process(ctx, "pod:default/recovered")
+	if len(acceptor.requests) != 0 {
+		t.Fatal("accepted during silence")
+	}
+
+	healthy := recovered.DeepCopy()
+	healthy.Status = corev1.PodStatus{}
+	if err := cache.Update(healthy); err != nil {
+		t.Fatal(err)
+	}
+	d.process(ctx, "pod:default/recovered")
+
+	silenced = false
+	lookupErr = errors.New("database unavailable")
+	d.process(ctx, "pod:default/persistent")
+	if len(acceptor.requests) != 0 {
+		t.Fatal("accepted with unknown silence status")
+	}
+
+	lookupErr = nil
+	d.process(ctx, "pod:default/recovered")
+	d.process(ctx, "pod:default/persistent")
+	d.process(ctx, "pod:default/persistent")
+	if len(acceptor.requests) != 1 || acceptor.requests[0].Target.Name != "persistent" {
+		t.Fatalf("resume accepted wrong requests: %+v", acceptor.requests)
 	}
 }

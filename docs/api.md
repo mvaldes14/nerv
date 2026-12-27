@@ -313,6 +313,18 @@ NERV never merges pull requests, pushes to the base branch, or calls Flux mutati
 
 Serves embedded HTML, CSS, and vanilla JavaScript from the same Go binary. The initial screen is an authentication gate; operator panels remain hidden until `GET /auth/check` validates the bearer token. The token is stored only in browser `sessionStorage` with a 30-minute expiry and is never inserted into HTML, JavaScript, URLs, or server logs. Static UI assets are not a security boundary; every data and mutation API remains bearer-protected.
 
+### Detector maintenance silence
+
+Use **Dashboard → Maintenance → Silence detector** before planned cluster maintenance. Choose a duration (up to 24 hours) and optionally record a reason. Resume early with **Resume detection**; otherwise the silence expires automatically. The silence is shared across replicas and survives service restarts. Kubernetes and Flux informers continue reconciling; new detector investigations are deferred before workflow admission, and still-present failures are eligible on the next informer resync after expiry or resume. Manual requests, Alertmanager webhooks, and already-admitted workflows are not silenced. This is not a Kubernetes mutation or a change to startup configuration.
+
+Authenticated endpoints (all return the current status with `active`, plus `until`, database-measured `remaining_seconds`, and an optional `reason` when active):
+
+- `GET /api/detector-silence` — current status.
+- `PUT /api/detector-silence` — replace the silence: `{"minutes":60,"reason":"Node upgrades"}` (integer 1–1440 minutes; optional reason up to 256 UTF-8 bytes).
+- `DELETE /api/detector-silence` — resume immediately.
+
+`GET /api/stats` also includes `detector_silence` (null if unavailable).
+
 The authenticated console provides **Dashboard**, **Investigate**, **History**, **Incidents**, and **Remediation**. Investigate launches a standalone investigation via the synchronous `POST /ask` API. Static suggestions fill the question without submitting it. The optional resource target accepts namespace, kind, name, and container. While waiting for the response, the launcher shows the original question and elapsed time. If waiting times out or the request fails, look in History before retrying; the browser cannot infer whether a durable run has stopped. To cancel a persisted run, open its running detail and use **Cancel investigation**. The API records cancellation as `failed`.
 
 History (`#history`) lists manual UI, HTTP, and CLI investigations. Incidents (`#incidents`) lists alert, detector, and other event-driven investigations. Both support pagination and status, namespace, and workload filters; Incidents also supports source filtering. Open manual details via `#history/<id>`. Existing `#incidents/<id>` links still resolve, including links to records now categorized under History. The launcher shows the five most recent manual investigations, and **New Investigation** in a manual detail returns to a blank launcher.

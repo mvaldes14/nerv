@@ -71,6 +71,20 @@ func (p *Postgres) AdmitInvestigation(ctx context.Context, workflowID, source st
 		return investigation.AdmissionSnapshot{}, fmt.Errorf("read investigation admission usage: %w", err)
 	}
 
+	// Serialize new detector admission with operator silence changes. Existing
+	// workflows are not cancelled, and manual/webhook sources are unaffected.
+	if source == investigation.SourceKubernetesDetector {
+		silence, err := readDetectorSilence(ctx, tx)
+		if err != nil {
+			return investigation.AdmissionSnapshot{}, err
+		}
+		if silence.Active {
+			retry := max(time.Until(*silence.Until), time.Second)
+			snapshot.RetryAfter = retry
+			return snapshot, &investigation.AdmissionError{Reason: investigation.DetectorSilencedReason, RetryAfter: retry}
+		}
+	}
+
 	var releasedAt *time.Time
 	var expiresAt time.Time
 	err = tx.QueryRow(ctx, `SELECT expires_at, released_at FROM nerv.investigation_admission_leases WHERE workflow_id = $1`, workflowID).Scan(&expiresAt, &releasedAt)
@@ -279,6 +293,12 @@ func (p *Postgres) migrate(ctx context.Context) error {
 
 	const migration = `
 CREATE SCHEMA IF NOT EXISTS nerv;
+
+CREATE TABLE IF NOT EXISTS nerv.detector_silence (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    expires_at timestamptz NOT NULL,
+    reason text NOT NULL CHECK (octet_length(reason) <= 256)
+);
 
 CREATE TABLE IF NOT EXISTS nerv.incidents (
     id text PRIMARY KEY,

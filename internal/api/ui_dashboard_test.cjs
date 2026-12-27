@@ -65,13 +65,13 @@ function harness({preferences = new Map(), systemLight = false} = {}) {
     setItem: (key, value) => preferences.set(key, value)
   };
   const setHash = (_, __, hash) => { location.hash = hash; };
-  let expire;
+  let expire, scheduledDelay;
   const context = vm.createContext({
     document, localStorage, sessionStorage, TextEncoder, AbortController, Headers, TypeError, window, location, URLSearchParams, Blob,
     navigator: {}, URL: {},
     FormData: class { constructor(form) { this.fields = form.fields; } get(name) { return this.fields[name]; } },
     history: {replaceState: setHash, pushState: setHash},
-    setTimeout: fn => { expire = fn; return fn; }, clearTimeout: () => {},
+    setTimeout: (fn, delay) => { expire = fn; scheduledDelay = delay; return fn; }, clearTimeout: () => {},
     setInterval: () => 1, clearInterval: () => {}
   });
   const source = fs.readFileSync(path.join(__dirname, 'ui/app.js'), 'utf8');
@@ -83,6 +83,7 @@ function harness({preferences = new Map(), systemLight = false} = {}) {
   return {...context.uiTest, document, tabs, panels, suggestion, location,
     setSystemLight: matches => { media.matches = matches; media.fire('change'); },
     expireRequest: () => expire(),
+    scheduledDelay: () => scheduledDelay,
     hashChange: hash => { location.hash = hash; window.fire('hashchange'); },
     setFetch: fn => {context.fetch = fn;},
     setClipboard: clipboard => {context.navigator.clipboard = clipboard;},
@@ -556,4 +557,63 @@ test('HTTP failures and browser timeouts point to durable History without claimi
   assert.match(byID(h, 'launch-status').textContent, /request timed out.*does not confirm the investigation stopped.*Check History/);
   assert.equal(byID(h, 'run-investigation').disabled, false);
   assert.equal(h.location.hash, '#investigate');
+});
+
+test('maintenance silence can be enabled and resumed without changing startup configuration', async () => {
+  const h = harness();
+  h.saveToken('test-token');
+  const calls = [];
+  const until = new Date(Date.now() + 3600000).toISOString();
+  h.setApi(async (url, options) => {
+    if (url === '/api/stats') return {...snapshot, detector_silence: {active:false}};
+    calls.push([url, options.method, options.body ? JSON.parse(options.body) : null]);
+    return options.method === 'PUT' ? {active:true, until, remaining_seconds:3600, reason:'Node upgrades'} : {active:false};
+  });
+  await h.loadDashboard();
+  const root = byID(h, 'dashboard-content');
+  assert.match(root.textContent, /Detector not silenced/);
+  assert.match(root.textContent, /alert webhooks/);
+  await find(root, 'Silence detector').fire('click');
+  assert.deepEqual(calls[0], ['/api/detector-silence', 'PUT', {minutes:60, reason:''}]);
+  assert.match(root.textContent, /Detector silenced/);
+  assert.match(root.textContent, /Automatically resumes at/);
+  assert.match(root.textContent, /Node upgrades/);
+  const resumeButton = node => node.tag === 'button' && node.textContent.trim() === 'Resume detection' ? node : node.children.map(resumeButton).find(Boolean);
+  await resumeButton(root).fire('click');
+  assert.deepEqual(calls[1], ['/api/detector-silence', 'DELETE', null]);
+  assert.match(root.textContent, /Detector not silenced/);
+});
+
+test('maintenance controls surface mutation failures without claiming silence', async () => {
+  const h = harness();
+  h.saveToken('test-token');
+  h.setApi(async url => {
+    if (url === '/api/stats') return {...snapshot, detector_silence: {active:false}};
+    throw Error('database unavailable');
+  });
+  await h.loadDashboard();
+  const root = byID(h, 'dashboard-content');
+  await find(root, 'Silence detector').fire('click');
+  assert.match(root.textContent, /database unavailable/);
+  assert.match(root.textContent, /Detector not silenced/);
+  assert.equal(find(root, 'Silence detector').disabled, false);
+});
+
+test('maintenance expiry refresh uses server duration even with a skewed browser clock', async () => {
+  const h = harness();
+  h.saveToken('test-token');
+  let reads = 0;
+  h.setApi(async url => {
+    assert.equal(url, '/api/stats');
+    reads++;
+    return {...snapshot, detector_silence: reads === 1
+      ? {active:true, until:'2000-01-01T00:00:00Z', remaining_seconds:60}
+      : {active:false}};
+  });
+  await h.loadDashboard();
+  assert.equal(h.scheduledDelay(), 61000);
+  h.expireRequest();
+  await settle();
+  assert.equal(reads, 2);
+  assert.match(byID(h, 'dashboard-content').textContent, /Detector not silenced/);
 });
