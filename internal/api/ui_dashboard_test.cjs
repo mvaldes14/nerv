@@ -557,3 +557,43 @@ test('HTTP failures and browser timeouts point to durable History without claimi
   assert.equal(byID(h, 'run-investigation').disabled, false);
   assert.equal(h.location.hash, '#investigate');
 });
+
+test('maintenance silence can be enabled and resumed without changing startup configuration', async () => {
+  const h = harness();
+  h.saveToken('test-token');
+  const calls = [];
+  const until = new Date(Date.now() + 3600000).toISOString();
+  h.setApi(async (url, options) => {
+    if (url === '/api/stats') return {...snapshot, detector_silence: {active:false}};
+    calls.push([url, options.method, options.body ? JSON.parse(options.body) : null]);
+    return options.method === 'PUT' ? {active:true, until, reason:'Node upgrades'} : {active:false};
+  });
+  await h.loadDashboard();
+  const root = byID(h, 'dashboard-content');
+  assert.match(root.textContent, /Detector not silenced/);
+  assert.match(root.textContent, /alert webhooks/);
+  await find(root, 'Silence detector').fire('click');
+  assert.deepEqual(calls[0], ['/api/detector-silence', 'PUT', {minutes:60, reason:''}]);
+  assert.match(root.textContent, /Detector silenced/);
+  assert.match(root.textContent, /Automatically resumes at/);
+  assert.match(root.textContent, /Node upgrades/);
+  const resumeButton = node => node.tag === 'button' && node.textContent.trim() === 'Resume detection' ? node : node.children.map(resumeButton).find(Boolean);
+  await resumeButton(root).fire('click');
+  assert.deepEqual(calls[1], ['/api/detector-silence', 'DELETE', null]);
+  assert.match(root.textContent, /Detector not silenced/);
+});
+
+test('maintenance controls surface mutation failures without claiming silence', async () => {
+  const h = harness();
+  h.saveToken('test-token');
+  h.setApi(async url => {
+    if (url === '/api/stats') return {...snapshot, detector_silence: {active:false}};
+    throw Error('database unavailable');
+  });
+  await h.loadDashboard();
+  const root = byID(h, 'dashboard-content');
+  await find(root, 'Silence detector').fire('click');
+  assert.match(root.textContent, /database unavailable/);
+  assert.match(root.textContent, /Detector not silenced/);
+  assert.equal(find(root, 'Silence detector').disabled, false);
+});

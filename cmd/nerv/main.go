@@ -321,6 +321,7 @@ func runServe(ctx context.Context, args []string, cfg config.Config, svc *invest
 				MaintenanceAnnotation: cfg.DetectionMaintenanceAnnotation,
 				AcceptTimeout:         cfg.HTTPTimeout,
 				FluxEnabled:           cfg.DetectionFluxEnabled,
+				Silence:               postgres.GetDetectorSilence,
 			}, logger)
 			if err != nil {
 				return fmt.Errorf("configure autonomous Kubernetes detection: %w", err)
@@ -370,7 +371,7 @@ func runServe(ctx context.Context, args []string, cfg config.Config, svc *invest
 		}
 	}
 	handler := api.NewHandler(api.Dependencies{
-		Service: svc, Remediation: remediationSvc, Notes: postgres,
+		Service: svc, Remediation: remediationSvc, Notes: postgres, DetectorSilence: postgres,
 		Dashboard: svc.DashboardUsage, DashboardSettings: cfg.OperationalSettings(),
 		AuthToken: cfg.AuthToken, ExportPrivateValues: privateExportValues,
 		AskTimeout: cfg.AgentTimeout + 15*time.Second, Logger: logger,

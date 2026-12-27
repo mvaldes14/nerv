@@ -19,6 +19,7 @@
   let filterOptionsLoaded = false;
   let prRefreshFailures = 0;
   let dashboardLoad = null;
+  let silenceExpiryTimer = null;
 
   const $ = (selector) => document.querySelector(selector);
   const incidentList = $('#incident-list');
@@ -110,6 +111,8 @@
   }
 
   function cancelDashboardLoad() {
+    clearTimeout(silenceExpiryTimer);
+    silenceExpiryTimer = null;
     const pending = dashboardLoad;
     dashboardLoad = null;
     if (pending) pending.controller.abort();
@@ -384,6 +387,81 @@
     return wrap;
   }
 
+  function renderDetectorSilence(state, panel = section('Maintenance')) {
+    clearTimeout(silenceExpiryTimer);
+    silenceExpiryTimer = null;
+    panel.replaceChildren(text('h3', 'Maintenance'));
+    panel.append(text('p', 'Silence new Kubernetes and Flux investigations during planned maintenance. Manual investigations, alert webhooks, and already-running investigations are unaffected.', 'dashboard-note'));
+    if (!state || typeof state.active !== 'boolean') {
+      panel.append(text('p', 'Silence status unavailable. Refresh to retry.', 'status-line error'));
+      return panel;
+    }
+    const controls = document.createElement('div');
+    controls.className = 'silence-controls';
+    const status = text('p', '', 'status-line');
+    let button, duration, reason;
+    if (state.active) {
+      const until = Date.parse(state.until);
+      panel.append(badge('Detector silenced', true), text('p', 'Automatically resumes at ' + formatTime(state.until), 'status-line'));
+      if (state.reason) panel.append(text('p', state.reason, 'dashboard-note'));
+      button = text('button', 'Resume detection', 'secondary');
+      if (Number.isFinite(until)) {
+        silenceExpiryTimer = setTimeout(() => {
+          if ($('#dashboard-content').contains(panel) && token()) loadDashboard();
+        }, Math.max(1000, until - Date.now() + 1000));
+      }
+    } else {
+      panel.append(badge('Detector not silenced'));
+      const durationLabel = text('label', 'Duration');
+      duration = document.createElement('select');
+      duration.setAttribute('aria-label', 'Silence duration');
+      for (const [minutes, label] of [[15, '15 minutes'], [30, '30 minutes'], [60, '1 hour'], [120, '2 hours'], [240, '4 hours'], [480, '8 hours'], [1440, '24 hours']]) {
+        const option = text('option', label);
+        option.value = String(minutes);
+        duration.append(option);
+      }
+      duration.value = '60';
+      durationLabel.append(duration);
+      const reasonLabel = text('label', 'Reason (optional)');
+      reason = document.createElement('input');
+      reason.placeholder = 'Node upgrades';
+      reason.maxLength = 128;
+      reason.setAttribute('aria-label', 'Maintenance reason');
+      reasonLabel.append(reason);
+      controls.append(durationLabel, reasonLabel);
+      button = text('button', 'Silence detector');
+    }
+    button.type = 'button';
+    button.addEventListener('click', async () => {
+      if (button.disabled || !token()) return;
+      const bearer = token();
+      const current = () => token() === bearer && $('#dashboard-content').contains(panel);
+      button.disabled = true;
+      clearTimeout(silenceExpiryTimer);
+      silenceExpiryTimer = null;
+      $('#refresh-dashboard').disabled = true;
+      status.textContent = state.active ? 'Resuming…' : 'Silencing…';
+      status.className = 'status-line';
+      try {
+        const updated = await api('/api/detector-silence', state.active
+          ? {method: 'DELETE'}
+          : {method: 'PUT', body: JSON.stringify({minutes: Number(duration.value), reason: reason.value.trim()})});
+        if (current()) renderDetectorSilence(updated, panel);
+      } catch (error) {
+        if (current()) {
+          status.textContent = error.message + ' Refresh to confirm the current silence status.';
+          status.className = 'status-line error';
+          button.disabled = false;
+        }
+      } finally {
+        if (current()) $('#refresh-dashboard').disabled = false;
+      }
+    });
+    controls.append(button);
+    panel.append(controls, status);
+    return panel;
+  }
+
   function renderDashboard(snapshot) {
     const usage = snapshot.usage;
     const counts = usage.activity;
@@ -455,7 +533,7 @@
     const tools = section('Tool utilization');
     tools.append(text('p', 'Top 100 ranked by investigations using or recording a result from each tool. Retained evidence can omit calls; approximate tokens are based on evidence UTF-8 bytes / 3, not actual model tokens. Individual tool durations are not recorded.', 'dashboard-note'),
       dashboardTable(['Tool', 'Investigations', 'Retained results', 'Approx. evidence tokens', 'Avg. evidence tokens / result'], (usage.tools || []).map(t => [t.name, dashboardNumber(t.investigations), dashboardNumber(t.recorded_results), t.recorded_results ? dashboardNumber(t.estimated_evidence_tokens) : 'Not recorded', t.recorded_results ? dashboardNumber(Math.round(t.estimated_evidence_tokens / t.recorded_results)) : 'Not recorded']), 'No tool evidence recorded.'));
-    root.replaceChildren(coverage, cards, providers, tools, config);
+    root.replaceChildren(renderDetectorSilence(snapshot.detector_silence), coverage, cards, providers, tools, config);
   }
 
   async function loadDashboard() {

@@ -234,3 +234,19 @@ button.danger { color: #fff; background: #9f2942; border: 1px solid #d65670; }
 @media (max-width: 600px) {
   .dashboard-budget { grid-column: 1 / -1; }
 }
+
+/* Time-limited detector maintenance control. */
+.silence-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+.silence-controls label {
+  min-width: 0;
+  flex: 1 1 12rem;
+}
+.silence-controls button {
+  flex: 0 0 auto;
+}

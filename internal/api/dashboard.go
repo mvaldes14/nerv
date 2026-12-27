@@ -20,5 +20,15 @@ func (h *Handler) getDashboard(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "dashboard usage unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"settings": h.dashboardSettings, "usage": usage})
+	response := map[string]any{"settings": h.dashboardSettings, "usage": usage}
+	if h.detectorSilence != nil {
+		silence, err := h.detectorSilence.GetDetectorSilence(ctx)
+		if err != nil {
+			h.logger.Warn("dashboard detector silence read failed", "error", err)
+			response["detector_silence"] = nil
+		} else {
+			response["detector_silence"] = silence
+		}
+	}
+	writeJSON(w, http.StatusOK, response)
 }

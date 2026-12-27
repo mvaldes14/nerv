@@ -26,7 +26,7 @@ func openIntegrationPostgres(t *testing.T) *Postgres {
 		t.Fatal(err)
 	}
 	t.Cleanup(postgres.Close)
-	if _, err := postgres.pool.Exec(context.Background(), `TRUNCATE nerv.investigation_admission_leases, nerv.investigation_rate_windows, nerv.notification_batch_items, nerv.notification_batches, nerv.notification_attempts, nerv.evidence, nerv.findings, nerv.incident_correlations, nerv.incidents CASCADE`); err != nil {
+	if _, err := postgres.pool.Exec(context.Background(), `TRUNCATE nerv.detector_silence, nerv.investigation_admission_leases, nerv.investigation_rate_windows, nerv.notification_batch_items, nerv.notification_batches, nerv.notification_attempts, nerv.evidence, nerv.findings, nerv.incident_correlations, nerv.incidents CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 	return postgres
