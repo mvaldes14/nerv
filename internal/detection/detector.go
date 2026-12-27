@@ -349,7 +349,7 @@ func (d *Detector) trigger(ctx context.Context, failure Failure) {
 			// reconsider still-present failures when maintenance ends.
 			d.tracker.Complete(failure, false, d.clock.Now())
 			if err != nil {
-				d.logger.Warn("detector silence lookup failed; deferring investigation", "error", err)
+				d.logger.Warn("detector silence lookup failed; deferring investigation", "error", err, "kind", failure.Kind, "namespace", failure.Namespace, "name", failure.Name, "failure", failure.Identity)
 			}
 			return
 		}

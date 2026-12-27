@@ -317,7 +317,7 @@ Serves embedded HTML, CSS, and vanilla JavaScript from the same Go binary. The i
 
 Use **Dashboard → Maintenance → Silence detector** before planned cluster maintenance. Choose a duration (up to 24 hours) and optionally record a reason. Resume early with **Resume detection**; otherwise the silence expires automatically. The silence is shared across replicas and survives service restarts. Kubernetes and Flux informers continue reconciling; new detector investigations are deferred before workflow admission, and still-present failures are eligible on the next informer resync after expiry or resume. Manual requests, Alertmanager webhooks, and already-admitted workflows are not silenced. This is not a Kubernetes mutation or a change to startup configuration.
 
-Authenticated endpoints (all return the current status with `active`, plus `until` and `reason` when active):
+Authenticated endpoints (all return the current status with `active`, plus `until`, database-measured `remaining_seconds`, and an optional `reason` when active):
 
 - `GET /api/detector-silence` — current status.
 - `PUT /api/detector-silence` — replace the silence: `{"minutes":60,"reason":"Node upgrades"}` (integer 1–1440 minutes; optional reason up to 256 UTF-8 bytes).

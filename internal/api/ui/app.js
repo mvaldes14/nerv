@@ -401,14 +401,16 @@
     const status = text('p', '', 'status-line');
     let button, duration, reason;
     if (state.active) {
-      const until = Date.parse(state.until);
+      const remaining = state.remaining_seconds;
       panel.append(badge('Detector silenced', true), text('p', 'Automatically resumes at ' + formatTime(state.until), 'status-line'));
       if (state.reason) panel.append(text('p', state.reason, 'dashboard-note'));
       button = text('button', 'Resume detection', 'secondary');
-      if (Number.isFinite(until)) {
+      // Use the database-reported remaining duration, not the browser's
+      // wall clock. A skewed client clock must not cause a refresh loop.
+      if (Number.isFinite(remaining) && remaining > 0) {
         silenceExpiryTimer = setTimeout(() => {
           if ($('#dashboard-content').contains(panel) && token()) loadDashboard();
-        }, Math.max(1000, until - Date.now() + 1000));
+        }, Math.min(86400, remaining) * 1000 + 1000);
       }
     } else {
       panel.append(badge('Detector not silenced'));

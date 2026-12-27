@@ -29,7 +29,7 @@ func (s *fakeDetectorSilenceStore) SetDetectorSilence(_ context.Context, minutes
 		s.status = investigation.DetectorSilence{}
 	} else {
 		until := time.Now().Add(time.Duration(minutes) * time.Minute)
-		s.status = investigation.DetectorSilence{Active: true, Until: &until, Reason: reason}
+		s.status = investigation.DetectorSilence{Active: true, Until: &until, Reason: reason, RemainingSeconds: int64(minutes) * 60}
 	}
 	return s.status, s.err
 }
@@ -71,11 +71,16 @@ func TestDetectorSilenceAPI(t *testing.T) {
 		t.Fatal("unexpected initial silence")
 	}
 	state := read(call(http.MethodPut, `{"minutes":60,"reason":"  reboot nodes  "}`, true, http.StatusOK))
-	if !state.Active || state.Until == nil || state.Reason != "reboot nodes" {
+	if !state.Active || state.Until == nil || state.Reason != "reboot nodes" || state.RemainingSeconds != 3600 {
 		t.Fatalf("state = %+v", state)
 	}
 	if !read(call(http.MethodGet, "", true, http.StatusOK)).Active {
 		t.Fatal("silence not visible")
+	}
+	for _, body := range []string{`{"minutes":15}`, `{"minutes":15,"reason":"   "}`} {
+		if state := read(call(http.MethodPut, body, true, http.StatusOK)); !state.Active || state.Reason != "" {
+			t.Fatalf("optional reason rejected or not normalized: %+v", state)
+		}
 	}
 	if read(call(http.MethodDelete, "", true, http.StatusOK)).Active {
 		t.Fatal("still silenced after resume")

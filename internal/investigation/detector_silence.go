@@ -8,6 +8,8 @@ type DetectorSilence struct {
 	Active bool       `json:"active"`
 	Until  *time.Time `json:"until,omitempty"`
 	Reason string     `json:"reason,omitempty"`
+	// RemainingSeconds is measured by PostgreSQL, not the browser clock.
+	RemainingSeconds int64 `json:"remaining_seconds,omitempty"`
 }
 
 const (

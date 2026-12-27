@@ -21,7 +21,7 @@ func TestDetectorSilenceAdmissionPersistenceAndExpiry(t *testing.T) {
 	if _, err := p.AdmitInvestigation(ctx, "already-admitted", investigation.SourceKubernetesDetector, policy); err != nil {
 		t.Fatal(err)
 	}
-	if state, err := p.SetDetectorSilence(ctx, 60, "node maintenance"); err != nil || !state.Active || state.Until == nil {
+	if state, err := p.SetDetectorSilence(ctx, 60, "node maintenance"); err != nil || !state.Active || state.Until == nil || state.RemainingSeconds <= 0 || state.RemainingSeconds > 3600 {
 		t.Fatalf("set state %+v, err %v", state, err)
 	}
 	// A separate service connection sees the same durable silence.
@@ -56,8 +56,8 @@ func TestDetectorSilenceAdmissionPersistenceAndExpiry(t *testing.T) {
 	if _, err := other.AdmitInvestigation(ctx, "silenced", investigation.SourceKubernetesDetector, policy); err != nil {
 		t.Fatalf("expired silence still blocks: %v", err)
 	}
-	if _, err := p.SetDetectorSilence(ctx, 15, "again"); err != nil {
-		t.Fatal(err)
+	if state, err := p.SetDetectorSilence(ctx, 15, "  \t "); err != nil || !state.Active || state.Reason != "" || state.RemainingSeconds <= 0 || state.RemainingSeconds > 900 {
+		t.Fatalf("optional whitespace reason was not normalized: state %+v, err %v", state, err)
 	}
 	if state, err := other.SetDetectorSilence(ctx, 0, ""); err != nil || state.Active {
 		t.Fatalf("resume state %+v, err %v", state, err)
