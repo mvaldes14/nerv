@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -138,7 +139,7 @@ func (c *Client) Submit(ctx context.Context, req remediation.SubmissionRequest) 
 	if err != nil {
 		return remediation.SubmissionResult{}, err
 	}
-	updated, current, err := updateReplicas(baseContent.Content, req.Resource, req.ExpectedReplicas, req.DesiredReplicas)
+	updated, current, err := updateReplicas(ctx, baseContent.Content, req.Resource, req.ExpectedReplicas, req.DesiredReplicas)
 	if err != nil {
 		return remediation.SubmissionResult{}, err
 	}
@@ -159,7 +160,7 @@ func (c *Client) Submit(ctx context.Context, req remediation.SubmissionRequest) 
 		if getErr != nil {
 			return remediation.SubmissionResult{}, fmt.Errorf("resume existing remediation branch: %w", getErr)
 		}
-		updated, current, err = updateReplicas(branchContent.Content, req.Resource, req.ExpectedReplicas, req.DesiredReplicas)
+		updated, current, err = updateReplicas(ctx, branchContent.Content, req.Resource, req.ExpectedReplicas, req.DesiredReplicas)
 		if err != nil {
 			return remediation.SubmissionResult{}, err
 		}
@@ -213,20 +214,30 @@ func (c *contentResponse) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (c *Client) installationToken(ctx context.Context) (string, error) {
+type installationTokenResponse struct {
+	Token       string            `json:"token"`
+	Permissions map[string]string `json:"permissions"`
+}
+
+func (c *Client) requestInstallationToken(ctx context.Context, scope any) (installationTokenResponse, error) {
+	var response installationTokenResponse
 	jwt, err := c.jwt()
 	if err != nil {
-		return "", err
+		return response, err
 	}
-	var response struct {
-		Token       string            `json:"token"`
-		Permissions map[string]string `json:"permissions"`
-	}
-	if err := c.request(ctx, http.MethodPost, "/app/installations/"+url.PathEscape(c.installationID)+"/access_tokens", jwt, nil, &response); err != nil {
-		return "", err
+	if err := c.request(ctx, http.MethodPost, "/app/installations/"+url.PathEscape(c.installationID)+"/access_tokens", jwt, scope, &response); err != nil {
+		return response, err
 	}
 	if response.Token == "" {
-		return "", errors.New("GitHub installation token response was empty")
+		return response, errors.New("GitHub installation token response was empty")
+	}
+	return response, nil
+}
+
+func (c *Client) installationToken(ctx context.Context) (string, error) {
+	response, err := c.requestInstallationToken(ctx, nil)
+	if err != nil {
+		return "", err
 	}
 	if response.Permissions["contents"] != "write" || response.Permissions["pull_requests"] != "write" {
 		return "", errors.New("GitHub App installation requires contents:write and pull_requests:write")
@@ -354,60 +365,127 @@ func (c *Client) request(ctx context.Context, method, endpoint, token string, bo
 	return nil
 }
 
-func updateReplicas(content []byte, resource remediation.Resource, expected, desired int) ([]byte, int, error) {
+func updateReplicas(ctx context.Context, content []byte, resource remediation.Resource, expected, desired int) ([]byte, int, error) {
+	edit, err := editableReplicas(ctx, content, resource)
+	if err != nil {
+		return nil, 0, err
+	}
+	if edit.current != expected {
+		return append([]byte(nil), content...), edit.current, nil
+	}
+	edit.lines[edit.line] = strings.Replace(edit.lines[edit.line], strconv.Itoa(edit.current), strconv.Itoa(desired), 1)
+	return []byte(strings.Join(edit.lines, "\n")), edit.current, nil
+}
+
+type replicaEdit struct {
+	lines   []string
+	line    int
+	current int
+}
+
+var replicaLine = regexp.MustCompile(`^[ \t]*replicas:[ \t]+(0|[1-9][0-9]*)(?:[ \t]+(?:#.*)?)?\r?$`)
+
+// Scan the entire YAML stream, including when the expected count is stale.
+// A review must only offer replica counts the submission path can safely edit.
+func editableReplicas(ctx context.Context, content []byte, resource remediation.Resource) (replicaEdit, error) {
+	if err := ctx.Err(); err != nil {
+		return replicaEdit{}, err
+	}
+	// YAML counts additional line breaks that splitting on LF would miss.
+	if bytes.Count(content, []byte("\r")) != bytes.Count(content, []byte("\r\n")) || bytes.ContainsAny(content, "\u0085\u2028\u2029") {
+		return replicaEdit{}, errors.New("target manifest has unsupported line endings")
+	}
 	decoder := yaml.NewDecoder(bytes.NewReader(content))
+	var match *yaml.Node
 	for {
+		if err := ctx.Err(); err != nil {
+			return replicaEdit{}, err
+		}
 		var document yaml.Node
 		if err := decoder.Decode(&document); errors.Is(err, io.EOF) {
 			break
 		} else if err != nil {
-			return nil, 0, fmt.Errorf("parse target manifest: %w", err)
+			return replicaEdit{}, errors.New("parse target manifest")
 		}
-		if len(document.Content) == 0 || len(document.Content[0].Content) == 0 {
+		if len(document.Content) == 0 || document.Content[0].Kind != yaml.MappingNode {
 			continue
 		}
 		root := document.Content[0]
+		if !unambiguousMapping(root) {
+			return replicaEdit{}, errors.New("ambiguous target manifest")
+		}
 		if scalar(root, "apiVersion") != resource.APIVersion || scalar(root, "kind") != resource.Kind {
 			continue
 		}
 		metadata := mapping(root, "metadata")
-		if metadata == nil || scalar(metadata, "name") != resource.Name {
+		if !unambiguousMapping(metadata) {
+			return replicaEdit{}, errors.New("ambiguous target manifest metadata")
+		}
+		if scalar(metadata, "name") != resource.Name {
 			continue
 		}
-		namespace := scalar(metadata, "namespace")
-		if namespace != "" && namespace != resource.Namespace {
+		if namespace := value(metadata, "namespace"); namespace != nil && (namespace.Kind != yaml.ScalarNode || namespace.Value != resource.Namespace) {
 			continue
+		}
+		if match != nil {
+			return replicaEdit{}, errors.New("multiple resources match target manifest identity")
 		}
 		spec := mapping(root, "spec")
-		replicas := value(spec, "replicas")
-		if replicas == nil {
-			return nil, 0, errors.New("target manifest spec.replicas is required")
+		if !unambiguousDocument(root) {
+			return replicaEdit{}, errors.New("ambiguous target manifest document")
 		}
-		current, err := strconv.Atoi(replicas.Value)
-		if err != nil {
-			return nil, 0, errors.New("target manifest spec.replicas must be an integer")
+		match = value(spec, "replicas")
+		if match == nil || match.Kind != yaml.ScalarNode || match.Tag != "!!int" || match.Style != 0 || spec.Style&yaml.FlowStyle != 0 {
+			return replicaEdit{}, errors.New("target manifest spec.replicas must be a plain integer")
 		}
-		if current != expected {
-			return append([]byte(nil), content...), current, nil
-		}
-		lines := strings.Split(string(content), "\n")
-		line := replicas.Line - 1
-		if line < 0 || line >= len(lines) {
-			return nil, 0, errors.New("target manifest replicas line is invalid")
-		}
-		colon := strings.Index(lines[line], ":")
-		if colon < 0 || strings.TrimSpace(lines[line][:colon]) != "replicas" {
-			return nil, 0, errors.New("target manifest replicas line cannot be safely edited")
-		}
-		rest := lines[line][colon+1:]
-		comment := ""
-		if index := strings.Index(rest, "#"); index >= 0 {
-			comment = " " + strings.TrimSpace(rest[index:])
-		}
-		lines[line] = lines[line][:colon+1] + " " + strconv.Itoa(desired) + comment
-		return []byte(strings.Join(lines, "\n")), current, nil
 	}
-	return nil, 0, errors.New("allowlisted resource was not found in target manifest")
+	if match == nil {
+		return replicaEdit{}, errors.New("allowlisted resource was not found in target manifest")
+	}
+	current, err := strconv.Atoi(match.Value)
+	if err != nil || current < remediation.MinReplicas || current > remediation.MaxReplicas {
+		return replicaEdit{}, errors.New("target manifest spec.replicas is out of range")
+	}
+	lines := strings.Split(string(content), "\n")
+	line := match.Line - 1
+	if line < 0 || line >= len(lines) {
+		return replicaEdit{}, errors.New("target manifest replicas line is invalid")
+	}
+	parts := replicaLine.FindStringSubmatch(lines[line])
+	if parts == nil || parts[1] != match.Value {
+		return replicaEdit{}, errors.New("target manifest replicas line cannot be safely edited")
+	}
+	return replicaEdit{lines: lines, line: line, current: current}, nil
+}
+
+// KnownFields checks Go struct fields, not yaml.Node mappings. Inspect every
+// mapping in the selected document, including those inside sequences.
+func unambiguousDocument(node *yaml.Node) bool {
+	if node.Kind == yaml.MappingNode && !unambiguousMapping(node) {
+		return false
+	}
+	for _, child := range node.Content {
+		if !unambiguousDocument(child) {
+			return false
+		}
+	}
+	return true
+}
+
+// Decoding into yaml.Node alone does not reject duplicate keys or resolve merges.
+func unambiguousMapping(node *yaml.Node) bool {
+	if node == nil {
+		return true
+	}
+	seen := make(map[string]bool)
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		key, val := node.Content[i], node.Content[i+1]
+		if key.Kind != yaml.ScalarNode || key.Tag != "!!str" || seen[key.Value] || val.Kind == yaml.AliasNode || val.Anchor != "" {
+			return false
+		}
+		seen[key.Value] = true
+	}
+	return true
 }
 
 func mapping(node *yaml.Node, key string) *yaml.Node {

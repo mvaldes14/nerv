@@ -32,6 +32,7 @@ type investigationService interface {
 }
 
 type remediationService interface {
+	Review(context.Context, string) (remediation.ReviewResult, error)
 	Create(context.Context, string, remediation.CreateRequest) (remediation.Proposal, error)
 	List(context.Context, string) ([]remediation.Proposal, error)
 	ListAll(context.Context, string) ([]remediation.Proposal, error)
@@ -106,6 +107,7 @@ func (h *Handler) routes() {
 	h.mux.Handle("DELETE /investigations/{id}/notes/{noteID}", h.requireAuth(http.HandlerFunc(h.deleteNote)))
 	h.mux.Handle("GET /investigations/{id}/export", h.requireAuth(http.HandlerFunc(h.exportInvestigation)))
 	h.mux.Handle("POST /investigations/{id}/cancel", h.requireAuth(http.HandlerFunc(h.cancelInvestigation)))
+	h.mux.Handle("POST /investigations/{id}/remediation-review", h.requireAuth(http.HandlerFunc(h.reviewRemediation)))
 	h.mux.Handle("POST /investigations/{id}/remediation-proposals", h.requireAuth(http.HandlerFunc(h.createRemediationProposal)))
 	h.mux.Handle("GET /investigations/{id}/remediation-proposals", h.requireAuth(http.HandlerFunc(h.listRemediationProposals)))
 	h.mux.Handle("GET /remediation-proposals", h.requireAuth(http.HandlerFunc(h.listAllRemediationProposals)))
@@ -290,6 +292,34 @@ func writeInvestigation(w http.ResponseWriter, detail investigation.Investigatio
 		"notifications": detail.Notifications,
 		"notes":         notes,
 	})
+}
+
+func (h *Handler) reviewRemediation(w http.ResponseWriter, r *http.Request) {
+	if h.remediation == nil {
+		writeError(w, http.StatusServiceUnavailable, "remediation service unavailable")
+		return
+	}
+	if r.ContentLength != 0 || len(r.URL.RawQuery) > 0 {
+		writeError(w, http.StatusBadRequest, "review accepts only an investigation ID")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), h.askTimeout)
+	defer cancel()
+	result, err := h.remediation.Review(ctx, r.PathValue("id"))
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, result)
+	case errors.Is(err, investigation.ErrInvestigationNotFound):
+		writeError(w, http.StatusNotFound, "investigation not found")
+	case errors.Is(err, remediation.ErrReviewUnavailable):
+		writeError(w, http.StatusServiceUnavailable, remediation.ErrReviewUnavailable.Error())
+	case errors.Is(err, remediation.ErrReviewFailed):
+		writeError(w, http.StatusBadGateway, remediation.ErrReviewFailed.Error())
+	default:
+		if !writeAdmissionError(w, err) {
+			h.writeRemediationError(w, err)
+		}
+	}
 }
 
 func (h *Handler) createRemediationProposal(w http.ResponseWriter, r *http.Request) {

@@ -252,6 +252,18 @@ Markdown must be non-blank and at most 16 KiB (UTF-8). Invalid input returns `40
 
 All remediation routes use existing bearer authentication. Proposals are linked only to completed incidents whose findings record successful tool use; selected evidence is copied into immutable snapshots. Configured GitOps targets accept `set_workload_replicas/v1`; Kubernetes-native targets also accept `restart_workload/v1`.
 
+### `POST /investigations/{id}/remediation-review`
+
+Send an empty body. In the console, select **Suggest GitOps fix** on a completed investigation or enter its ID under **Remediation**. This is an operator request, not an automatic step when a detector fires. It requires the GitOps executor, GitHub App, Kubernetes read access, and a non-echo model.
+
+NERV matches structured workload identities from successful `describe_resource`, `list_workloads`, `get_resource_utilization`, or `rank_resource_usage` evidence against configured targets. It reads up to ten matching manifests at one base-branch commit using a read-only installation token. The model receives the finding, matching evidence and replica settings with revision, not entire manifests or GitHub credentials. It cannot select arbitrary files, run tools, approve or execute. NERV checks cited ordinals, target, replica bounds and the live workload's desired replica count against Git. Review cannot propose scaling to zero.
+
+- `200 {"proposal": {...}}`: pending proposal, with projected diff and Git revision in its rationale. Approval and execution remain separate. Execution checks the current repository replica count, not a lock on the whole commit.
+- `200 {"reason": "..."}`: no proposal created, for example because no configured workload matched, Git and live replicas differ, or evidence does not justify scaling.
+- `409`: investigation not eligible or review already running in this process. `429`: admission denied. `503`: review not configured. `502`: upstream read or model review failed.
+
+Review uses shared operator admission and a bounded model request (up to 1,024 output tokens). It can incur inference costs. Existing daily limits are checked, but review tokens do not create findings and are not included in finding-based daily totals.
+
 ### `POST /investigations/{id}/remediation-proposals`
 
 ```json

@@ -8,6 +8,10 @@ class Element {
   constructor(tag) { this.tag = tag; this.children = []; this.value = ''; }
   set textContent(value) { this.value = String(value ?? ''); this.children = []; }
   get textContent() { return [this.value, ...this.children.map(child => child.textContent)].join(' '); }
+  get firstElementChild() { return this.children[0] || null; }
+  querySelectorAll(selector) {
+    return this.children.filter(child => child.className?.split(' ').includes(selector.slice(1)));
+  }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; this.value = ''; }
   dataset = {};
@@ -98,6 +102,7 @@ function harness({preferences = new Map(), systemLight = false} = {}) {
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const byID = (h, id) => h.document.querySelector('#' + id);
 const find = (node, content) => node.textContent.trim() === content ? node : node.children.map(child => find(child, content)).find(Boolean);
+const withTag = (node, tag) => node.tag === tag ? node : node.children.map(child => withTag(child, tag)).find(Boolean);
 
 test('theme defaults to System, follows OS changes, and persists explicit choices', () => {
   const preferences = new Map([['nerv.operator.theme', 'unsupported']]);
@@ -361,6 +366,7 @@ test('launches independent requests, guards duplicate submissions and opens stan
   assert.equal(h.location.hash, '#history/first');
   const detail = byID(h, 'detail');
   assert.match(detail.textContent, /Inconclusive.*Some evidence was unavailable/s);
+  assert.doesNotMatch(detail.textContent, /Suggest GitOps fix/);
   assert.doesNotMatch(detail.textContent, /Must be rendered/);
   find(detail, 'New Investigation').fire('click');
   assert.equal(h.location.hash, '#investigate');
@@ -475,6 +481,7 @@ test('running details recovered through History retain refresh and cancellation'
   await settle();
   const detail = byID(h, 'detail');
   assert.match(detail.textContent, /checkout restart.*Running.*elapsed.*collecting and analyzing evidence/s);
+  assert.doesNotMatch(detail.textContent, /Suggest GitOps fix/);
   await find(detail, 'Refresh status').fire('click');
   await settle();
   assert.equal(calls.filter(call => call.url === '/investigations/first').length, 2);
@@ -482,6 +489,154 @@ test('running details recovered through History retain refresh and cancellation'
   await settle();
   assert.match(detail.textContent, /Cancellation requested successfully.*Failed/s);
   assert.equal(find(detail, 'Cancel investigation'), undefined);
+  assert.doesNotMatch(detail.textContent, /Suggest GitOps fix/);
+});
+
+const pendingProposal = {
+  id: 'proposed', summary: 'Scale checkout', status: 'pending', executor: 'gitops',
+  expected_state: {replicas: 2}, desired_change: {replicas: 3}, rendered_diff: '+ replicas: 3',
+  expires_at: new Date(Date.now() + 3600000).toISOString()
+};
+
+test('completed detail requests one authenticated GitOps review and opens the returned proposal for human approval', async () => {
+  const h = harness();
+  h.saveToken('operator');
+  const calls = [];
+  let finish;
+  const respond = body => new Response(JSON.stringify(body), {headers: {'Content-Type': 'application/json'}});
+  h.setFetch(async (url, options) => {
+    calls.push({url, ...options});
+    if (url === '/investigations/alert%2F1') return respond({incident: {...seed, status: 'completed', id: 'alert/1'}});
+    if (url.endsWith('/remediation-review')) return new Promise(resolve => { finish = resolve; });
+    if (url === '/remediation-proposals') return respond({items: [{id: 'other', summary: 'Other proposal'}]});
+    return respond({items: []});
+  });
+  byID(h, 'remediation-status').value = 'approved';
+  h.activateTab('history', 'alert/1');
+  await settle();
+  const detail = byID(h, 'detail');
+  const button = find(detail, 'Suggest GitOps fix');
+  assert.match(detail.textContent, /Only replica count changes.*human must approve/s);
+  assert.equal(calls.filter(c => c.method === 'POST').length, 0);
+  const review = button.fire('click');
+  await button.fire('click');
+  assert.equal(button.disabled, true);
+  assert.match(detail.textContent, /Reviewing investigation/);
+  finish(respond({proposal: pendingProposal}));
+  await review;
+  await settle();
+  const posts = calls.filter(c => c.method === 'POST');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].url, '/investigations/alert%2F1/remediation-review');
+  assert.equal(posts[0].body, undefined);
+  assert.equal(posts[0].headers.get('Authorization'), 'Bearer operator');
+  assert.equal(h.location.hash, '#remediation');
+  assert.equal(byID(h, 'remediation-status').value, '');
+  assert.match(byID(h, 'remediation-list').textContent, /Other proposal/);
+  const proposal = byID(h, 'remediation-detail');
+  assert.match(proposal.textContent, /Scale checkout.*pending.*2 → 3.*\+ replicas: 3/s);
+  assert.ok(find(proposal, 'Approve'));
+  assert.ok(find(proposal, 'Reject'));
+  assert.doesNotMatch(proposal.textContent, /Submit GitHub PR|Execute Kubernetes change/);
+});
+
+test('Remediation review trims incident IDs, shows abstention and errors, and permits retry', async () => {
+  const h = harness();
+  h.saveToken('operator');
+  const posts = [];
+  h.setFetch(async (url, options) => {
+    if (options.method !== 'POST') return Response.json({items: []});
+    posts.push({url, body: options.body});
+    if (posts.length === 1) return Response.json({error: 'Review unavailable'}, {status: 503});
+    if (posts.length === 2) return Response.json({reason: 'No evidence <script>'});
+    return Response.json({});
+  });
+  h.activateTab('remediation');
+  await settle();
+  const form = byID(h, 'remediation-review').firstElementChild;
+  assert.match(form.textContent, /Incident ID.*Only replica count changes/s);
+  const input = withTag(form, 'input');
+  const button = find(form, 'Suggest GitOps fix');
+  input.value = '   ';
+  await form.fire('submit');
+  assert.match(form.textContent, /Enter an incident ID/);
+  assert.equal(posts.length, 0);
+  input.value = '  first#1  ';
+  await form.fire('submit');
+  assert.deepEqual(posts, [{url: '/investigations/first%231/remediation-review', body: undefined}]);
+  assert.match(form.textContent, /GitOps review failed: Review unavailable/);
+  assert.equal(button.disabled, false);
+  await form.fire('submit');
+  assert.match(form.textContent, /No fix proposed: No evidence <script>/);
+  assert.equal(withTag(form, 'script'), undefined);
+  await form.fire('submit');
+  assert.match(form.textContent, /No fix proposed\./);
+  assert.equal(input.disabled, false);
+  assert.equal(find(byID(h, 'remediation-detail'), 'Approve'), undefined);
+});
+
+test('an older queue cannot replace a suggested fix and a newer manual selection wins over a late review', async () => {
+  const h = harness();
+  h.saveToken('operator');
+  const other = {...pendingProposal, id: 'other', summary: 'Scale inventory'};
+  let finishQueue, finishReview;
+  h.setApi(async url => {
+    if (url === '/remediation-proposals' && !finishQueue) return new Promise(resolve => { finishQueue = resolve; });
+    if (url === '/remediation-proposals') return {items: [other, pendingProposal]};
+    if (url === '/investigations/first/remediation-review') return {proposal: pendingProposal};
+    if (url === '/investigations/second/remediation-review') return new Promise(resolve => { finishReview = resolve; });
+    throw Error('Unexpected URL ' + url);
+  });
+  h.activateTab('remediation');
+  const submit = id => {
+    const form = byID(h, 'remediation-review').firstElementChild;
+    withTag(form, 'input').value = id;
+    return form.fire('submit');
+  };
+  await submit('first');
+  finishQueue({items: [other]});
+  await settle();
+  const list = byID(h, 'remediation-list');
+  const detail = byID(h, 'remediation-detail');
+  assert.equal(list.children.length, 2);
+  assert.match(list.children[1].className, /active/);
+  assert.match(detail.textContent, /Scale checkout/);
+  const pending = submit('second');
+  list.firstElementChild.fire('click');
+  finishReview({proposal: pendingProposal});
+  await pending;
+  assert.match(detail.textContent, /Scale inventory/);
+  assert.doesNotMatch(byID(h, 'remediation-review').textContent, /Reviewing investigation/);
+});
+
+test('leaving a review or disconnecting ignores late proposals, even after reopening the same investigation', async () => {
+  const h = harness();
+  let finish, signal;
+  stubInvestigations(h, (url, options) => {
+    if (url.endsWith('/remediation-review')) return new Promise(resolve => { finish = resolve; signal = options.signal; });
+    return {incident: {...seed, status: 'completed'}};
+  });
+  h.activateTab('history', 'first');
+  await settle();
+  const review = find(byID(h, 'detail'), 'Suggest GitOps fix').fire('click');
+  h.activateTab('history', 'first');
+  assert.equal(signal.aborted, true);
+  finish({proposal: pendingProposal});
+  await review;
+  assert.equal(h.location.hash, '#history/first');
+  h.activateTab('remediation');
+  const form = byID(h, 'remediation-review').firstElementChild;
+  const input = withTag(form, 'input');
+  input.value = 'first';
+  const pending = form.fire('submit');
+  assert.equal(input.disabled, true);
+  h.lockOperator();
+  h.saveToken('test-token');
+  assert.equal(signal.aborted, true);
+  finish({proposal: pendingProposal});
+  await pending;
+  assert.equal(byID(h, 'remediation-review').children.length, 0);
+  assert.doesNotMatch(byID(h, 'remediation-detail').textContent, /Scale checkout/);
 });
 
 test('operators can edit and confirm deletion of notes without changing the finding', async () => {
@@ -509,7 +664,6 @@ test('operators can edit and confirm deletion of notes without changing the find
   await h.initialize();
   await settle();
   const detail = byID(h, 'detail');
-  const withTag = (node, tag) => node.tag === tag ? node : node.children.map(child => withTag(child, tag)).find(Boolean);
   const form = withTag(detail, 'form');
   const input = withTag(form, 'textarea');
   assert.match(detail.textContent, /Notes follow this investigation’s retention policy/);

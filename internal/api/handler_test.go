@@ -58,6 +58,10 @@ type fakeRemediationService struct {
 	err           error
 }
 
+func (f *fakeRemediationService) Review(_ context.Context, id string) (remediation.ReviewResult, error) {
+	f.proposal.IncidentID = id
+	return remediation.ReviewResult{Proposal: &f.proposal}, f.err
+}
 func (f *fakeRemediationService) Create(_ context.Context, _ string, req remediation.CreateRequest) (remediation.Proposal, error) {
 	f.createRequest = req
 	return f.proposal, f.err
@@ -345,6 +349,7 @@ func TestRemediationRoutesRequireBearerAuthentication(t *testing.T) {
 		{method: http.MethodGet, path: "/auth/check"},
 		{method: http.MethodGet, path: "/investigations/filter-options"},
 		{method: http.MethodGet, path: "/remediation-proposals"},
+		{method: http.MethodPost, path: "/investigations/inc-1/remediation-review"},
 		{method: http.MethodPost, path: "/investigations/inc-1/remediation-proposals"},
 		{method: http.MethodGet, path: "/investigations/inc-1/remediation-proposals"},
 		{method: http.MethodGet, path: "/remediation-proposals/proposal-1"},
@@ -376,6 +381,7 @@ func TestRemediationEndpointsReturnProposalData(t *testing.T) {
 		body   string
 		want   int
 	}{
+		{name: "review", method: http.MethodPost, path: "/investigations/inc-1/remediation-review", want: http.StatusOK},
 		{name: "create", method: http.MethodPost, path: "/investigations/inc-1/remediation-proposals", body: createBody, want: http.StatusCreated},
 		{name: "list", method: http.MethodGet, path: "/investigations/inc-1/remediation-proposals", want: http.StatusOK},
 		{name: "filter-options", method: http.MethodGet, path: "/investigations/filter-options", want: http.StatusOK},
@@ -399,6 +405,30 @@ func TestRemediationEndpointsReturnProposalData(t *testing.T) {
 				t.Fatalf("body = %s", response.Body.String())
 			}
 		})
+	}
+}
+
+func TestReviewRemediationAcceptsOnlyIncidentID(t *testing.T) {
+	for _, tc := range []struct {
+		body   string
+		err    error
+		status int
+	}{
+		{`{"target_id":"other"}`, nil, http.StatusBadRequest},
+		{"", remediation.ErrReviewUnavailable, http.StatusServiceUnavailable},
+		{"", remediation.ErrReviewFailed, http.StatusBadGateway},
+		{"", remediation.ErrConflict, http.StatusConflict},
+		{"", &investigation.AdmissionError{Reason: "rate_limit"}, http.StatusTooManyRequests},
+	} {
+		service := &fakeRemediationService{err: tc.err}
+		handler := NewHandler(Dependencies{Remediation: service, AuthToken: "secret"})
+		req := httptest.NewRequest(http.MethodPost, "/investigations/inc-1/remediation-review", strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer secret")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		if response.Code != tc.status || (tc.body != "" && service.proposal.IncidentID != "") {
+			t.Fatalf("status=%d, want %d, incident=%q", response.Code, tc.status, service.proposal.IncidentID)
+		}
 	}
 }
 
