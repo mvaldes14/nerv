@@ -17,7 +17,8 @@
   let detailClock;
   const launchTimeout = 5 * 60 * 1000;
   let filterOptionsLoaded = false;
-  let prRefreshFailures = 0;
+  let remediationReview = null;
+  let remediationQueueLoad = null;
   let dashboardLoad = null;
   let silenceExpiryTimer = null;
 
@@ -121,6 +122,9 @@
 
   function resetOperatorState() {
     cancelDashboardLoad();
+    remediationReview?.abort();
+    remediationQueueLoad?.abort();
+    $('#remediation-review').replaceChildren();
     $('#dashboard-content').replaceChildren();
     $('#dashboard-status').textContent = '';
     if (launch) {
@@ -626,6 +630,8 @@
 
   function activateTab(name, incidentID = '') {
     if (name !== 'dashboard') cancelDashboardLoad();
+    remediationReview?.abort();
+    if (name !== 'remediation') remediationQueueLoad?.abort();
     clearInterval(detailClock);
     ++listVersion;
     ++recentVersion;
@@ -637,7 +643,10 @@
       if (incidentID) loadIncidentDetail(incidentID);
       else incidentDetail.replaceChildren(text('p', 'Select an incident to review evidence, findings and notifications.', 'status-line'));
     }
-    if (name === 'remediation') loadRemediationQueue();
+    if (name === 'remediation') {
+      $('#remediation-review').replaceChildren(remediationReviewControls());
+      loadRemediationQueue();
+    }
     if (name === 'dashboard') loadDashboard();
   }
 
@@ -1127,6 +1136,7 @@
       incidentDetail.append(notifications);
     }
 
+    if (incident.status === 'completed') incidentDetail.append(remediationReviewControls(incident.id));
     incidentDetail.append(investigationNotes(incident.id, data.notes));
     if (incident.status !== 'running') loadIncidentRemediation(incident.id, heading);
   }
@@ -1139,6 +1149,73 @@
     status.textContent = 'Session expired. Reconnect to NERV.';
     status.className = 'status-line error';
     return false;
+  }
+
+  function remediationReviewControls(incidentID) {
+    const panel = incidentID ? section('GitOps review') : document.createElement('form');
+    let input;
+    if (!incidentID) {
+      const label = text('label', 'Incident ID');
+      input = document.createElement('input');
+      input.required = true;
+      input.placeholder = 'Completed investigation ID';
+      label.append(input);
+      panel.append(label);
+    }
+    const button = text('button', 'Suggest GitOps fix', 'secondary');
+    button.type = incidentID ? 'button' : 'submit';
+    const status = text('div', '', 'status-line');
+    status.setAttribute('role', 'status');
+    panel.append(text('p', 'Only replica count changes can be proposed. A human must approve the change. Opening a pull request is a separate step.', 'status-line'), button, status);
+
+    async function review(event) {
+      event.preventDefault();
+      const bearer = token();
+      if (button.disabled) return;
+      if (!bearer) { lockOperator(); return; }
+      const id = incidentID || input.value.trim();
+      if (!id || id === '.' || id === '..') {
+        status.textContent = 'Enter an incident ID.';
+        status.className = 'status-line error';
+        input?.focus();
+        return;
+      }
+      const controller = new AbortController();
+      remediationReview = controller;
+      const {signal} = controller;
+      const current = () => !signal.aborted && token() === bearer && (incidentID
+        ? incidentDetail.contains(panel) && ensureIncidentSession(id)
+        : activeTab === 'remediation' && $('#remediation-review').contains(panel));
+      button.disabled = true;
+      if (input) input.disabled = true;
+      status.className = 'status-line';
+      status.textContent = 'Reviewing investigation…';
+      try {
+        const result = await api(`/investigations/${encodeURIComponent(id)}/remediation-review`, {method: 'POST', signal});
+        if (!current()) return;
+        if (!result.proposal?.id) {
+          status.textContent = result.reason ? `No fix proposed: ${result.reason}` : 'No fix proposed.';
+          return;
+        }
+        $('#remediation-status').value = '';
+        navigate('remediation');
+        renderRemediationDetail(result.proposal);
+        remediationDetail.focus();
+      } catch (error) {
+        if (!current()) return;
+        status.textContent = `GitOps review failed: ${error.message}`;
+        status.className = 'status-line error';
+      } finally {
+        if (remediationReview === controller) remediationReview = null;
+        if (signal.aborted) status.textContent = '';
+        button.disabled = false;
+        if (input) input.disabled = false;
+      }
+    }
+
+    if (incidentID) button.addEventListener('click', review);
+    else panel.addEventListener('submit', review);
+    return panel;
   }
 
   async function loadIncidentRemediation(id, heading) {
@@ -1197,7 +1274,11 @@
   }
 
   async function loadRemediationQueue() {
-    if (!token()) return;
+    if (!token() || activeTab !== 'remediation') return;
+    remediationQueueLoad?.abort();
+    remediationQueueLoad = new AbortController();
+    const {signal} = remediationQueueLoad;
+    const previousDetail = remediationDetail.firstElementChild;
     const status = $('#remediation-list-status');
     status.textContent = 'Loading proposals…';
     status.className = 'status-line';
@@ -1205,32 +1286,38 @@
     const filter = $('#remediation-status').value;
     const query = filter ? `?status=${encodeURIComponent(filter)}` : '';
     try {
-      const data = await api(`/remediation-proposals${query}`);
-      const items = await refreshOpenPullRequests(data.items || []);
+      const data = await api(`/remediation-proposals${query}`, {signal});
+      if (signal.aborted || !token()) return;
+      const {items, prRefreshFailures} = await refreshOpenPullRequests(data.items || [], signal);
+      if (signal.aborted || !token()) return;
       if (!items.length) remediationList.append(text('p', 'No remediation proposals match this view.', 'status-line'));
       for (const proposal of items) remediationList.append(remediationButton(proposal));
       status.textContent = `${items.length} proposal${items.length === 1 ? '' : 's'} loaded${prRefreshFailures ? `; ${prRefreshFailures} PR status refresh failed` : ''}`;
       status.className = prRefreshFailures ? 'status-line error' : 'status-line';
+      // A review can open its returned proposal before the queue finishes loading.
+      if (remediationDetail.firstElementChild !== previousDetail) return;
       const selected = items.find((item) => item.id === selectedProposalID) || items[0];
       if (selected) renderRemediationDetail(selected);
     } catch (error) {
+      if (signal.aborted || !token()) return;
       status.textContent = error.message;
       status.className = 'status-line error';
     }
   }
 
-  async function refreshOpenPullRequests(items) {
-    prRefreshFailures = 0;
-    return Promise.all(items.map(async (proposal) => {
+  async function refreshOpenPullRequests(proposals, signal) {
+    let prRefreshFailures = 0;
+    const items = await Promise.all(proposals.map(async (proposal) => {
       if (proposal.submission_status !== 'submitted' || !proposal.pull_request_number) return proposal;
       if (proposal.pull_request_state && proposal.pull_request_state !== 'open') return proposal;
       try {
-        return await api(`/remediation-proposals/${encodeURIComponent(proposal.id)}/refresh`, {method: 'POST'});
+        return await api(`/remediation-proposals/${encodeURIComponent(proposal.id)}/refresh`, {method: 'POST', signal});
       } catch (_) {
         prRefreshFailures += 1;
         return proposal;
       }
     }));
+    return {items, prRefreshFailures};
   }
 
   function remediationButton(proposal) {
@@ -1245,7 +1332,10 @@
     button.append(top, text('strong', proposal.summary));
     const change = proposal.action_kind === 'restart_workload/v1' ? 'rolling restart' : `${proposal.expected_state?.replicas ?? '?'} → ${proposal.desired_change?.replicas ?? '?'}`;
     button.append(text('div', `${proposal.target_resource?.kind || 'Workload'} ${proposal.target_resource?.namespace || ''}/${proposal.target_resource?.name || ''} · ${change}`, 'meta'));
-    button.addEventListener('click', () => renderRemediationDetail(proposal));
+    button.addEventListener('click', () => {
+      remediationReview?.abort();
+      renderRemediationDetail(proposal);
+    });
     return button;
   }
 
@@ -1497,7 +1587,11 @@
   $('#next').addEventListener('click', () => { if (hasMore) { offset += pageSize; loadInvestigationList(); } });
   $('#refresh-dashboard').addEventListener('click', loadDashboard);
   $('#refresh-remediation').addEventListener('click', loadRemediationQueue);
-  $('#remediation-status').addEventListener('change', () => { selectedProposalID = ''; loadRemediationQueue(); });
+  $('#remediation-status').addEventListener('change', () => {
+    remediationReview?.abort();
+    selectedProposalID = '';
+    loadRemediationQueue();
+  });
 
   async function initialize() {
     setAuthenticated(false);

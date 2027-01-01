@@ -217,6 +217,7 @@ func buildService(ctx context.Context, cfg config.Config, postgres *store.Postgr
 		return nil, nil, nil, nil, err
 	}
 	var remediationExecutor remediation.Executor
+	var repoReader remediation.RepositoryReader
 	switch cfg.Remediation.Executor {
 	case remediation.ExecutorGitOps:
 		if cfg.GitHubApp.AppID != "" {
@@ -225,6 +226,7 @@ func buildService(ctx context.Context, cfg config.Config, postgres *store.Postgr
 				cleanup()
 				return nil, nil, nil, nil, fmt.Errorf("configure GitHub App client: %w", githubErr)
 			}
+			repoReader = githubClient
 			remediationExecutor = remediation.NewGitOpsExecutor(githubClient)
 		}
 	case remediation.ExecutorKubernetes:
@@ -242,6 +244,9 @@ func buildService(ctx context.Context, cfg config.Config, postgres *store.Postgr
 	if err != nil {
 		cleanup()
 		return nil, nil, nil, nil, fmt.Errorf("configure remediation service: %w", err)
+	}
+	if kubeClient != nil && cfg.LLMProvider != "echo" {
+		remediationSvc.ConfigureReview(svc, repoReader, kubeClient.Clientset())
 	}
 	if err := dbos.Launch(dbosCtx); err != nil {
 		cleanup()

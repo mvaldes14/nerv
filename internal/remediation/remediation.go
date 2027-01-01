@@ -392,6 +392,7 @@ type Service struct {
 	store    Store
 	executor Executor
 	tracker  SubmissionTracker
+	reviewer *reviewer
 }
 
 func NewService(config Config, store Store, configuredExecutors ...Executor) (*Service, error) {
@@ -537,7 +538,7 @@ func (s *Service) Execute(ctx context.Context, proposalID string) (Proposal, err
 		return existing, nil
 	}
 	target, allowed := s.targets[existing.TargetID]
-	if !allowed || existing.Executor != s.config.Executor || existing.TargetResource != target.Resource || existing.TargetPath != target.Path {
+	if !allowed || existing.Executor != s.config.Executor || existing.TargetRepository != s.config.Repository || existing.TargetResource != target.Resource || existing.TargetPath != target.Path {
 		err := fmt.Errorf("%w: remediation target is no longer allowlisted for executor %q", ErrConflict, s.config.Executor)
 		recordError(span, err)
 		return Proposal{}, err

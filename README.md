@@ -39,7 +39,7 @@ DBOS checkpoints model rounds and tool executions in PostgreSQL so investigation
 
 Overlapping alerts and detector events can share an active incident when they identify the same failure. A completed investigation means NERV finished its analysis. Check the workload to confirm recovery.
 
-**Remediation requires human approval.** Review the proposed change and diff, then approve and execute in separate steps. The GitOps executor opens a pull request. The optional Kubernetes executor supports scaling and rolling restarts with dedicated RBAC and is disabled by default.
+**Remediation requires human approval.** Choose **Suggest GitOps fix** on a completed investigation or paste its ID into **Remediation**. NERV checks matching Git manifests and asks the model whether the evidence supports changing replicas. It can decline. Review the pending proposal and diff, then approve and execute in separate steps. The GitOps executor opens a pull request. The optional Kubernetes executor supports scaling and rolling restarts with dedicated RBAC and is disabled by default.
 
 See [docs/architecture.md](docs/architecture.md) for workflow and component details.
 
@@ -114,6 +114,7 @@ PostgreSQL housekeeping is opt-in. Use `nerv retention status` to inspect the po
 | `POST /investigations/{id}/cancel` | Stop a running investigation and release its admission lease |
 | `POST /investigations/{id}/notes` | Add a Markdown operator note |
 | `PUT / DELETE /investigations/{id}/notes/{noteID}` | Edit or delete an operator note |
+| `POST /investigations/{id}/remediation-review` | Request a pending GitOps replica proposal or a reason to abstain |
 | `POST/GET /investigations/{id}/remediation-proposals` | Create or list bounded remediation proposals |
 | `GET /remediation-proposals/{id}` | Return proposal, evidence snapshots, deterministic projection, and diff |
 | `POST /remediation-proposals/{id}/approve` | Record human approval only |

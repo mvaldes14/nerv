@@ -125,6 +125,7 @@
         <div class="workspace remediation-workspace">
           <aside class="card history">
             <div class="section-heading"><div><p class="eyebrow">Human approval</p><h2>Remediation queue</h2></div><button id="refresh-remediation" type="button" class="secondary">Refresh</button></div>
+            <div id="remediation-review"></div>
             <label for="remediation-status">Status</label>
             <select id="remediation-status">
               <option value="">All — pending first</option>
@@ -136,7 +137,7 @@
             <div id="remediation-list-status" class="status-line" role="status"></div>
             <div id="remediation-list" class="incident-list"></div>
           </aside>
-          <article id="remediation-detail" class="card detail">
+          <article id="remediation-detail" class="card detail" tabindex="-1">
             <div class="empty-state"><p class="eyebrow">Remediation detail</p><h2>Select a proposal</h2><p>Review evidence and diff, then approve, reject, or submit an approved change as a GitHub PR.</p></div>
           </article>
         </div>
