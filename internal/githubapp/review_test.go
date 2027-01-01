@@ -163,6 +163,8 @@ func TestReviewTargetsFailsClosedWithoutResponseText(t *testing.T) {
 
 func TestUpdateReplicasRejectsAmbiguousOrUnsafeEdits(t *testing.T) {
 	for name, manifest := range map[string]string{
+		"nested duplicate":      testManifest + "  template:\n    spec:\n      containers:\n        - name: app\n          name: other\n",
+		"nested merge":          testManifest + "  template:\n    metadata:\n      <<: {name: app}\n",
 		"duplicate document":    testManifest + "---\n" + strings.Replace(testManifest, "  namespace: nerv\n", "", 1),
 		"duplicate replicas":    strings.Replace(testManifest, "replicas: 1", "replicas: 1\n  replicas: 2", 1),
 		"duplicate name":        strings.Replace(testManifest, "name: nerv", "name: nerv\n  name: other", 1),
@@ -177,7 +179,7 @@ func TestUpdateReplicasRejectsAmbiguousOrUnsafeEdits(t *testing.T) {
 		"invalid trailing YAML": testManifest + "---\n*PRIVATE\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			if updated, _, err := updateReplicas([]byte(manifest), reviewTarget().Resource, 3, 4); err == nil || updated != nil || strings.Contains(err.Error(), "PRIVATE") {
+			if updated, _, err := updateReplicas(t.Context(), []byte(manifest), reviewTarget().Resource, 3, 4); err == nil || updated != nil || strings.Contains(err.Error(), "PRIVATE") {
 				t.Fatalf("unsafe edit: %s; err = %v", updated, err)
 			}
 		})
@@ -212,15 +214,32 @@ func TestReviewTargetsRejectsUnscopedTokenAndInvalidRevision(t *testing.T) {
 	}
 }
 
+func TestUpdateReplicasCanceledBeforeParsing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got, _, err := updateReplicas(ctx, []byte("invalid: ["), reviewTarget().Resource, 1, 2); !errors.Is(err, context.Canceled) || got != nil {
+		t.Fatalf("expected cancellation before parsing, got %q, %v", got, err)
+	}
+}
+
+func TestUpdateReplicasRejectsUnicodeLineBreaks(t *testing.T) {
+	for _, sep := range []string{"\u0085", "\u2028", "\u2029"} {
+		manifest := strings.Replace(testManifest, "\n", sep, 1)
+		if got, _, err := updateReplicas(t.Context(), []byte(manifest), reviewTarget().Resource, 1, 2); err == nil || got != nil {
+			t.Fatalf("accepted ambiguous line break %q", sep)
+		}
+	}
+}
+
 func TestUpdateReplicasPreservesNonTargetBytes(t *testing.T) {
 	manifest := strings.ReplaceAll(testManifest, "replicas: 1 # retained", "replicas:   1    # retained 1")
 	manifest = strings.ReplaceAll(manifest, "\n", "\r\n")
-	got, current, err := updateReplicas([]byte(manifest), reviewTarget().Resource, 1, 123)
+	got, current, err := updateReplicas(t.Context(), []byte(manifest), reviewTarget().Resource, 1, 123)
 	if err != nil || current != 1 || string(got) != strings.Replace(manifest, "replicas:   1", "replicas:   123", 1) {
 		t.Fatalf("unexpected edit: %q; current = %d, err = %v", got, current, err)
 	}
 	mixed := strings.Replace(testManifest, "\n", "\r", 1) + "---\n" + strings.Replace(testManifest, "name: nerv", "name: other", 1)
-	if _, _, err := updateReplicas([]byte(mixed), reviewTarget().Resource, 1, 2); err == nil {
+	if _, _, err := updateReplicas(t.Context(), []byte(mixed), reviewTarget().Resource, 1, 2); err == nil {
 		t.Fatal("accepted ambiguous line numbering")
 	}
 }

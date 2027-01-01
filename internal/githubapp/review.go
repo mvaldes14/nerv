@@ -66,7 +66,10 @@ func (c *Client) ReviewTargets(ctx context.Context, repository string, targets [
 			file = manifest{content: response.Content, matched: make(map[int]bool)}
 			files[target.Path] = file
 		}
-		edit, err := editableReplicas(file.content, target.Resource)
+		edit, err := editableReplicas(ctx, file.content, target.Resource)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil || file.matched[edit.line] {
 			return nil, errors.New("GitHub review target must identify one uniquely editable replica count")
 		}

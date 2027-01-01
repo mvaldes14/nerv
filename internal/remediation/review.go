@@ -162,6 +162,9 @@ func (s *Service) draftReview(ctx context.Context, id, content string, snapshots
 			return ReviewResult{}, ErrReviewFailed
 		}
 		live, err := s.reviewer.liveReplicas(ctx, snap.Target.Resource)
+		if ctx.Err() != nil {
+			return ReviewResult{}, ctx.Err()
+		}
 		if err != nil || live == nil {
 			return ReviewResult{}, ErrReviewFailed
 		}
@@ -178,6 +181,9 @@ func (s *Service) draftReview(ctx context.Context, id, content string, snapshots
 }
 
 func (r *reviewer) liveReplicas(ctx context.Context, resource Resource) (*int32, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	apps := r.cluster.AppsV1()
 	if resource.Kind == "Deployment" {
 		d, err := apps.Deployments(resource.Namespace).Get(ctx, resource.Name, metav1.GetOptions{})

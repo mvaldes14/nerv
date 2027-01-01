@@ -66,6 +66,16 @@ func TestReviewDraftsOnlyPendingGitOpsProposal(t *testing.T) {
 		t.Fatalf("unexpected review input: %+v", a.messages)
 	}
 }
+func TestCanceledReviewSkipsWorkloadRead(t *testing.T) {
+	s, _, store, _ := setupReview(t, 2)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := s.draftReview(ctx, "inc", candidate, []TargetSnapshot{{Target: testConfig().Targets[0], Replicas: 2, Revision: "abc123"}}, map[string]map[int]bool{"checkout": {7: true}})
+	if !errors.Is(err, context.Canceled) || len(s.reviewer.cluster.(*fake.Clientset).Actions()) != 0 || store.created.IncidentID != "" {
+		t.Fatalf("expected canceled review without Kubernetes or proposal writes; err=%v", err)
+	}
+}
+
 func TestReviewScopeMatchesNativeEvidence(t *testing.T) {
 	target := testConfig().Targets[0]
 	for _, tc := range []struct{ tool, body string }{

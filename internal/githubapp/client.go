@@ -139,7 +139,7 @@ func (c *Client) Submit(ctx context.Context, req remediation.SubmissionRequest) 
 	if err != nil {
 		return remediation.SubmissionResult{}, err
 	}
-	updated, current, err := updateReplicas(baseContent.Content, req.Resource, req.ExpectedReplicas, req.DesiredReplicas)
+	updated, current, err := updateReplicas(ctx, baseContent.Content, req.Resource, req.ExpectedReplicas, req.DesiredReplicas)
 	if err != nil {
 		return remediation.SubmissionResult{}, err
 	}
@@ -160,7 +160,7 @@ func (c *Client) Submit(ctx context.Context, req remediation.SubmissionRequest) 
 		if getErr != nil {
 			return remediation.SubmissionResult{}, fmt.Errorf("resume existing remediation branch: %w", getErr)
 		}
-		updated, current, err = updateReplicas(branchContent.Content, req.Resource, req.ExpectedReplicas, req.DesiredReplicas)
+		updated, current, err = updateReplicas(ctx, branchContent.Content, req.Resource, req.ExpectedReplicas, req.DesiredReplicas)
 		if err != nil {
 			return remediation.SubmissionResult{}, err
 		}
@@ -365,8 +365,8 @@ func (c *Client) request(ctx context.Context, method, endpoint, token string, bo
 	return nil
 }
 
-func updateReplicas(content []byte, resource remediation.Resource, expected, desired int) ([]byte, int, error) {
-	edit, err := editableReplicas(content, resource)
+func updateReplicas(ctx context.Context, content []byte, resource remediation.Resource, expected, desired int) ([]byte, int, error) {
+	edit, err := editableReplicas(ctx, content, resource)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -387,7 +387,10 @@ var replicaLine = regexp.MustCompile(`^[ \t]*replicas:[ \t]+(0|[1-9][0-9]*)(?:[ 
 
 // Scan the entire YAML stream, including when the expected count is stale.
 // A review must only offer replica counts the submission path can safely edit.
-func editableReplicas(content []byte, resource remediation.Resource) (replicaEdit, error) {
+func editableReplicas(ctx context.Context, content []byte, resource remediation.Resource) (replicaEdit, error) {
+	if err := ctx.Err(); err != nil {
+		return replicaEdit{}, err
+	}
 	// YAML counts additional line breaks that splitting on LF would miss.
 	if bytes.Count(content, []byte("\r")) != bytes.Count(content, []byte("\r\n")) || bytes.ContainsAny(content, "\u0085\u2028\u2029") {
 		return replicaEdit{}, errors.New("target manifest has unsupported line endings")
@@ -395,6 +398,9 @@ func editableReplicas(content []byte, resource remediation.Resource) (replicaEdi
 	decoder := yaml.NewDecoder(bytes.NewReader(content))
 	var match *yaml.Node
 	for {
+		if err := ctx.Err(); err != nil {
+			return replicaEdit{}, err
+		}
 		var document yaml.Node
 		if err := decoder.Decode(&document); errors.Is(err, io.EOF) {
 			break
@@ -425,8 +431,8 @@ func editableReplicas(content []byte, resource remediation.Resource) (replicaEdi
 			return replicaEdit{}, errors.New("multiple resources match target manifest identity")
 		}
 		spec := mapping(root, "spec")
-		if !unambiguousMapping(spec) {
-			return replicaEdit{}, errors.New("ambiguous target manifest spec")
+		if !unambiguousDocument(root) {
+			return replicaEdit{}, errors.New("ambiguous target manifest document")
 		}
 		match = value(spec, "replicas")
 		if match == nil || match.Kind != yaml.ScalarNode || match.Tag != "!!int" || match.Style != 0 || spec.Style&yaml.FlowStyle != 0 {
@@ -452,6 +458,20 @@ func editableReplicas(content []byte, resource remediation.Resource) (replicaEdi
 	return replicaEdit{lines: lines, line: line, current: current}, nil
 }
 
+// KnownFields checks Go struct fields, not yaml.Node mappings. Inspect every
+// mapping in the selected document, including those inside sequences.
+func unambiguousDocument(node *yaml.Node) bool {
+	if node.Kind == yaml.MappingNode && !unambiguousMapping(node) {
+		return false
+	}
+	for _, child := range node.Content {
+		if !unambiguousDocument(child) {
+			return false
+		}
+	}
+	return true
+}
+
 // Decoding into yaml.Node alone does not reject duplicate keys or resolve merges.
 func unambiguousMapping(node *yaml.Node) bool {
 	if node == nil {
@@ -460,7 +480,7 @@ func unambiguousMapping(node *yaml.Node) bool {
 	seen := make(map[string]bool)
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		key, val := node.Content[i], node.Content[i+1]
-		if key.Tag != "!!str" || seen[key.Value] || val.Kind == yaml.AliasNode || val.Anchor != "" {
+		if key.Kind != yaml.ScalarNode || key.Tag != "!!str" || seen[key.Value] || val.Kind == yaml.AliasNode || val.Anchor != "" {
 			return false
 		}
 		seen[key.Value] = true
